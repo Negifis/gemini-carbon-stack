@@ -2470,7 +2470,98 @@ pub fn resolve_command_cwd(cmd: &str, default_cwd: &str, session: &str) -> Strin
     rio::resolve_command_cwd(cmd, default_cwd, &fallback_root)
 }
 
+const MAX_NESTED_GIT_DEPTH: usize = 2;
+const MAX_NESTED_GIT_ENTRIES: usize = 256;
+
+fn meta_mtime_ns_strict(meta: &fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .filter(|&ns| ns > 0)
+}
+
+fn parse_porcelain_v1_z_entries(status_bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let records: Vec<&[u8]> = status_bytes.split(|&b| b == 0).collect();
+    let mut i = 0usize;
+    while i < records.len() {
+        let rec = records[i];
+        i += 1;
+        if rec.len() < 4 {
+            continue;
+        }
+        let xy = String::from_utf8_lossy(&rec[..2]).into_owned();
+        let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
+        // INVARIANT: `git status --porcelain=v1 -z` emits an extra NUL-terminated original-path slot after rename/copy entries.
+        if xy.contains('R') || xy.contains('C') {
+            if i < records.len() {
+                i += 1;
+            }
+        }
+        if cache_path_re().is_match(&rel.replace('\\', "/")) {
+            continue;
+        }
+        out.push((xy, rel));
+    }
+    out
+}
+
+fn nested_git_dir_token(full: &Path, depth: usize) -> Option<String> {
+    // SAFETY: Hash nested git repo/submodule `HEAD` plus bounded `git status --porcelain=v1 -z -uall` entries so untouched nested repos stay unattributed while any inner edit, subdir file, or commit changes the digest; fail closed on timeout, cap, or unverified inner entry.
+    if depth >= MAX_NESTED_GIT_DEPTH || !full.join(".git").exists() {
+        return None;
+    }
+    let dir_s = full.to_string_lossy();
+    let (rc_h, head_out, _) = rio::run_git(&dir_s, &["rev-parse", "--verify", "-q", "HEAD"], 2.0);
+    if matches!(rc_h, 124 | 127) {
+        return None;
+    }
+    let head = if rc_h == 0 { head_out.trim() } else { "" };
+    let (rc_s, status_bytes) =
+        run_git_bytes(&dir_s, &["status", "--porcelain=v1", "-z", "-uall"], 3.0);
+    if rc_s != 0 {
+        return None;
+    }
+    let parsed = parse_porcelain_v1_z_entries(&status_bytes);
+    if parsed.len() > MAX_NESTED_GIT_ENTRIES {
+        return None;
+    }
+    let mut inner_entries: Vec<(String, String)> = Vec::with_capacity(parsed.len());
+    for (xy, rel) in parsed {
+        let inner_full = full.join(&rel);
+        let inner_tok = file_entry_token_depth(&inner_full, &format!("{}:", xy), None, depth + 1);
+        let inner_ctok = strip_git_xy_prefix(&inner_tok);
+        if inner_ctok == "stat_err" || inner_ctok.starts_with("dir:") {
+            return None;
+        }
+        inner_entries.push((rel.replace('\\', "/"), inner_tok));
+    }
+    inner_entries.sort();
+    let mut buf = Vec::with_capacity(64 + inner_entries.len() * 64);
+    buf.extend_from_slice(b"head:");
+    buf.extend_from_slice(head.as_bytes());
+    buf.push(0);
+    for (rel, tok) in &inner_entries {
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(tok.as_bytes());
+        buf.push(0);
+    }
+    let digest = sha256_hex(&buf);
+    Some(format!("gitdir:{}", &digest[..20]))
+}
+
 fn file_entry_token(full: &Path, prefix: &str, meta_opt: Option<&fs::Metadata>) -> String {
+    file_entry_token_depth(full, prefix, meta_opt, 0)
+}
+
+fn file_entry_token_depth(
+    full: &Path,
+    prefix: &str,
+    meta_opt: Option<&fs::Metadata>,
+    depth: usize,
+) -> String {
     let owned_meta;
     let st = match meta_opt {
         Some(m) => m,
@@ -2484,9 +2575,21 @@ fn file_entry_token(full: &Path, prefix: &str, meta_opt: Option<&fs::Metadata>) 
         },
     };
     if st.file_type().is_symlink() || is_link_or_junction(full) {
-        return format!("{}link:{}:{}", prefix, st.len(), meta_mtime_ns(st));
+        let Ok(target) = fs::read_link(full) else {
+            return format!("{}stat_err", prefix);
+        };
+        let Some(mtime_ns) = meta_mtime_ns_strict(st) else {
+            return format!("{}stat_err", prefix);
+        };
+        let target_hash = sha256_hex(target.to_string_lossy().as_bytes());
+        return format!("{}link:{}:{}:{}", prefix, &target_hash[..16], st.len(), mtime_ns);
     }
     if !st.file_type().is_file() {
+        if st.file_type().is_dir() {
+            if let Some(gtok) = nested_git_dir_token(full, depth) {
+                return format!("{}{}", prefix, gtok);
+            }
+        }
         return format!("{}dir:{}", prefix, meta_mtime_ns(st));
     }
     if st.len() <= MAX_HASHED_SNAPSHOT_BYTES {
@@ -2499,7 +2602,10 @@ fn file_entry_token(full: &Path, prefix: &str, meta_opt: Option<&fs::Metadata>) 
             Err(_) => return format!("{}stat_err", prefix),
         }
     }
-    format!("{}large:{}:{}", prefix, st.len(), meta_mtime_ns(st))
+    let Some(mtime_ns) = meta_mtime_ns_strict(st) else {
+        return format!("{}stat_err", prefix);
+    };
+    format!("{}large:{}:{}", prefix, st.len(), mtime_ns)
 }
 
 fn scan_non_git_snapshot(cwd: &str) -> Value {
@@ -2683,25 +2789,7 @@ pub fn take_git_snapshot(
     }
 
     let mut entries = Map::new();
-    let records: Vec<&[u8]> = status_bytes.split(|&b| b == 0).collect();
-    let mut i = 0usize;
-    while i < records.len() {
-        let rec = records[i];
-        i += 1;
-        if rec.len() < 4 {
-            continue;
-        }
-        let xy = String::from_utf8_lossy(&rec[..2]).into_owned();
-        let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
-        // INVARIANT: `git status --porcelain=v1 -z` emits an extra NUL-terminated original-path slot after rename/copy entries.
-        if xy.contains('R') || xy.contains('C') {
-            if i < records.len() {
-                i += 1;
-            }
-        }
-        if cache_path_re().is_match(&rel.replace('\\', "/")) {
-            continue;
-        }
+    for (xy, rel) in parse_porcelain_v1_z_entries(&status_bytes) {
         let full = Path::new(&root).join(&rel);
         let norm_full = rio::normalize_path(&full.to_string_lossy());
         let tok = file_entry_token(&full, &format!("{}:", xy), None);
@@ -2775,12 +2863,15 @@ fn git_entry_unchanged_on_disk(path: &str, b_tok: &str, a_tok: Option<&str>) -> 
         ""
     };
     let b_ctok = strip_git_xy_prefix(b_tok);
-    if b_ctok == "stat_err"
+    if b_ctok == "stat_err" || b_ctok.starts_with("dir:") {
+        return false;
+    }
+    if b_ctok.starts_with("gitdir:")
         || b_ctok.starts_with("link:")
-        || b_ctok.starts_with("dir:")
         || b_ctok.starts_with("large:")
     {
-        return false;
+        // INVARIANT: Verified non-file entries (`gitdir:` state digest, `link:` target+meta, `large:` size+mtime) stay unattributed only when `xy` and token match verbatim across snapshots; bare `dir:`, `stat_err`, changes, or disappearance stay fail-closed.
+        return a_tok.is_some_and(|a| a == b_tok);
     }
     if b_ctok == "absent" && !b_xy.contains('D') {
         return false;
@@ -6164,6 +6255,59 @@ mod tests {
         assert!(chg.is_empty());
         assert!(!unm);
 
+        // anom-e3ff4588: verified gitdir/link/large git-status entries with identical `xy` + token
+        // stay unattributed across snapshots, while bare `dir:`, mutated digest/target/mtime,
+        // changed `xy`, `stat_err`, or disappearance (`a_tok == None`) stay fail-closed.
+        let b_nonfile = json!({
+            "in_git": true,
+            "root": "c:/repo",
+            "head": "abc",
+            "unmeasured": false,
+            "entries": {
+                "c:/repo/nested-repo": "??:gitdir:0123456789abcdef0123",
+                "c:/repo/submod": " M:gitdir:fedcba9876543210fedc",
+                "c:/repo/some-link": "??:link:0123456789abcdef:0:1795187872771632600",
+                "c:/repo/big.bin": " M:large:41943040:1795187872771632600",
+                "c:/repo/bare-dir": "??:dir:1795187872771632600",
+                "c:/repo/changed-nested": "??:gitdir:11111111111111111111",
+                "c:/repo/retargeted-link": "??:link:aaaaaaaaaaaaaaaa:0:100",
+                "c:/repo/staged-large": " M:large:41943040:100",
+                "c:/repo/unreadable": "??:stat_err",
+                "c:/repo/vanished-nested": "??:gitdir:22222222222222222222"
+            }
+        });
+        let a_nonfile = json!({
+            "in_git": true,
+            "root": "c:/repo",
+            "head": "abc",
+            "unmeasured": false,
+            "entries": {
+                "c:/repo/nested-repo": "??:gitdir:0123456789abcdef0123",
+                "c:/repo/submod": " M:gitdir:fedcba9876543210fedc",
+                "c:/repo/some-link": "??:link:0123456789abcdef:0:1795187872771632600",
+                "c:/repo/big.bin": " M:large:41943040:1795187872771632600",
+                "c:/repo/bare-dir": "??:dir:1795187872771632600",
+                "c:/repo/changed-nested": "??:gitdir:99999999999999999999",
+                "c:/repo/retargeted-link": "??:link:bbbbbbbbbbbbbbbb:0:100",
+                "c:/repo/staged-large": "M :large:41943040:100",
+                "c:/repo/unreadable": "??:stat_err"
+            }
+        });
+        let (chg_nf, unm_nf) = diff_git_snapshots_for_cmd(Some(&b_nonfile), Some(&a_nonfile), "");
+        assert!(!unm_nf);
+        assert_eq!(
+            chg_nf,
+            vec![
+                "c:/repo/bare-dir".to_string(),
+                "c:/repo/changed-nested".to_string(),
+                "c:/repo/retargeted-link".to_string(),
+                "c:/repo/staged-large".to_string(),
+                "c:/repo/unreadable".to_string(),
+                "c:/repo/vanished-nested".to_string(),
+            ],
+            "identical gitdir/link/large entries must stay unattributed while bare dir, digest/target/xy change, stat_err, and removal stay fail-closed"
+        );
+
         let tmp_bin = std::env::temp_dir().join(format!("cwg-mark-3mb-{}.bin", std::process::id()));
         fs::write(&tmp_bin, vec![0xABu8; 2_600_000]).unwrap();
         let tok_3mb = file_entry_token(&tmp_bin, "??:", None);
@@ -7337,5 +7481,187 @@ mod tests {
         assert!(chg_det.iter().any(|p| p.ends_with("/backend/migrations/357_pull_merge.sql")), "OID-changing switch before merge must fail closed: {:?}", chg_det);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_anom_e3ff4588_untouched_nested_git_repo_not_attributed() {
+        let base = std::env::temp_dir().join(format!(
+            "cwg-anom-e3ff4588-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("workspace");
+        let sub_origin = base.join("sub-origin");
+        let ws_tools = root.join("ws-tools");
+        let nested = root.join("claude-gemini-gateway");
+        fs::create_dir_all(&ws_tools).unwrap();
+        fs::create_dir_all(nested.join("tests")).unwrap();
+        fs::create_dir_all(sub_origin.join("src")).unwrap();
+
+        let run_g = |dir: &Path, args: &[&str]| {
+            let (rc, out, err) = rio::run_git(&dir.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} failed: {} {}", args, out, err);
+        };
+        // Origin repo to register as a real tracked git submodule (` M submod`).
+        run_g(&sub_origin, &["init", "-b", "main"]);
+        run_g(&sub_origin, &["config", "user.email", "t@example.com"]);
+        run_g(&sub_origin, &["config", "user.name", "Tester"]);
+        fs::write(sub_origin.join("README.md"), "sub v1\n").unwrap();
+        fs::write(sub_origin.join("src/auth.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        run_g(&sub_origin, &["add", "-A"]);
+        run_g(&sub_origin, &["commit", "-m", "init sub"]);
+
+        run_g(&root, &["init", "-b", "main"]);
+        run_g(&root, &["config", "user.email", "t@example.com"]);
+        run_g(&root, &["config", "user.name", "Tester"]);
+        fs::write(root.join(".gitignore"), "ws-tools/\n").unwrap();
+        fs::write(root.join("README.md"), "# Workspace\n").unwrap();
+        run_g(&root, &["add", ".gitignore", "README.md"]);
+        run_g(&root, &["commit", "-m", "init workspace"]);
+
+        run_g(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &sub_origin.to_string_lossy(),
+                "submod",
+            ],
+        );
+        run_g(&root, &["commit", "-m", "add submod"]);
+        let submod = root.join("submod");
+        // Make the tracked submodule pre-existing dirty (` M submod`).
+        fs::write(submod.join("README.md"), "sub pre-existing dirty\n").unwrap();
+
+        // Untracked nested git repository with its own test harness (`tests/` + `package.json`).
+        run_g(&nested, &["init", "-b", "main"]);
+        run_g(&nested, &["config", "user.email", "t@example.com"]);
+        run_g(&nested, &["config", "user.name", "Tester"]);
+        fs::write(
+            nested.join("package.json"),
+            r#"{"name":"gw","scripts":{"test":"jest"}}"#,
+        )
+        .unwrap();
+        run_g(&nested, &["add", "package.json"]);
+        run_g(&nested, &["commit", "-m", "init nested"]);
+
+        let script = ws_tools.join("opencode-efforts.mjs");
+        fs::write(&script, "console.log('ok');\n").unwrap();
+
+        let root_s = root.to_string_lossy().into_owned();
+        let nested_norm = rio::normalize_path(&nested.to_string_lossy());
+        let submod_norm = rio::normalize_path(&submod.to_string_lossy());
+        let script_norm = rio::normalize_path(&script.to_string_lossy());
+
+        let before = take_git_snapshot(&root_s, "", &[], None);
+        let nested_tok = before
+            .get("entries")
+            .and_then(|e| e.get(&nested_norm))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let submod_tok = before
+            .get("entries")
+            .and_then(|e| e.get(&submod_norm))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            nested_tok.starts_with("??:gitdir:"),
+            "expected untracked nested repo gitdir token for {}, got: {:?}",
+            nested_norm,
+            before.get("entries")
+        );
+        assert!(
+            submod_tok.starts_with(" M:gitdir:"),
+            "expected dirty submodule gitdir token for {}, got: {:?}",
+            submod_norm,
+            before.get("entries")
+        );
+
+        // 1. Untouched nested repo + untouched dirty submodule -> 0 changed paths.
+        let after_noop = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_noop, unm_noop) =
+            diff_git_snapshots_for_cmd(Some(&before), Some(&after_noop), "Write-Output ok");
+        assert!(!unm_noop);
+        assert!(
+            chg_noop.is_empty(),
+            "untouched pre-existing nested repo/submodule must not be attributed: {:?}",
+            chg_noop
+        );
+
+        // 2. Editing an existing tracked file inside the untracked nested repo (root dir mtime unchanged!) MUST attribute it.
+        fs::write(
+            nested.join("package.json"),
+            r#"{"name":"gw","scripts":{"test":"jest --edited"}}"#,
+        )
+        .unwrap();
+        let after_nested_edit = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_ne, unm_ne) =
+            diff_git_snapshots_for_cmd(Some(&after_noop), Some(&after_nested_edit), "echo mut");
+        assert!(!unm_ne && chg_ne == vec![nested_norm.clone()], "got: {:?}", chg_ne);
+
+        // 3. Creating a new file inside a subdirectory of the untracked nested repo MUST attribute it.
+        fs::write(nested.join("tests/new.test.js"), "test('x', () => {});\n").unwrap();
+        let after_nested_sub = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_ns, unm_ns) = diff_git_snapshots_for_cmd(
+            Some(&after_nested_edit),
+            Some(&after_nested_sub),
+            "echo mut",
+        );
+        assert!(!unm_ns && chg_ns == vec![nested_norm.clone()], "got: {:?}", chg_ns);
+
+        // 4. Committing inside the untracked nested repo (changing inner HEAD) MUST attribute it.
+        run_g(&nested, &["add", "-A"]);
+        run_g(&nested, &["commit", "-m", "inner commit"]);
+        let after_nested_commit = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_nc, unm_nc) = diff_git_snapshots_for_cmd(
+            Some(&after_nested_sub),
+            Some(&after_nested_commit),
+            "git commit",
+        );
+        assert!(!unm_nc && chg_nc == vec![nested_norm.clone()], "got: {:?}", chg_nc);
+
+        // 5. Editing an existing file inside a pre-existing dirty submodule (` M submod`) MUST attribute it.
+        fs::write(submod.join("src/auth.rs"), "pub fn ok() -> bool { false }\n").unwrap();
+        let after_sub_edit = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_se, unm_se) = diff_git_snapshots_for_cmd(
+            Some(&after_nested_commit),
+            Some(&after_sub_edit),
+            "echo mut",
+        );
+        assert!(!unm_se && chg_se == vec![submod_norm.clone()], "got: {:?}", chg_se);
+
+        // 6. Creating a new file in a subdirectory of the dirty submodule MUST attribute it.
+        fs::write(submod.join("src/new_file.rs"), "pub fn added() {}\n").unwrap();
+        let after_sub_new = take_git_snapshot(&root_s, "", &[], None);
+        let (chg_sn, unm_sn) = diff_git_snapshots_for_cmd(
+            Some(&after_sub_edit),
+            Some(&after_sub_new),
+            "echo mut",
+        );
+        assert!(!unm_sn && chg_sn == vec![submod_norm.clone()], "got: {:?}", chg_sn);
+
+        // Without the falsely attributed nested repo, the standalone script in a harness-free workspace does not require tests on STANDARD.
+        assert!(
+            !cwg_common::requires_tests(
+                "STANDARD",
+                &root_s,
+                std::slice::from_ref(&script_norm),
+                None,
+                &root_s,
+            ),
+            "STANDARD edit to gitignored standalone .mjs without test harness must not require tests"
+        );
+        // Contrast: if the nested repo WERE attributed, its tests/ + package.json would flip requires_tests to true.
+        assert!(cwg_common::requires_tests(
+            "STANDARD",
+            &root_s,
+            &[nested_norm, script_norm],
+            None,
+            &root_s,
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
