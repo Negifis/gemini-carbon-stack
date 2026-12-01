@@ -3025,6 +3025,316 @@ pub fn last_mark_fp(marker: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+pub const CAUSE_CLEAN_REMOTE_MERGE_SYNC: &str = "clean_remote_merge_sync";
+pub const CAUSE_STOP_CATCHUP_UNMEASURED_EDIT: &str = "stop_catchup_unmeasured_edit";
+
+pub fn clear_clean_head_fields(obj: &mut Map<String, Value>) {
+    obj.remove("clean_head");
+    obj.remove("clean_head_fp");
+    obj.remove("clean_head_ts");
+}
+
+pub fn last_mark_cause(marker: &Value) -> Option<&str> {
+    marker
+        .get("content_marks")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .and_then(|o| o.get("cause"))
+        .and_then(|v| v.as_str())
+}
+
+pub fn git_tree_oid(git_root: &str, rev: &str) -> Option<String> {
+    if git_root.is_empty() || rev.is_empty() {
+        return None;
+    }
+    let (rc, out, _) = rio::run_git(
+        git_root,
+        &["rev-parse", "--verify", "-q", &format!("{}^{{tree}}", rev)],
+        3.0,
+    );
+    let t = out.trim();
+    if rc == 0 && is_git_oid(t) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn git_diff_tree_subset_of_paths(
+    git_root: &str,
+    from_oid: &str,
+    to_oid: &str,
+    dpaths: &[String],
+    base_dir: &str,
+) -> bool {
+    if !is_git_oid(from_oid) || !is_git_oid(to_oid) {
+        return false;
+    }
+    let (rc, out, _) = rio::run_git(
+        git_root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            "--no-renames",
+            from_oid,
+            to_oid,
+        ],
+        4.0,
+    );
+    if rc != 0 {
+        return false;
+    }
+    let eff_base = if base_dir.is_empty() { git_root } else { base_dir };
+    let allowed: HashSet<String> = dpaths
+        .iter()
+        .map(|p| rio::fold_path(&resolve_against_cwd(p, eff_base)))
+        .collect();
+    out.split('\0').filter(|rel| !rel.is_empty()).all(|rel| {
+        let abs = Path::new(git_root).join(rel);
+        allowed.contains(&rio::fold_path(&abs.to_string_lossy()))
+    })
+}
+
+pub fn verify_worktree_clean(git_root: &str) -> Result<(), String> {
+    if git_root.is_empty() || !Path::new(git_root).is_dir() {
+        return Err("outside git repository".to_string());
+    }
+    // SAFETY: Check tracked, staged, and unignored untracked cleanliness across the entire repository (`--untracked-files=normal` overrides `status.showUntrackedFiles=no`) so dirty or untracked files outside `marker.paths` cannot ride along on a clean merge sync.
+    let (rc, out, _) = rio::run_git(
+        git_root,
+        &["status", "--porcelain=v1", "--untracked-files=normal"],
+        4.0,
+    );
+    if rc != 0 {
+        return Err("git status failed while checking worktree cleanliness".to_string());
+    }
+    if !out.trim().is_empty() {
+        return Err("working tree or index is not clean".to_string());
+    }
+    Ok(())
+}
+
+pub fn verify_paths_clean_in_git_root(
+    git_root: &str,
+    dpaths: &[String],
+    base_dir: &str,
+    include_ignored: bool,
+) -> Result<(), String> {
+    if dpaths.is_empty() {
+        return Ok(());
+    }
+    if git_root.is_empty() || !Path::new(git_root).is_dir() {
+        return Err("outside git repository, durable edits cannot be proven restored".to_string());
+    }
+    let eff_base = if base_dir.is_empty() { git_root } else { base_dir };
+    let norm_root = rio::normalize_path(git_root);
+    let fold_root = rio::fold_path(&norm_root);
+    // SAFETY: Fail closed if any edited path belongs to a different enclosing git root (e.g. a nested worktree inside a parent repo whose `git status` ignores nested `.git` entries).
+    let mut verified_dirs: HashSet<String> = HashSet::new();
+    let mut query_paths: Vec<String> = Vec::with_capacity(dpaths.len());
+    for p in dpaths {
+        let abs_p = resolve_against_cwd(p, eff_base);
+        let pdir = Path::new(&abs_p)
+            .parent()
+            .map(|d| rio::fold_path(&d.to_string_lossy()))
+            .unwrap_or_default();
+        if !verified_dirs.contains(&pdir) {
+            let Some(enclosing) = find_enclosing_git_root(&abs_p) else {
+                return Err(
+                    "candidate edit path has no enclosing git repository; cannot prove restored"
+                        .to_string(),
+                );
+            };
+            if rio::fold_path(&enclosing) != fold_root {
+                return Err(
+                    "candidate edits span a different git worktree than marker git_root; cannot prove restored"
+                        .to_string(),
+                );
+            }
+            verified_dirs.insert(pdir);
+        }
+        let q = Path::new(&abs_p)
+            .strip_prefix(Path::new(&norm_root))
+            .ok()
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(abs_p);
+        query_paths.push(q);
+    }
+    // INVARIANT: Chunk pathspec args under 16 KB so large candidates (200+ files) never overflow Windows' 32 KB `CreateProcessW` limit.
+    const MAX_CHUNK_BYTES: usize = 16_000;
+    let mut idx = 0usize;
+    while idx < query_paths.len() {
+        let chunk_start = idx;
+        let mut args: Vec<&str> = vec!["status", "--porcelain=v1"];
+        if include_ignored {
+            args.push("--ignored=matching");
+        }
+        args.push("--");
+        let mut chunk_bytes = 0usize;
+        while idx < query_paths.len() {
+            let add_len = query_paths[idx].len() + 3;
+            if chunk_bytes > 0 && chunk_bytes + add_len > MAX_CHUNK_BYTES {
+                break;
+            }
+            args.push(query_paths[idx].as_str());
+            chunk_bytes += add_len;
+            idx += 1;
+        }
+        let (rc, out, _) = rio::run_git(git_root, &args, 4.0);
+        if rc != 0 {
+            return Err("git status failed while checking restoration".to_string());
+        }
+        if !out.trim().is_empty() {
+            let mut dirty_names: Vec<String> = out
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| l.get(3..))
+                .map(|raw| {
+                    let target = raw.rsplit_once(" -> ").map_or(raw, |(_, rhs)| rhs).trim();
+                    let unq = target.trim_matches('"');
+                    unq.rsplit(['/', '\\']).next().unwrap_or(unq).to_string()
+                })
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            if dirty_names.is_empty() {
+                dirty_names = dpaths[chunk_start..idx]
+                    .iter()
+                    .take(3)
+                    .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p.as_str()).to_string())
+                    .collect();
+            }
+            return Err(format!(
+                "durable candidate files remain modified in working tree ({})",
+                dirty_names.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn maybe_stamp_clean_head_with_paths(
+    marker: &mut Value,
+    dpaths: &[String],
+    last_fp: &str,
+    from_pre_review_sync: bool,
+    moved_head_from: Option<&str>,
+) -> bool {
+    let git_root = val_to_str(marker.get("git_root"));
+    if dpaths.is_empty() || last_fp.is_empty() || git_root.is_empty() || !Path::new(&git_root).is_dir() {
+        return false;
+    }
+    let last_cause = last_mark_cause(marker);
+    if !from_pre_review_sync && last_cause == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT) {
+        return false;
+    }
+    let cur_ch = val_to_str(marker.get("clean_head"));
+    let cur_fp = val_to_str(marker.get("clean_head_fp"));
+    if last_cause == Some(CAUSE_CLEAN_REMOTE_MERGE_SYNC) && is_git_oid(&cur_ch) && cur_fp == last_fp {
+        return false;
+    }
+    let head = rio::git_head_oid(&git_root);
+    if !is_git_oid(&head) || (cur_ch == head && cur_fp == last_fp) {
+        return false;
+    }
+    let cwd = val_to_str(marker.get("cwd"));
+    let mut same_tree_update = false;
+    if is_git_oid(&cur_ch) && cur_fp == last_fp {
+        // SAFETY: Once `clean_head` is bound to `last_fp`, allow moving it only when the full repository tree OID is identical (e.g. `git commit --amend -m ...`), never to a commit that modified other files outside `marker.paths`.
+        same_tree_update = git_tree_oid(&git_root, &cur_ch)
+            .zip(git_tree_oid(&git_root, &head))
+            .is_some_and(|(t1, t2)| t1 == t2);
+        if !same_tree_update {
+            return false;
+        }
+    } else if !from_pre_review_sync {
+        // SAFETY: Outside pre-review sync (where Codex is about to review `head` directly), allow initial `clean_head` binding only when this command moved `HEAD` AND every file changed in `opening_head..head` is already tracked in `dpaths`, blocking side-terminal commits touching other files.
+        let moved_here = moved_head_from.is_some_and(|bh| bh != head);
+        let opening_head = val_to_str(marker.get("opening_head"));
+        if !moved_here
+            || !git_diff_tree_subset_of_paths(&git_root, &opening_head, &head, dpaths, &cwd)
+        {
+            return false;
+        }
+    }
+    if verify_worktree_clean(&git_root).is_err() {
+        return false;
+    }
+    if verify_paths_clean_in_git_root(&git_root, dpaths, &cwd, true).is_err() {
+        return false;
+    }
+    if !same_tree_update {
+        let disk_fp = content_fingerprint(dpaths, MAX_FINGERPRINT_FILE_BYTES);
+        if disk_fp != last_fp {
+            return false;
+        }
+    }
+    let last_mark_ts = marker
+        .get("content_marks")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .map(|m| val_to_f64(m.get("ts")))
+        .unwrap_or(0.0);
+    // INVARIANT: On a same-tree update (`git commit --amend -m`), preserve any higher `clean_head_ts` lower bound (e.g. from a pre-review sync on a side-terminal commit) so amending never backdates coverage to an earlier review.
+    let prev_ch_ts = if same_tree_update {
+        val_to_f64(marker.get("clean_head_ts"))
+    } else {
+        0.0
+    };
+    let base_ts = last_mark_ts
+        .max(val_to_f64(marker.get("last_durable_ts")))
+        .max(prev_ch_ts);
+    // INVARIANT: When `sync_marker_before_review` binds an unrecorded `clean_head` (e.g. after a rebase or external commit right before review), anchor `clean_head_ts` at `now_sec()` (<= the upcoming review's `launch_ts`) so prior reviews cannot inherit the new commit.
+    let anchor_ts = if from_pre_review_sync && (!is_git_oid(&cur_ch) || cur_fp != last_fp) {
+        now_sec().max(base_ts)
+    } else {
+        base_ts
+    };
+    if let Some(obj) = marker.as_object_mut() {
+        obj.insert("clean_head".to_string(), Value::String(head));
+        obj.insert("clean_head_fp".to_string(), Value::String(last_fp.to_string()));
+        obj.insert("clean_head_ts".to_string(), json!(anchor_ts));
+        return true;
+    }
+    false
+}
+
+pub fn maybe_stamp_clean_head(
+    marker: &mut Value,
+    from_pre_review_sync: bool,
+    moved_head_from: Option<&str>,
+) -> bool {
+    let Some(last_fp) = last_mark_fp(marker).map(str::to_string) else {
+        return false;
+    };
+    let git_root = val_to_str(marker.get("git_root"));
+    if git_root.is_empty() {
+        return false;
+    }
+    let last_cause = last_mark_cause(marker);
+    if !from_pre_review_sync && last_cause == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT) {
+        return false;
+    }
+    if last_cause == Some(CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+        && is_git_oid(&val_to_str(marker.get("clean_head")))
+        && val_to_str(marker.get("clean_head_fp")) == last_fp
+    {
+        return false;
+    }
+    let dpaths = durable_paths_from_val(marker.get("paths"));
+    maybe_stamp_clean_head_with_paths(
+        marker,
+        &dpaths,
+        &last_fp,
+        from_pre_review_sync,
+        moved_head_from,
+    )
+}
+
 fn pending_delta_stem(ent: &fs::DirEntry) -> Option<String> {
     if !ent.file_type().map_or(false, |ft| ft.is_file()) {
         return None;
@@ -3401,6 +3711,7 @@ pub fn apply_pending_marker_deltas(
                     "current_diff_hash".to_string(),
                     Value::String(exact_fp.unwrap_or("").to_string()),
                 );
+                clear_clean_head_fields(m);
                 let prev_dur = m.get("last_durable_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 m.insert("last_durable_ts".to_string(), json!(prev_dur.max(rts)));
                 let edits = m.get("edits").and_then(|v| v.as_i64()).unwrap_or(0) + 1;

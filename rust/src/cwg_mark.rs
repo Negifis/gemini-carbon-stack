@@ -3878,6 +3878,9 @@ fn update_candidate_marker_unlocked(
                     m.insert("unmeasured_shell_edit".to_string(), Value::Bool(true));
                 }
             }
+            if changed_fp || added_new_path {
+                cwg_common::clear_clean_head_fields(m);
+            }
         }
         cwg_common::trim_content_marks(&mut marker, marks);
         let has_round_id = marker
@@ -5529,7 +5532,89 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
             return Err(format!("Failed to persist shell candidate marker delta for session {}", session));
         }
     }
+    if !unmeasured && json_truthy(after_snap.get("in_git")) {
+        maybe_record_clean_head_from_snap(&session, before_snap.as_ref(), &after_snap);
+    }
     Ok(())
+}
+
+fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>, after_snap: &Value) {
+    let a_head = after_snap
+        .get("head")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let a_root = after_snap
+        .get("root")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !cwg_common::is_git_oid(a_head) || a_root.is_empty() {
+        return;
+    }
+    let mp = cwg_common::marker_path(session);
+    if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
+        return;
+    }
+    let empty_entries = Map::new();
+    let a_entries = after_snap
+        .get("entries")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty_entries);
+    if !a_entries.is_empty() {
+        return;
+    }
+    let b_head = before_snap
+        .filter(|b| json_truthy(b.get("in_git")))
+        .and_then(|b| b.get("head"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fold_a_root = rio::fold_path(a_root);
+    rio::with_file_lock(&cwg_common::marker_lock_path(session), 5.0, 30.0, |locked| {
+        if !locked {
+            return;
+        }
+        let raw = rio::read_json(&mp);
+        let (merged_opt, consumed_ids) =
+            cwg_common::apply_pending_marker_deltas(session, raw.as_ref());
+        let Some(mut marker) = merged_opt else {
+            return;
+        };
+        if !marker.is_object() || json_truthy(marker.get("closed")) {
+            return;
+        }
+        let m_root = marker.get("git_root").and_then(|v| v.as_str()).unwrap_or("");
+        if m_root.is_empty() || rio::fold_path(m_root) != fold_a_root {
+            return;
+        }
+        let Some(last_fp) = cwg_common::last_mark_fp(&marker).map(str::to_string) else {
+            return;
+        };
+        let last_cause = cwg_common::last_mark_cause(&marker);
+        if last_cause == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT) {
+            return;
+        }
+        let cur_ch = marker.get("clean_head").and_then(|v| v.as_str()).unwrap_or("");
+        let cur_fp = marker.get("clean_head_fp").and_then(|v| v.as_str()).unwrap_or("");
+        if (cur_ch == a_head && cur_fp == last_fp)
+            || (last_cause == Some(cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+                && cwg_common::is_git_oid(cur_ch)
+                && cur_fp == last_fp)
+        {
+            return;
+        }
+        let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
+        if dpaths.is_empty() {
+            return;
+        }
+        if cwg_common::maybe_stamp_clean_head_with_paths(&mut marker, &dpaths, &last_fp, false, b_head)
+            && rio::write_json(&mp, &marker).is_ok()
+            && !consumed_ids.is_empty()
+        {
+            cwg_common::ack_pending_marker_deltas(session, &consumed_ids);
+        }
+    });
 }
 
 pub fn evaluate_post_tool_use(payload: &Value) -> i32 {

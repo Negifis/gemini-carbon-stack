@@ -2091,7 +2091,7 @@ struct ReviewArgs {
     closure: bool, phase: String, timeout: Option<i64>, pretty: bool,
 }
 
-fn sync_marker_before_review(eff_session: &str) -> Result<(), &'static str> {
+fn sync_marker_before_review(eff_session: &str, stamp_clean_head: bool) -> Result<(), &'static str> {
     if eff_session.is_empty() { return Ok(()); }
     let skey = rio::safe_key(eff_session, "default");
     let mfile = cwg_common::marker_path(&skey);
@@ -2102,7 +2102,10 @@ fn sync_marker_before_review(eff_session: &str) -> Result<(), &'static str> {
         let (merged_opt, cids) = cwg_common::apply_pending_marker_deltas(&skey, raw_m.as_ref());
         if let Some(merged) = merged_opt {
             if merged.is_object() && !json_truthy(merged.get("closed")) {
-                let caught = crate::cwg_stop::catch_up_unmeasured_changes(&merged);
+                let mut caught = crate::cwg_stop::catch_up_unmeasured_changes(&merged);
+                if stamp_clean_head {
+                    cwg_common::maybe_stamp_clean_head(&mut caught, true, None);
+                }
                 if !cids.is_empty() || Some(&caught) != raw_m.as_ref() {
                     if rio::write_json(&mfile, &caught).is_err() { return Err("marker_sync_write_failed"); }
                     if !cids.is_empty() { cwg_common::ack_pending_marker_deltas(&skey, &cids); }
@@ -2696,7 +2699,7 @@ fn cmd_review_in_dir(args: &ReviewArgs, invocation_dir: &Path) -> i32 {
         FlightLockResult::Busy => return fail_json("concurrent_review_in_flight", "Another `carbon-stack codex-lane review` is already running for this session and repository; wait for it to finish instead of running parallel reviews.", json!({ "review_in_progress": true, "round_consumed": false }), args.pretty),
         FlightLockResult::Io(detail) => return fail_json("CARBON_STACK_HOME is not writable in sandbox; re-run `carbon-stack codex-lane review` with BypassSandbox=true", "", json!({ "sandbox_blocked": true, "detail": detail }), args.pretty),
     };
-    if let Err(e) = sync_marker_before_review(&eff_session) {
+    if let Err(e) = sync_marker_before_review(&eff_session, false) {
         return fail_json(e, "Failed to synchronize candidate marker fingerprint before review; retry `carbon-stack codex-lane review` once marker lock/storage is available.", json!({ "round_consumed": false }), args.pretty);
     }
     // INVARIANT: Validate allowed review roots and latch `cycle_review_root` atomically under `marker_lock_path` before latching XHIGH, mutating closure_halt, or spawning Codex so concurrent reviews or sibling STANDARD worktrees can never race past the lock or poison closure state.
@@ -2917,6 +2920,12 @@ fn cmd_review_in_dir(args: &ReviewArgs, invocation_dir: &Path) -> i32 {
             Err(PacketReserveError::Io(d)) => return fail_json("CARBON_STACK_HOME is not writable in sandbox; re-run `carbon-stack codex-lane review` with BypassSandbox=true", "", json!({ "sandbox_blocked": true, "detail": d }), args.pretty),
         }
         let mut pkt_guard = PacketCleanupGuard { review_id: active_rid.clone(), owner_nonce: nonce.clone(), committed: false };
+        // INVARIANT: Stamp `clean_head` only AFTER all parameter checks and exclusive packet reservation succeed, right before capturing `launch_ts`, so any rejected invocation never mutates `clean_head` or `clean_head_ts`.
+        if att_idx == 0 {
+            if let Err(e) = sync_marker_before_review(&eff_session, true) {
+                return fail_json(e, "Failed to stamp clean_head before review launch; retry `carbon-stack codex-lane review`.", json!({ "round_consumed": false }), args.pretty);
+            }
+        }
         launch_ts = now_sec();
         let cmd_args = build_codex_exec_args(review_root, effort, &eff_model, cur_res);
         let outcome = exec_codex_once(&binary, &cmd_args, &prompt, review_root, eff_timeout, &active_rid, phase, args.xhigh, args.pretty);
@@ -8420,5 +8429,134 @@ print(verdict)
         let cls_d6_hi = active_cycle_closure_summary_with_risk(sess_d6, &repo_s, "", "");
         assert_eq!(cls_d6_hi.counted_ordinary_rounds, 1, "HIGH elevation after --closure --new-session must NOT re-hydrate 3 pre-simplify rounds");
         assert!(!cls_d6_hi.has_round_cap_escalate);
+    }
+
+    #[test]
+    fn test_rejected_pre_launch_never_stamps_clean_head() {
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempTestDir::new("cl-clean-head-post-guard");
+        let (sh, br, sd, rd, bin_dir) = (
+            tmp.0.join("sh"),
+            tmp.0.join("br"),
+            tmp.0.join("sd"),
+            tmp.0.join("repo"),
+            tmp.0.join("bin"),
+        );
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&rd).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let _mock_bin = write_mock_codex_bin(&bin_dir);
+
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&rd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let app_p = rd.join("app.rs");
+        fs::write(&app_p, "pub fn v1() -> i32 { 1 }\n").unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "-m", "initial"]);
+        let head_oid = git(&["rev-parse", "HEAD"]);
+
+        let old_path = env::var_os("PATH").unwrap_or_default();
+        let mut path_entries = vec![bin_dir.clone()];
+        path_entries.extend(env::split_paths(&old_path));
+        let new_path = env::join_paths(path_entries).unwrap().to_string_lossy().into_owned();
+        let _env = EnvVarGuard::set(&[
+            ("CARBON_STACK_HOME", Some(&sh.to_string_lossy())),
+            ("ANTIGRAVITY_BRAIN_ROOT", Some(&br.to_string_lossy())),
+            ("CARBON_CODEX_SESSIONS_DIR", Some(&sd.to_string_lossy())),
+            ("CARBON_CODEX_BIN", None),
+            ("PATH", Some(&new_path)),
+        ]);
+        reset_breaker();
+
+        let repo_s = rd.to_string_lossy().into_owned();
+        let app_norm = rio::normalize_path(&app_p.to_string_lossy());
+        let fp1 = cwg_common::content_fingerprint(std::slice::from_ref(&app_norm), cwg_common::MAX_FINGERPRINT_FILE_BYTES);
+        let first_ts = now_sec() - 60.0;
+
+        let setup_session = |sess: &str| {
+            let sw_dir = br.join(sess).join(".system_generated").join("swarm");
+            fs::create_dir_all(&sw_dir).unwrap();
+            let wname = cwg_common::simplify_swarm_worker_for_lane(cwg_common::SIMPLIFY_LANE).to_string();
+            let brief = cwg_common::build_fixed_simplify_brief(cwg_common::SIMPLIFY_LANE, "Bounded diff scope").unwrap();
+            let l_iso = crate::win32_sqlite::format_iso_utc(first_ts + 2.0);
+            let d_iso = crate::win32_sqlite::format_iso_utc(first_ts + 4.0);
+            let mut members = Map::new();
+            members.insert(wname.clone(), json!({
+                "role": "worker", "conversation_id": format!("cid-simp-{}", sess),
+                "model": cwg_common::SONNET_HIGH_MODEL, "brief": brief, "state": "killed", "killed": true,
+            }));
+            fs::write(sw_dir.join("members.json"), json!({"members": members}).to_string()).unwrap();
+            let board = format!(
+                "{}\n{}\n",
+                json!({"seq": 1, "agent": "coordinator", "time": l_iso, "text": format!("@{} {}", wname, brief)}),
+                json!({"seq": 2, "agent": wname, "time": d_iso, "text": "@coordinator [done] No actionable simplify issues."}),
+            );
+            fs::write(sw_dir.join("board.jsonl"), board).unwrap();
+            rio::write_json(&cwg_common::marker_path(sess), &json!({
+                "session": sess, "first_ts": first_ts, "last_durable_ts": first_ts + 1.0,
+                "cwd": rio::normalize_path(&repo_s), "git_root": rio::normalize_path(&repo_s),
+                "paths": [app_norm.clone()],
+                "content_marks": [{"ts": first_ts + 1.0, "fp": fp1, "unknown": false}],
+                "gate_max_review_rounds": 4, "closed": false,
+            })).unwrap();
+        };
+
+        // 1. Rejected by `validate_live_custom_timeout` (`--timeout 60` without timeout continuation) MUST NOT stamp `clean_head`.
+        let sess_to = "sess-reject-timeout-clean-head";
+        setup_session(sess_to);
+        let rc_to = run_cli(&[
+            "review".into(), "--timeout".into(), "60".into(),
+            "--cwd".into(), repo_s.clone(), "--session".into(), sess_to.into(),
+            "--summary".into(), "rejected short timeout".into(),
+        ]);
+        assert_eq!(rc_to, 2, "short --timeout 60 must be rejected before launch");
+        let m_to = rio::read_json(&cwg_common::marker_path(sess_to)).unwrap();
+        assert!(m_to.get("clean_head").is_none(), "rejected timeout invocation must not stamp clean_head: {}", m_to);
+        assert!(m_to.get("clean_head_ts").is_none(), "rejected timeout invocation must not stamp clean_head_ts: {}", m_to);
+
+        // 2. Rejected by `ordinary_round_cap_reached` (after `check_review_cycle_guards`) MUST NOT stamp `clean_head`.
+        let sess_cap = "sess-reject-cap-clean-head";
+        setup_session(sess_cap);
+        assert!(save_lane_thread_state(sess_cap, &repo_s, first_ts, cwg_common::CODEX_SOL_MODEL, "medium", json!({
+            "session_id": "sid-cap-old", "ordinary_rounds_completed": 4, "closure_passes_completed": 0,
+            "escalated": false, "xhigh": false, "last_review_output": "VERDICT: REVISE", "updated_ts": first_ts + 10.0,
+        })));
+        let rc_cap = run_cli(&[
+            "review".into(), "--cwd".into(), repo_s.clone(), "--session".into(), sess_cap.into(),
+            "--summary".into(), "rejected ordinary cap".into(),
+        ]);
+        assert_eq!(rc_cap, 2, "ordinary_round_cap_reached must reject before launch");
+        let m_cap = rio::read_json(&cwg_common::marker_path(sess_cap)).unwrap();
+        assert!(m_cap.get("clean_head").is_none(), "rejected cap invocation must not stamp clean_head: {}", m_cap);
+        assert!(m_cap.get("clean_head_ts").is_none(), "rejected cap invocation must not stamp clean_head_ts: {}", m_cap);
+
+        // 3. Valid launch (all checks + packet reservation pass) stamps `clean_head` with `clean_head_ts <= launch_ts`.
+        let rc_ok = run_cli(&[
+            "review".into(), "--cwd".into(), repo_s.clone(), "--session".into(), sess_to.into(),
+            "--summary".into(), "FORCE_ORDINARY_APPROVED_MOCK valid launch".into(),
+        ]);
+        assert_eq!(rc_ok, 0, "valid review launch must succeed");
+        let m_ok = rio::read_json(&cwg_common::marker_path(sess_to)).unwrap();
+        assert_eq!(m_ok.get("clean_head").and_then(Value::as_str), Some(head_oid.as_str()));
+        let ch_ts = val_to_f64(m_ok.get("clean_head_ts"));
+        let saved_ok = active_thread_state_for_lane(sess_to, &repo_s, Some(first_ts), cwg_common::CODEX_SOL_MODEL, "medium").unwrap();
+        let lts = val_to_f64(saved_ok.get("last_launch_ts"));
+        assert!(ch_ts > 0.0 && lts > 0.0 && ch_ts <= lts, "clean_head_ts ({}) must be stamped <= launch_ts ({})", ch_ts, lts);
     }
 }

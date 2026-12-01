@@ -396,7 +396,34 @@ pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Val
         .unwrap_or_default();
     let last_fp_opt = cwg_common::last_mark_fp(marker);
 
-    if now_fp_opt != last_fp_opt {
+    let recovering_catchup =
+        cwg_common::last_mark_cause(marker) == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT);
+    if now_fp_opt != last_fp_opt || recovering_catchup {
+        if let Some(now_s) = now_fp_opt {
+            if let Some((clean_head, anchor_ts, keep_len)) = clean_head_sync_anchor(marker, &marks) {
+                if is_clean_remote_merge_sync(marker, &dpaths, &clean_head) {
+                    // INVARIANT: A cryptographically proven clean remote merge sync of `clean_head` restores `anchor_ts` (discarding any transient stale-trunk `stop_catchup_unmeasured_edit` marks) without bumping `last_durable_ts`, so pre-merge reviews/tests remain valid if and only if they already covered `clean_head`.
+                    marks.truncate(keep_len);
+                    marks.push(json!({
+                        "ts": anchor_ts,
+                        "fp": now_s,
+                        "cause": cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC,
+                    }));
+                    let mut updated = marker.clone();
+                    cwg_common::trim_content_marks(&mut updated, marks);
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("last_durable_ts".to_string(), json!(anchor_ts));
+                        obj.insert("current_diff_hash".to_string(), Value::String(now_s.to_string()));
+                        obj.insert("clean_head_fp".to_string(), Value::String(now_s.to_string()));
+                        obj.insert("clean_head_ts".to_string(), json!(anchor_ts));
+                    }
+                    return updated;
+                }
+            }
+        }
+        if now_fp_opt == last_fp_opt {
+            return marker.clone();
+        }
         let raw_now = at_ts.unwrap_or_else(now_sec);
         let prev_dur = val_to_f64(marker.get("last_durable_ts"));
         let prev_last = val_to_f64(marker.get("last_ts"));
@@ -419,10 +446,11 @@ pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Val
         marks.push(json!({
             "ts": now,
             "fp": fp_val,
-            "cause": "stop_catchup_unmeasured_edit",
+            "cause": cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT,
         }));
         let mut updated = marker.clone();
         cwg_common::trim_content_marks(&mut updated, marks);
+        // INVARIANT: Keep `clean_head`/`clean_head_fp`/`clean_head_ts` intact across transient `stop_catchup_unmeasured_edit` (e.g. an intermediate Stop on stale trunk before `git pull --ff-only`); durable tool edits clear them in `cwg_mark`/`cwg_common`.
         if let Some(obj) = updated.as_object_mut() {
             obj.insert("last_durable_ts".to_string(), json!(now));
             obj.insert("last_ts".to_string(), json!(now));
@@ -440,26 +468,351 @@ pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Val
     marker.clone()
 }
 
-fn kept_commit_blocker(root: &str, start: &str, since_ts: f64) -> Option<String> {
+fn clean_head_sync_anchor(marker: &Value, marks: &[Value]) -> Option<(String, f64, usize)> {
+    let clean_head = val_to_str(marker.get("clean_head"));
+    let clean_head_fp = val_to_str(marker.get("clean_head_fp"));
+    if !cwg_common::is_git_oid(&clean_head) || clean_head_fp.is_empty() || marks.is_empty() {
+        return None;
+    }
+    let mut keep_len = marks.len();
+    while keep_len > 0 {
+        let cause = marks[keep_len - 1]
+            .get("cause")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if cause == cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT {
+            keep_len -= 1;
+        } else {
+            break;
+        }
+    }
+    if keep_len == 0 {
+        return None;
+    }
+    let anchor = &marks[keep_len - 1];
+    let anchor_fp = anchor.get("fp").and_then(|v| v.as_str()).unwrap_or("");
+    if anchor_fp != clean_head_fp {
+        return None;
+    }
+    let stored_ts = val_to_f64(marker.get("clean_head_ts"));
+    let anchor_ts = if stored_ts > 0.0 {
+        stored_ts
+    } else if keep_len == marks.len() {
+        val_to_f64(anchor.get("ts")).max(val_to_f64(marker.get("last_durable_ts")))
+    } else {
+        val_to_f64(anchor.get("ts"))
+    };
+    if anchor_ts <= 0.0 {
+        return None;
+    }
+    Some((clean_head, anchor_ts, keep_len))
+}
+
+fn made_here_commit_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(?:commit(?: \((?:amend|initial|merge)\))?|cherry-pick|revert|am|rebase(?: -i)? \((?:pick|continue|reword|squash|fixup|edit)\)|(?:merge|pull)\b[^:]*: Merge made)").expect("made_here_commit_re"));
-    let (rc, out, _) = rio::run_git(root, &["reflog", "show", "--date=unix", "--format=%H %gd %gs", "HEAD"], 3.0);
-    if rc != 0 { return None; }
-    let since_sec = since_ts.floor() as i64;
-    let mut made = Vec::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:commit(?: \((?:amend|initial|merge)\))?|cherry-pick|revert|am|rebase(?: -i)? \((?:pick|continue|reword|squash|fixup|edit)\)|(?:merge|pull)\b[^:]*: Merge made)")
+            .expect("made_here_commit_re")
+    })
+}
+
+fn collect_reflog_made_commits(
+    out: &str,
+    since_sec: i64,
+    exclude_oid: &str,
+    max_unique: usize,
+    made: &mut Vec<String>,
+) {
+    let re = made_here_commit_re();
     for line in out.lines() {
         let mut sp = line.splitn(3, ' ');
-        let (Some(c), Some(sel), Some(subj)) = (sp.next(), sp.next(), sp.next()) else { continue; };
-        let ok_t = sel.split_once("@{").and_then(|(_, r)| r.strip_suffix('}')).and_then(|d| d.parse::<i64>().ok()).is_some_and(|t| t + 1 >= since_sec);
-        if ok_t && c != start && re.is_match(subj) && !made.contains(&c) { made.push(c); }
+        let (Some(c), Some(sel), Some(subj)) = (sp.next(), sp.next(), sp.next()) else {
+            continue;
+        };
+        let ok_t = sel
+            .split_once("@{")
+            .and_then(|(_, r)| r.strip_suffix('}'))
+            .and_then(|d| d.parse::<i64>().ok())
+            .is_some_and(|t| t + 1 >= since_sec);
+        if ok_t && c != exclude_oid && re.is_match(subj) && !made.iter().any(|x| x == c) {
+            made.push(c.to_string());
+            if made.len() > max_unique {
+                break;
+            }
+        }
     }
+}
+
+fn linked_worktree_paths(root: &str) -> Result<Vec<String>, ()> {
+    let (rc, out, _) = rio::run_git(root, &["worktree", "list", "--porcelain"], 3.0);
+    if rc != 0 {
+        return Err(());
+    }
+    let fold_root = rio::fold_path(root);
+    let mut extra = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_bare = false;
+    let flush = |cp: &mut Option<String>, cb: &mut bool, dst: &mut Vec<String>| {
+        if let Some(p) = cp.take() {
+            if !*cb && rio::fold_path(&p) != fold_root && Path::new(&p).is_dir() {
+                dst.push(p);
+            }
+        }
+        *cb = false;
+    };
+    for line in out.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            flush(&mut cur_path, &mut cur_bare, &mut extra);
+        } else if let Some(p) = s.strip_prefix("worktree ") {
+            flush(&mut cur_path, &mut cur_bare, &mut extra);
+            cur_path = Some(p.trim().to_string());
+        } else if s == "bare" {
+            cur_bare = true;
+        }
+    }
+    flush(&mut cur_path, &mut cur_bare, &mut extra);
+    Ok(extra)
+}
+
+fn local_made_commits_since(
+    root: &str,
+    since_ts: f64,
+    exclude_oid: &str,
+    max_unique: usize,
+    include_all_worktrees: bool,
+) -> Result<Vec<String>, ()> {
+    let since_sec = since_ts.floor() as i64;
+    let mut made = Vec::new();
+    let args: &[&str] = if include_all_worktrees {
+        &["log", "-g", "--branches", "--date=unix", "--format=%H %gd %gs", "HEAD"]
+    } else {
+        &["reflog", "show", "--date=unix", "--format=%H %gd %gs", "HEAD"]
+    };
+    let (rc, out, _) = rio::run_git(root, args, 4.0);
+    if rc != 0 {
+        return Err(());
+    }
+    collect_reflog_made_commits(&out, since_sec, exclude_oid, max_unique, &mut made);
+    if include_all_worktrees && made.len() <= max_unique {
+        let linked = linked_worktree_paths(root)?;
+        for wt in linked {
+            let (rc_wt, wt_out, _) = rio::run_git(
+                &wt,
+                &["reflog", "show", "--date=unix", "--format=%H %gd %gs", "HEAD"],
+                3.0,
+            );
+            if rc_wt != 0 {
+                return Err(());
+            }
+            collect_reflog_made_commits(&wt_out, since_sec, exclude_oid, max_unique, &mut made);
+            if made.len() > max_unique {
+                break;
+            }
+        }
+    }
+    Ok(made)
+}
+
+fn filter_commits_not_in<'a>(
+    root: &str,
+    commits: Vec<&'a str>,
+    excluded_base: &str,
+) -> Result<Vec<&'a str>, ()> {
+    if commits.is_empty() {
+        return Ok(commits);
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(commits.len() + 3);
+    args.push("rev-list");
+    args.extend(commits.iter().copied());
+    args.extend(["--not", excluded_base]);
+    let (rc, out, _) = rio::run_git(root, &args, 3.0);
+    if rc != 0 {
+        return Err(());
+    }
+    let fresh: HashSet<&str> = out.split_whitespace().collect();
+    Ok(commits.into_iter().filter(|c| fresh.contains(c)).collect())
+}
+
+fn verify_first_parent_chain_to_clean_merge(
+    git_root: &str,
+    head_oid: &str,
+    clean_head: &str,
+) -> Option<String> {
+    // INVARIANT: Walk `HEAD`'s first-parent line (bounded) to locate the exact 2-parent merge commit `M(p1, clean_head)` AND require every intermediate first-parent commit between `HEAD` and `M` to be a conflict-free 2-parent merge (`merge-tree == tree`), allowing concurrent clean teammate MRs while rejecting all direct 1-parent API updates and stuffed/conflicted merges.
+    let (rc_first_parent, first_parent_out, _) = rio::run_git(
+        git_root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "-n",
+            "64",
+            "--no-commit-header",
+            "--format=%H %T %P",
+            head_oid,
+        ],
+        3.0,
+    );
+    if rc_first_parent != 0 {
+        return None;
+    }
+    let mut post_merge_steps = 0usize;
+    for line in first_parent_out.lines() {
+        let oids: Vec<&str> = line.split_whitespace().collect();
+        if oids.len() < 3 || !cwg_common::is_git_oid(oids[0]) || !cwg_common::is_git_oid(oids[1]) {
+            return None;
+        }
+        if oids[0] == clean_head {
+            return None;
+        }
+        // Format `%H %T %P` yields `[merge_oid, merge_tree, p1, p2]` for a 2-parent merge commit.
+        if oids.len() == 4 && oids[3] == clean_head {
+            if merge_commit_matches_merge_tree(git_root, oids[2], clean_head, oids[1]) {
+                return Some(oids[0].to_string());
+            }
+            return None;
+        }
+        post_merge_steps += 1;
+        if post_merge_steps > 16 || oids.len() != 4 {
+            return None;
+        }
+        if !merge_commit_matches_merge_tree(git_root, oids[2], oids[3], oids[1]) {
+            return None;
+        }
+    }
+    None
+}
+
+fn merge_commit_matches_merge_tree(
+    git_root: &str,
+    p1_oid: &str,
+    p2_oid: &str,
+    merge_tree: &str,
+) -> bool {
+    // SAFETY: Cryptographically prove `M^{tree}` equals Git's conflict-free 3-way `merge-tree(p1, p2)` so manual conflict overrides or edits stuffed into `M` fail closed.
+    let (rc_mt, mt_out, _) = rio::run_git(
+        git_root,
+        &["merge-tree", "--write-tree", "--no-messages", p1_oid, p2_oid],
+        5.0,
+    );
+    let mt_tree = mt_out.lines().next().unwrap_or("").trim();
+    rc_mt == 0 && cwg_common::is_git_oid(mt_tree) && mt_tree == merge_tree
+}
+
+fn has_no_unreviewed_local_commits_reachable(
+    git_root: &str,
+    head_oid: &str,
+    clean_head: &str,
+    merge_oid: &str,
+    first_ts: f64,
+) -> bool {
+    // SAFETY: Reject if any commit made locally since `first_ts` across all local branches and linked worktrees (other than `clean_head`'s ancestry or the cryptographically verified `M` itself) is reachable from `HEAD`.
+    let Ok(local_made) = local_made_commits_since(git_root, first_ts, clean_head, 64, true) else {
+        return false;
+    };
+    if local_made.len() > 64 {
+        return false;
+    }
+    let cand_raw: Vec<&str> = local_made
+        .iter()
+        .map(String::as_str)
+        .filter(|&c| c != merge_oid)
+        .collect();
+    let Ok(cand_local) = filter_commits_not_in(git_root, cand_raw, clean_head) else {
+        return false;
+    };
+    if cand_local.is_empty() {
+        return true;
+    }
+    let (rc_head, head_out, _) = rio::run_git(
+        git_root,
+        &["rev-list", "--max-count=513", head_oid, "--not", clean_head],
+        4.0,
+    );
+    if rc_head != 0 {
+        return false;
+    }
+    let cand_set: HashSet<&str> = cand_local.iter().copied().collect();
+    let mut seen = 0usize;
+    for oid in head_out.split_whitespace() {
+        if cand_set.contains(oid) {
+            return false;
+        }
+        seen += 1;
+    }
+    if seen <= 512 {
+        return true;
+    }
+    for c in cand_local {
+        let (rc_anc, _, _) =
+            rio::run_git(git_root, &["merge-base", "--is-ancestor", c, head_oid], 3.0);
+        // `merge-base --is-ancestor` returns 0 if ancestor (reject), 1 if not ancestor (allow), >1 on error (fail closed).
+        if rc_anc != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_clean_remote_merge_sync(marker: &Value, dpaths: &[String], clean_head: &str) -> bool {
+    let first_ts = val_to_f64(marker.get("first_ts"));
+    if first_ts <= 0.0 || !cwg_common::is_git_oid(clean_head) {
+        return false;
+    }
+    let git_root = val_to_str(marker.get("git_root"));
+    if git_root.is_empty() || !Path::new(&git_root).is_dir() {
+        return false;
+    }
+    let head_oid = rio::git_head_oid(&git_root);
+    if !cwg_common::is_git_oid(&head_oid) || head_oid == clean_head {
+        return false;
+    }
+    if cwg_common::verify_worktree_clean(&git_root).is_err() {
+        return false;
+    }
+    let marker_cwd = val_to_str(marker.get("cwd"));
+    if cwg_common::verify_paths_clean_in_git_root(&git_root, dpaths, &marker_cwd, true).is_err() {
+        return false;
+    }
+    // SAFETY: Require current `HEAD` to be landed on a remote tracking ref so unpushed local merges still trigger normal review/verification.
+    let (rc_ref, ref_out, _) = rio::run_git(
+        &git_root,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            &format!("--contains={}", head_oid),
+            "refs/remotes/",
+        ],
+        3.0,
+    );
+    if rc_ref != 0 || ref_out.trim().is_empty() {
+        return false;
+    }
+    let Some(merge_oid) =
+        verify_first_parent_chain_to_clean_merge(&git_root, &head_oid, clean_head)
+    else {
+        return false;
+    };
+    has_no_unreviewed_local_commits_reachable(
+        &git_root,
+        &head_oid,
+        clean_head,
+        &merge_oid,
+        first_ts,
+    )
+}
+
+fn kept_commit_blocker(root: &str, start: &str, since_ts: f64) -> Option<String> {
+    let Ok(made) = local_made_commits_since(root, since_ts, start, 50, false) else {
+        return None;
+    };
     if made.len() > 50 { return Some("more than 50 commits were made since the candidate opened to check where they went".into()); }
     if made.is_empty() { return None; }
-    let mut ra = vec!["rev-list"]; ra.extend_from_slice(&made); ra.extend(["--not", start]);
-    let (rc_rl, rl, _) = rio::run_git(root, &ra, 3.0);
-    if rc_rl != 0 { return None; }
-    let fresh: HashSet<&str> = rl.split_whitespace().collect();
-    let has_c: Vec<String> = made.into_iter().filter(|c| fresh.contains(c)).map(|c| format!("--contains={}", c)).collect();
+    let Ok(fresh) = filter_commits_not_in(root, made.iter().map(String::as_str).collect(), start) else {
+        return None;
+    };
+    let has_c: Vec<String> = fresh.into_iter().map(|c| format!("--contains={}", c)).collect();
     if has_c.is_empty() { return None; }
     let mut fa = vec!["for-each-ref", "--format=%(refname)"];
     fa.extend(has_c.iter().map(String::as_str)); fa.extend(["refs/heads/", "refs/remotes/"]);
@@ -476,77 +829,9 @@ pub fn candidate_restored_to_clean_head(marker: &Value) -> (bool, String) {
         return (true, String::new());
     }
     let git_root = val_to_str(marker.get("git_root"));
-    if git_root.is_empty() || !Path::new(&git_root).is_dir() {
-        return (
-            false,
-            "outside git repository, durable edits cannot be proven restored".to_string(),
-        );
-    }
     let marker_cwd = val_to_str(marker.get("cwd"));
-    let base_dir = if marker_cwd.is_empty() {
-        git_root.as_str()
-    } else {
-        marker_cwd.as_str()
-    };
-    let fold_root = rio::fold_path(&git_root);
-    // SAFETY: Fail closed if any edited path belongs to a different enclosing git root (e.g. a nested worktree inside a parent repo whose `git status` ignores nested `.git` entries).
-    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
-    for p in &dpaths {
-        let abs_p = cwg_common::resolve_against_cwd(p, base_dir);
-        let pdir = Path::new(&abs_p)
-            .parent()
-            .map(|d| rio::fold_path(&d.to_string_lossy()))
-            .unwrap_or_default();
-        let enclosing_opt = root_cache
-            .entry(pdir)
-            .or_insert_with(|| cwg_common::find_enclosing_git_root(&abs_p));
-        let Some(enclosing) = enclosing_opt.as_deref() else {
-            return (
-                false,
-                "candidate edit path has no enclosing git repository; cannot prove restored"
-                    .to_string(),
-            );
-        };
-        if rio::fold_path(enclosing) != fold_root {
-            return (
-                false,
-                "candidate edits span a different git worktree than marker git_root; cannot prove restored"
-                    .to_string(),
-            );
-        }
-    }
-    let mut args: Vec<&str> = Vec::with_capacity(3 + dpaths.len());
-    args.push("status");
-    args.push("--porcelain=v1");
-    args.push("--");
-    for p in &dpaths {
-        args.push(p.as_str());
-    }
-    let (rc, out, _) = rio::run_git(&git_root, &args, 4.0);
-    if rc != 0 {
-        return (
-            false,
-            "git status failed while checking restoration".to_string(),
-        );
-    }
-    if !out.trim().is_empty() {
-        let dirty_names: Vec<String> = dpaths
-            .iter()
-            .take(3)
-            .map(|p| {
-                p.rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(p.as_str())
-                    .to_string()
-            })
-            .collect();
-        return (
-            false,
-            format!(
-                "durable candidate files remain modified in working tree ({})",
-                dirty_names.join(", ")
-            ),
-        );
+    if let Err(why) = cwg_common::verify_paths_clean_in_git_root(&git_root, &dpaths, &marker_cwd, false) {
+        return (false, why);
     }
     let oh = val_to_str(marker.get("opening_head"));
     if oh.is_empty() {
@@ -4773,14 +5058,21 @@ fn mark_fp(m: &Map<String, Value>) -> Option<&str> {
     m.get("fp").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
 }
 
+fn is_clean_merge_sync_mark(m: &Map<String, Value>) -> bool {
+    m.get("cause").and_then(|v| v.as_str()) == Some(cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+}
+
 fn is_review_fresh_marks(launch_ts: f64, marks: &[&Map<String, Value>]) -> bool {
     if marks.is_empty() {
         return true;
     }
-    // INVARIANT: A mark with a concrete SHA-256 `fp` is cryptographically measured; only `fp is None` is unmeasured.
+    // INVARIANT: A mark with a concrete SHA-256 `fp` is cryptographically measured; only `fp is None` is unmeasured. A post-launch `clean_remote_merge_sync` mark enforces its `clean_head_ts` lower bound unconditionally even if its post-merge `fp` collides with an older covered fingerprint.
     let mut covered_fps: HashSet<&str> = HashSet::new();
     for m in marks {
         let mts = val_to_f64(m.get("ts"));
+        if is_clean_merge_sync_mark(m) && mts > launch_ts {
+            return false;
+        }
         if let Some(fp) = mark_fp(m) {
             if mts <= launch_ts {
                 covered_fps.insert(fp);
@@ -5332,7 +5624,7 @@ impl<'a> ClosureEvalCtx<'a> {
                 if mts <= app_vts {
                     continue;
                 }
-                if mark_fp(m).map_or(true, |s| !covered_fps.contains(s)) {
+                if is_clean_merge_sync_mark(m) || mark_fp(m).map_or(true, |s| !covered_fps.contains(s)) {
                     return Some(mts);
                 }
             }
@@ -15747,5 +16039,335 @@ Command output:
         reset_sticky_issue_state(&mut sticky_state);
         assert_eq!(sticky_state.get("codex_cmd_failed"), Some(&Value::Bool(false)));
         assert_eq!(val_to_f64(sticky_state.get("codex_issue_ts")), 0.0);
+    }
+
+    #[test]
+    fn test_anom_6dd2f1b8_clean_remote_merge_sync_preserves_review_and_rejects_bypasses() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-6dd2f1b8");
+        let bare = td.path.join("origin.git");
+        let repo = td.path.join("repo");
+        let upstream = td.path.join("upstream");
+        fs::create_dir_all(td.path.join("stack")).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(repo.join("deploy/nomad")).unwrap();
+
+        let run_g = |dir: &Path, args: &[&str]| -> String {
+            let (rc, out, err) = rio::run_git(&dir.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} in {:?} failed: {} {}", args, dir, out, err);
+            out.trim().to_string()
+        };
+
+        // Base repo on `wa-tg-tun` with a multi-section file matching `charon-control.nomad.hcl`.
+        run_g(&bare, &["init", "--bare", "-b", "wa-tg-tun"]);
+        run_g(&repo, &["init", "-b", "wa-tg-tun"]);
+        run_g(&repo, &["config", "core.autocrlf", "false"]);
+        run_g(&repo, &["config", "user.email", "dev@example.com"]);
+        run_g(&repo, &["config", "user.name", "Dev"]);
+        let nomad_rel = "deploy/nomad/charon-control.nomad.hcl";
+        let base_hcl = (1..=30)
+            .map(|i| format!("line_{:02} = \"base\"", i))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(repo.join(nomad_rel), &base_hcl).unwrap();
+        fs::write(repo.join("other.txt"), "other base\n").unwrap();
+        run_g(&repo, &["add", "-A"]);
+        run_g(&repo, &["commit", "-m", "base trunk"]);
+        run_g(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        run_g(&repo, &["push", "-u", "origin", "wa-tg-tun"]);
+
+        // Separate upstream clone simulating GitLab server + concurrent teammate commits.
+        run_g(&td.path, &["clone", "-c", "core.autocrlf=false", &bare.to_string_lossy(), &upstream.to_string_lossy()]);
+        run_g(&upstream, &["config", "core.autocrlf", "false"]);
+        run_g(&upstream, &["config", "user.email", "ci@example.com"]);
+        run_g(&upstream, &["config", "user.name", "GitLab"]);
+
+        // Local feature branch edit + commit (records clean_head via cwg_mark PostToolUse).
+        run_g(&repo, &["checkout", "-b", "in/audit-remediation"]);
+        let sess = "sess-anom-6dd2f1b8";
+        let repo_s = rio::normalize_path(&repo.to_string_lossy());
+        let nomad_abs = rio::normalize_path(&repo.join(nomad_rel).to_string_lossy());
+        let edited_hcl = format!("{}variable \"ai_crm_timeline_exclude_patterns\" {{}}\n", base_hcl);
+        fs::write(repo.join(nomad_rel), &edited_hcl).unwrap();
+        let edit_payload = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": nomad_abs, "Target": "line_30 = \"base\"", "Replacement": "line_30 = \"base\"\nvariable \"ai_crm_timeline_exclude_patterns\" {}" },
+                "id": "call-edit-1"
+            },
+            "response": "OK"
+        });
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&edit_payload), 0);
+
+        let commit_payload = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git add -A; git commit -m fix" }, "id": "call-commit-1" },
+            "response": "Command exited with code 0.\n"
+        });
+        crate::cwg_mark::evaluate_pre_tool_use(&commit_payload);
+        run_g(&repo, &["add", "-A"]);
+        run_g(&repo, &["commit", "-m", "fix(audit): add exclude patterns"]);
+        let c1_oid = run_g(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&commit_payload), 0);
+
+        let m_after_commit = cwg_common::read_marker_with_pending(sess).unwrap();
+        let fp_c1 = cwg_common::last_mark_fp(&m_after_commit).unwrap().to_string();
+        let edit_ts = val_to_f64(m_after_commit.get("last_durable_ts"));
+        assert_eq!(val_to_str(m_after_commit.get("clean_head")), c1_oid);
+        assert_eq!(val_to_str(m_after_commit.get("clean_head_fp")), fp_c1);
+
+        // Push feature branch; upstream merges an unrelated trunk commit touching the TOP of the same file, then merges MR cleanly.
+        run_g(&repo, &["push", "-u", "origin", "in/audit-remediation"]);
+        let trunk_hcl = format!("# unrelated trunk commit 802b81000\n{}", base_hcl);
+        fs::write(upstream.join(nomad_rel), &trunk_hcl).unwrap();
+        run_g(&upstream, &["add", "-A"]);
+        run_g(&upstream, &["commit", "-m", "chore(nomad): retire legacy extractor (#692)"]);
+        run_g(&upstream, &["push", "origin", "wa-tg-tun"]);
+        run_g(&upstream, &["fetch", "origin"]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-edit", "origin/in/audit-remediation"]);
+        let m1_oid = run_g(&upstream, &["rev-parse", "HEAD"]);
+        run_g(&upstream, &["push", "origin", "wa-tg-tun"]);
+
+        let rev_after_edit = json!({ "launch_ts": edit_ts + 20.0 });
+        let rev_before_edit = json!({ "launch_ts": edit_ts - 20.0 });
+
+        // Positive 1 (Finding #1 — 2-step post-merge sync WITH persisted intermediate Stop on stale trunk):
+        // Step 1a: stale `git checkout wa-tg-tun` triggers Stop, persists `stale_caught` (bumping last_durable_ts and failing closed).
+        // Step 1b: user then runs `git fetch && git merge --ff-only origin/wa-tg-tun` and Stop receives the PERSISTED `stale_caught` marker -> MUST recover clean_head, restore last_durable_ts == edit_ts, and keep APPROVED fresh.
+        let co_payload = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git checkout wa-tg-tun" }, "id": "call-co-stale" },
+            "response": "Command exited with code 0.\n"
+        });
+        crate::cwg_mark::evaluate_pre_tool_use(&co_payload);
+        run_g(&repo, &["checkout", "wa-tg-tun"]);
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&co_payload), 0);
+        let m_after_stale_co = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(val_to_str(m_after_stale_co.get("clean_head")), c1_oid, "stale trunk checkout must not overwrite clean_head");
+        let stale_caught = catch_up_unmeasured_changes_at(&m_after_stale_co, Some(edit_ts + 50.0));
+        assert!(!is_review_fresh(&rev_after_edit, &stale_caught), "stale trunk without our commit must fail closed");
+        // Persist intermediate Stop marker and verify a subsequent shell hook on stale trunk does NOT clobber clean_head.
+        rio::write_json(&cwg_common::marker_path(sess), &stale_caught).unwrap();
+        let status_payload = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git status --short" }, "id": "call-status-stale" },
+            "response": "Command exited with code 0.\n"
+        });
+        crate::cwg_mark::evaluate_pre_tool_use(&status_payload);
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&status_payload), 0);
+        let persisted_after_stop = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(val_to_str(persisted_after_stop.get("clean_head")), c1_oid, "shell hook after stale Stop must not overwrite clean_head");
+
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["merge", "--ff-only", "origin/wa-tg-tun"]);
+        assert_eq!(run_g(&repo, &["rev-parse", "HEAD"]), m1_oid);
+        let caught_m1 = catch_up_unmeasured_changes_at(&persisted_after_stop, Some(edit_ts + 60.0));
+        let last_mark_m1 = caught_m1["content_marks"].as_array().unwrap().last().unwrap();
+        assert_eq!(val_to_str(last_mark_m1.get("cause")), cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC);
+        assert!((val_to_f64(caught_m1.get("last_durable_ts")) - edit_ts).abs() < TS_EPS, "clean remote merge sync after intermediate Stop must restore last_durable_ts");
+        assert!(is_review_fresh(&rev_after_edit, &caught_m1), "APPROVED review launched after C1 must recover after intermediate Stop + ff-only pull");
+        assert!(!is_review_fresh(&rev_before_edit, &caught_m1), "review predating C1 must remain stale");
+        assert_eq!(val_to_str(caught_m1.get("clean_head")), c1_oid, "clean_head stays anchored at reviewed feature commit");
+        let mut m1_stamp_check = caught_m1.clone();
+        assert!(!cwg_common::maybe_stamp_clean_head(&mut m1_stamp_check, false, None), "maybe_stamp_clean_head must not clobber clean_head after clean_remote_merge_sync");
+
+        // Positive 2 (Round 3 #1): A second unrelated teammate MR merges cleanly on top of M1 modifying the SAME candidate file; pulling FF directly from pre-sync state (receiving both M1 and M2 in one pull) MUST preserve review freshness.
+        let m2_hcl = format!("# second teammate trunk commit\n{}", fs::read_to_string(upstream.join(nomad_rel)).unwrap());
+        run_g(&upstream, &["checkout", "-b", "teammate/second"]);
+        fs::write(upstream.join(nomad_rel), &m2_hcl).unwrap();
+        run_g(&upstream, &["add", "-A"]);
+        run_g(&upstream, &["commit", "-m", "teammate edit on same file"]);
+        run_g(&upstream, &["checkout", "wa-tg-tun"]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-edit", "teammate/second"]);
+        run_g(&upstream, &["push", "origin", "wa-tg-tun"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["merge", "--ff-only", "origin/wa-tg-tun"]);
+        let caught_m2 = catch_up_unmeasured_changes_at(&persisted_after_stop, Some(edit_ts + 90.0));
+        assert_eq!(
+            val_to_str(caught_m2["content_marks"].as_array().unwrap().last().unwrap().get("cause")),
+            cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC
+        );
+        assert!(is_review_fresh(&rev_after_edit, &caught_m2));
+
+        // Positive 3 (Round 2 #5 — `git commit --amend -m ...` preserves tree OID with new commit OID):
+        // `maybe_stamp_clean_head` must update `clean_head` to the amended OID so clean remote merge sync succeeds.
+        run_g(&repo, &["checkout", "-b", "in/amend-msg-only", &c1_oid]);
+        run_g(&repo, &["commit", "--amend", "-m", "fix(audit): clarify commit message only"]);
+        let c1_amended = run_g(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(c1_amended, c1_oid);
+        let mut m_amend = m_after_commit.clone();
+        assert!(
+            cwg_common::maybe_stamp_clean_head(&mut m_amend, false, Some(c1_oid.as_str())),
+            "message-only git commit --amend with identical full-repo tree must update clean_head"
+        );
+        assert_eq!(val_to_str(m_amend.get("clean_head")), c1_amended);
+        run_g(&repo, &["push", "origin", "in/amend-msg-only"]);
+        run_g(&upstream, &["fetch", "origin"]);
+        run_g(&upstream, &["checkout", "-b", "trunk-amend", &format!("{}~1", m1_oid)]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-edit", "origin/in/amend-msg-only"]);
+        run_g(&upstream, &["push", "origin", "trunk-amend"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "trunk-amend", "origin/trunk-amend"]);
+        let caught_amend = catch_up_unmeasured_changes_at(&m_amend, Some(edit_ts + 95.0));
+        assert_eq!(
+            val_to_str(caught_amend["content_marks"].as_array().unwrap().last().unwrap().get("cause")),
+            cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC
+        );
+        assert!(is_review_fresh(&rev_after_edit, &caught_amend));
+
+        // Return repo to `wa-tg-tun` (`M2`) for dirty/untracked worktree checks.
+        run_g(&repo, &["checkout", "wa-tg-tun"]);
+        let m2_hcl = fs::read_to_string(repo.join(nomad_rel)).unwrap();
+
+        // Negative 1 (Dirty candidate file after sync): MUST fail closed and report the actually dirty filename.
+        fs::write(repo.join(nomad_rel), format!("{}# dirty edit\n", m2_hcl)).unwrap();
+        let dirty_err = cwg_common::verify_paths_clean_in_git_root(&repo_s, std::slice::from_ref(&nomad_abs), &repo_s, true).unwrap_err();
+        assert!(dirty_err.contains("charon-control.nomad.hcl"), "expected dirty filename in diagnostic: {}", dirty_err);
+        let caught_dirty = catch_up_unmeasured_changes_at(&caught_m2, Some(edit_ts + 100.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_dirty));
+        run_g(&repo, &["checkout", "--", nomad_rel]);
+
+        // Negative 2 (Dirty UNRELATED tracked file AND Round 3 #4 unignored untracked file even with `status.showUntrackedFiles=no`): MUST fail closed, and cleaning recovers.
+        fs::write(repo.join("other.txt"), "dirty unrelated tracked edit\n").unwrap();
+        let caught_dirty_other = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 105.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_dirty_other), "dirty unrelated tracked file must block clean remote merge sync");
+        run_g(&repo, &["checkout", "--", "other.txt"]);
+        run_g(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        fs::write(repo.join("rogue_untracked.txt"), "untracked file outside dpaths\n").unwrap();
+        let caught_untracked = catch_up_unmeasured_changes_at(&caught_dirty_other, Some(edit_ts + 105.5));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_untracked), "unignored untracked file must block sync even when status.showUntrackedFiles=no");
+        fs::remove_file(repo.join("rogue_untracked.txt")).unwrap();
+        run_g(&repo, &["config", "--unset", "status.showUntrackedFiles"]);
+        let recovered_after_clean = catch_up_unmeasured_changes_at(&caught_untracked, Some(edit_ts + 106.0));
+        assert!(is_review_fresh(&rev_after_edit, &recovered_after_clean), "cleaning dirty/untracked files should allow subsequent Stop to succeed");
+
+        // Negative 3 (Unpushed local clean merge): MUST fail closed because HEAD is not on refs/remotes/.
+        run_g(&repo, &["checkout", "-b", "local-unpushed-trunk", &format!("{}~1", m1_oid)]);
+        run_g(&repo, &["merge", "--no-ff", "--no-edit", &c1_oid]);
+        let caught_unpushed = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 110.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_unpushed), "unpushed local merge must fail closed");
+
+        // Negative 4 (Stuffed remote merge commit diverging from merge-tree(p1, C1)): MUST fail closed.
+        run_g(&upstream, &["checkout", "-b", "stuffed-trunk", &format!("{}~1", m1_oid)]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-commit", &c1_oid]);
+        let stuffed_body = format!("{}# sneaky stuffed line\n", fs::read_to_string(upstream.join(nomad_rel)).unwrap());
+        fs::write(upstream.join(nomad_rel), &stuffed_body).unwrap();
+        run_g(&upstream, &["add", nomad_rel]);
+        run_g(&upstream, &["commit", "-m", "stuffed merge"]);
+        run_g(&upstream, &["push", "origin", "stuffed-trunk"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "stuffed-trunk", "origin/stuffed-trunk"]);
+        let caught_stuffed = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 120.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_stuffed), "merge commit with stuffed edit must fail merge-tree check");
+
+        // Negative 5 (1-parent remote commit pushed on top of C1): MUST fail closed.
+        run_g(&upstream, &["checkout", "-b", "api-backdoor", &c1_oid]);
+        fs::write(upstream.join(nomad_rel), format!("{}# api backdoor\n", edited_hcl)).unwrap();
+        run_g(&upstream, &["add", nomad_rel]);
+        run_g(&upstream, &["commit", "-m", "remote 1-parent backdoor"]);
+        run_g(&upstream, &["push", "origin", "api-backdoor"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "api-backdoor", "origin/api-backdoor"]);
+        let caught_1p = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 130.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_1p), "1-parent remote commit on top of clean_head must fail closed");
+
+        // Negative 6 (Finding #3 — Direct 1-parent API commit AFTER M1 touching candidate file OR another tracked file `other.txt`): MUST fail closed.
+        run_g(&upstream, &["checkout", "-b", "post-m1-api-other", &m1_oid]);
+        fs::write(upstream.join("other.txt"), "direct api deploy config tamper\n").unwrap();
+        run_g(&upstream, &["add", "other.txt"]);
+        run_g(&upstream, &["commit", "-m", "direct api commit touching other.txt after M1"]);
+        run_g(&upstream, &["push", "origin", "post-m1-api-other"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "post-m1-api-other", "origin/post-m1-api-other"]);
+        let caught_post_api_other = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 135.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_post_api_other), "direct 1-parent API commit touching other.txt after M1 must fail closed");
+
+        // Negative 7 (Post-merge local commit on top of M1 pushed to remote): MUST fail closed via local_made_commits_since.
+        run_g(&repo, &["checkout", "-B", "post-local-trunk", &m1_oid]);
+        fs::write(repo.join(nomad_rel), format!("{}# post-merge local edit\n", fs::read_to_string(repo.join(nomad_rel)).unwrap())).unwrap();
+        run_g(&repo, &["add", nomad_rel]);
+        run_g(&repo, &["commit", "-m", "post-merge local edit"]);
+        run_g(&repo, &["push", "origin", "post-local-trunk"]);
+        let caught_post_local = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 140.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_post_local), "local commit made on top of M1 and pushed must fail closed");
+
+        // Negative 8 (Finding #1 & Round 1 #2 — Side-terminal commit D modifying `other.txt` on top of C1, tested with BOTH already-bound clean_head AND empty initial clean_head after uncommitted review):
+        run_g(&repo, &["checkout", "-b", "side-term-extra", &c1_oid]);
+        fs::write(repo.join("other.txt"), "unreviewed side-terminal edit\n").unwrap();
+        run_g(&repo, &["add", "other.txt"]);
+        run_g(&repo, &["commit", "-m", "side-terminal commit D"]);
+        let d_oid = run_g(&repo, &["rev-parse", "HEAD"]);
+        let mut m_side_bound = m_after_commit.clone();
+        assert!(!cwg_common::maybe_stamp_clean_head(&mut m_side_bound, false, Some(c1_oid.as_str())), "must not advance bound clean_head to commit D with different full-repo tree");
+        assert_eq!(val_to_str(m_side_bound.get("clean_head")), c1_oid);
+        let mut m_side_empty = m_after_commit.clone();
+        if let Some(obj) = m_side_empty.as_object_mut() {
+            cwg_common::clear_clean_head_fields(obj);
+        }
+        assert!(!cwg_common::maybe_stamp_clean_head(&mut m_side_empty, false, Some(d_oid.as_str())), "hook with unchanged HEAD (side-terminal commit) must not bind initial clean_head");
+        assert!(!cwg_common::maybe_stamp_clean_head(&mut m_side_empty, false, Some(c1_oid.as_str())), "initial clean_head binding must reject commit D modifying other.txt outside dpaths");
+        assert_eq!(val_to_str(m_side_empty.get("clean_head")), "");
+        // Round 3 #2: Even if an aborted pre-review sync stamps commit D at `now_sec()` (> prior review) and user then runs `git commit --amend -m ...`, `clean_head_ts` MUST keep its lower bound instead of resetting back to `edit_ts`.
+        let mut m_aborted_sync = m_side_empty.clone();
+        assert!(cwg_common::maybe_stamp_clean_head(&mut m_aborted_sync, true, None));
+        let pre_rev_sync_ts = val_to_f64(m_aborted_sync.get("clean_head_ts"));
+        let rev_before_aborted = json!({ "launch_ts": pre_rev_sync_ts - 1.0 });
+        run_g(&repo, &["commit", "--amend", "-m", "side-terminal commit D amended"]);
+        let d_amended = run_g(&repo, &["rev-parse", "HEAD"]);
+        assert!(cwg_common::maybe_stamp_clean_head(&mut m_aborted_sync, false, Some(d_oid.as_str())));
+        assert!(val_to_f64(m_aborted_sync.get("clean_head_ts")) >= pre_rev_sync_ts - TS_EPS, "amend after pre-review sync must preserve clean_head_ts lower bound");
+        run_g(&repo, &["push", "origin", "side-term-extra"]);
+        run_g(&upstream, &["fetch", "origin"]);
+        run_g(&upstream, &["checkout", "-b", "trunk-with-d", &format!("{}~1", m1_oid)]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-edit", &d_amended]);
+        run_g(&upstream, &["push", "origin", "trunk-with-d"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "trunk-with-d", "origin/trunk-with-d"]);
+        let caught_d_aborted = catch_up_unmeasured_changes_at(&m_aborted_sync, Some(pre_rev_sync_ts + 20.0));
+        assert!(!is_review_fresh(&rev_before_aborted, &caught_d_aborted), "review predating aborted pre-review sync + amend on commit D must stay stale");
+        // Round 4 ESCALATE regression: even when the post-merge disk fingerprint collides with a historical `fp` already covered BEFORE `rev_before_aborted`, the `clean_head_ts` lower bound on `clean_remote_merge_sync` MUST still reject `rev_before_aborted` while accepting a review launched AFTER `pre_rev_sync_ts`.
+        let post_d_fp = cwg_common::last_mark_fp(&caught_d_aborted).unwrap().to_string();
+        let mut m_aborted_hist_collision = m_aborted_sync.clone();
+        m_aborted_hist_collision["content_marks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "ts": edit_ts - 50.0, "fp": post_d_fp, "cause": "edit_file" }));
+        let caught_d_collision = catch_up_unmeasured_changes_at(&m_aborted_hist_collision, Some(pre_rev_sync_ts + 25.0));
+        assert!(
+            !is_review_fresh(&rev_before_aborted, &caught_d_collision),
+            "historical fingerprint collision before rev_before_aborted must NOT bypass clean_head_ts lower bound"
+        );
+        let rev_after_aborted = json!({ "launch_ts": pre_rev_sync_ts + 1.0 });
+        assert!(
+            is_review_fresh(&rev_after_aborted, &caught_d_collision),
+            "review launched after pre_rev_sync_ts must remain fresh on clean_remote_merge_sync"
+        );
+        let caught_d = catch_up_unmeasured_changes_at(&m_side_bound, Some(edit_ts + 145.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_d), "MR merging unreviewed side-terminal commit D must fail closed");
+
+        // Negative 9 (Round 1 #3 — Active detached-HEAD linked worktree commit merged into remote trunk and pulled FF into main repo):
+        // MUST be caught via linked worktree HEAD reflog and fail closed.
+        let wt_dir = td.path.join("linked-wt");
+        run_g(&repo, &["worktree", "add", "--detach", &wt_dir.to_string_lossy(), &m1_oid]);
+        fs::write(wt_dir.join(nomad_rel), format!("{}# linked worktree tamper\n", fs::read_to_string(wt_dir.join(nomad_rel)).unwrap())).unwrap();
+        run_g(&wt_dir, &["add", nomad_rel]);
+        run_g(&wt_dir, &["commit", "-m", "linked worktree detached commit"]);
+        run_g(&wt_dir, &["push", "origin", "HEAD:refs/heads/wt-tamper-src"]);
+        run_g(&upstream, &["fetch", "origin"]);
+        run_g(&upstream, &["checkout", "-b", "trunk-with-wt", &m1_oid]);
+        run_g(&upstream, &["merge", "--no-ff", "--no-edit", "origin/wt-tamper-src"]);
+        run_g(&upstream, &["push", "origin", "trunk-with-wt"]);
+        run_g(&repo, &["fetch", "origin"]);
+        run_g(&repo, &["checkout", "-B", "trunk-with-wt", "origin/trunk-with-wt"]);
+        let caught_wt = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 150.0));
+        assert!(!is_review_fresh(&rev_after_edit, &caught_wt), "commit from active linked worktree merged into trunk must be caught via reflog and fail closed");
     }
 }
