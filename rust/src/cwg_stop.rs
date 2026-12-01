@@ -236,15 +236,19 @@ fn board_ts_upper_bound(bts: f64, coarse: bool) -> f64 {
     }
 }
 
+const STICKY_ISSUE_SPECS: &[(&str, &str, fn(&mut SwarmEvidence) -> (&mut bool, &mut f64))] = &[
+    ("opus_issue_verified", "opus_issue_ts", |ev| (&mut ev.opus_issue_verified, &mut ev.opus_issue_ts)),
+    ("sonnet_issue_verified", "sonnet_issue_ts", |ev| (&mut ev.sonnet_issue_verified, &mut ev.sonnet_issue_ts)),
+    ("neon_simplify_issue_verified", "neon_simplify_issue_ts", |ev| (&mut ev.neon_simplify_issue_verified, &mut ev.neon_simplify_issue_ts)),
+    ("hydrogen_simplify_issue_verified", "hydrogen_simplify_issue_ts", |ev| (&mut ev.hydrogen_simplify_issue_verified, &mut ev.hydrogen_simplify_issue_ts)),
+    ("codex_cmd_failed", "codex_issue_ts", |ev| (&mut ev.codex_cmd_failed, &mut ev.codex_issue_ts)),
+];
+
 fn reset_sticky_issue_state(state: &mut Map<String, Value>) {
-    state.insert("opus_issue_verified".to_string(), Value::Bool(false));
-    state.insert("opus_issue_ts".to_string(), json!(0.0));
-    state.insert("sonnet_issue_verified".to_string(), Value::Bool(false));
-    state.insert("sonnet_issue_ts".to_string(), json!(0.0));
-    state.insert("neon_simplify_issue_verified".to_string(), Value::Bool(false));
-    state.insert("neon_simplify_issue_ts".to_string(), json!(0.0));
-    state.insert("hydrogen_simplify_issue_verified".to_string(), Value::Bool(false));
-    state.insert("hydrogen_simplify_issue_ts".to_string(), json!(0.0));
+    for &(flag_key, ts_key, _) in STICKY_ISSUE_SPECS {
+        state.insert(flag_key.to_string(), Value::Bool(false));
+        state.insert(ts_key.to_string(), json!(0.0));
+    }
 }
 
 pub(crate) fn subagent_uri_re() -> &'static Regex {
@@ -7082,34 +7086,19 @@ fn merge_sticky_issue_entry(
 
 pub fn merge_sticky_outage_state(state: &mut Map<String, Value>, swarm_ev: &mut SwarmEvidence) {
     // INVARIANT: Propagate earliest confirmed candidate outage flags/timestamps bidirectionally between `state` and `swarm_ev` so in-window activity never erases earlier evicted outages.
-    merge_sticky_issue_entry(
-        state,
-        "opus_issue_verified",
-        "opus_issue_ts",
-        &mut swarm_ev.opus_issue_verified,
-        &mut swarm_ev.opus_issue_ts,
-    );
-    merge_sticky_issue_entry(
-        state,
-        "sonnet_issue_verified",
-        "sonnet_issue_ts",
-        &mut swarm_ev.sonnet_issue_verified,
-        &mut swarm_ev.sonnet_issue_ts,
-    );
-    merge_sticky_issue_entry(
-        state,
-        "neon_simplify_issue_verified",
-        "neon_simplify_issue_ts",
-        &mut swarm_ev.neon_simplify_issue_verified,
-        &mut swarm_ev.neon_simplify_issue_ts,
-    );
-    merge_sticky_issue_entry(
-        state,
-        "hydrogen_simplify_issue_verified",
-        "hydrogen_simplify_issue_ts",
-        &mut swarm_ev.hydrogen_simplify_issue_verified,
-        &mut swarm_ev.hydrogen_simplify_issue_ts,
-    );
+    let (had_codex_in_window, obs_codex_ts) = (swarm_ev.codex_cmd_failed, swarm_ev.codex_issue_ts);
+    for &(flag_key, ts_key, select) in STICKY_ISSUE_SPECS {
+        let (flag, ts) = select(swarm_ev);
+        merge_sticky_issue_entry(state, flag_key, ts_key, flag, ts);
+    }
+    // INVARIANT: Clear `codex_issue_step` when sticky state supplies an un-observed or strictly earlier evicted outage so a later in-window Codex failure cannot falsely trip `same_or_earlier_step`.
+    if swarm_ev.codex_cmd_failed
+        && (!had_codex_in_window
+            || (swarm_ev.codex_issue_ts > 0.0
+                && (obs_codex_ts <= 0.0 || swarm_ev.codex_issue_ts < obs_codex_ts)))
+    {
+        swarm_ev.codex_issue_step = -1;
+    }
 }
 
 fn engine_priority_error_for_swarm(
@@ -15645,5 +15634,118 @@ Command output:
             Some(v) => env::set_var("CARBON_STANDARD_SIMPLIFY", v),
             None => env::remove_var("CARBON_STANDARD_SIMPLIFY"),
         }
+    }
+
+    #[test]
+    fn test_anom_5bd0681d_user_denied_codex_lane_unlocks_internal_review_and_persists_sticky() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first_ts = 1_796_110_000.0_f64;
+        let deny_ts = first_ts + 100.0;
+        let rev_launch_ts = first_ts + 10_900.0;
+        let iso = |ts: f64| crate::win32_sqlite::format_iso_utc(ts);
+        let steps = vec![
+            json!({
+                "step_index": 3375,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": iso(deny_ts - 14.0),
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {
+                        "BypassSandbox": true,
+                        "CommandLine": "$null | carbon-stack codex-lane review --xhigh --cwd \"C:\\repo\" --base \"origin/main\" --summary \"prior VERDICT: APPROVED\""
+                    }
+                }]
+            }),
+            json!({
+                "step_index": 3378,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "created_at": iso(deny_ts),
+                "error": "permission check failed for unsandboxed \"$null | carbon-stack codex-lane review --xhigh\": user denied permission to run command",
+                "content": "Created At: 2026-12-01T15:11:18+05:00\nCompleted At: 2026-12-01T15:12:07+05:00\nEncountered error in step execution: permission check failed for unsandboxed \"$null | carbon-stack codex-lane review --xhigh\": user denied permission to run command"
+            }),
+        ];
+        let mut swarm_ev = scan_swarm_activity(SwarmScanInput {
+            steps: &steps,
+            transcript_path: None,
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: "",
+            marker: None,
+        });
+        assert!(swarm_ev.codex_cmd_failed, "host permission denial must set codex_cmd_failed");
+        assert!((swarm_ev.codex_issue_ts - deny_ts).abs() < 2.0);
+        swarm_ev.opus_issue_verified = true;
+        swarm_ev.opus_issue_ts = rev_launch_ts + 5.0;
+
+        let rev_item = json!({
+            "engine": cwg_common::REVIEW_ENGINE_INTERNAL_CARBON,
+            "model": cwg_common::CARBON_HIGH_MODEL,
+            "launch_ts": rev_launch_ts + 10.0,
+            "step_idx": 4495
+        });
+        let mut codex_missing = Some(false);
+        let mut breaker_val = Some(json!({
+            "tripped": false,
+            "history": [{"tripped_at": first_ts - 5000.0, "until_ts": first_ts - 4000.0}]
+        }));
+        let err = engine_priority_error_for_swarm(
+            &rev_item,
+            &swarm_ev,
+            "XHIGH",
+            &mut codex_missing,
+            &mut breaker_val,
+        );
+        assert!(err.is_empty(), "internal review launched after user permission denial must be accepted, got: {}", err);
+
+        // Verify sticky persistence survives transcript window eviction in long sessions.
+        let mut sticky_state = Map::new();
+        merge_sticky_outage_state(&mut sticky_state, &mut swarm_ev);
+        let mut evicted_ev = SwarmEvidence {
+            codex_issue_step: -1,
+            opus_issue_verified: true,
+            opus_issue_ts: rev_launch_ts + 5.0,
+            ..SwarmEvidence::default()
+        };
+        merge_sticky_outage_state(&mut sticky_state, &mut evicted_ev);
+        assert!(evicted_ev.codex_cmd_failed);
+        assert!((evicted_ev.codex_issue_ts - deny_ts).abs() < 2.0);
+        let err_evicted = engine_priority_error_for_swarm(
+            &rev_item,
+            &evicted_ev,
+            "XHIGH",
+            &mut codex_missing,
+            &mut breaker_val,
+        );
+        assert!(err_evicted.is_empty(), "evicted codex permission denial restored via sticky state must remain valid, got: {}", err_evicted);
+
+        // Verify a later in-window Codex failure does NOT re-introduce `same_or_earlier_step` against an earlier evicted outage.
+        let mut later_fail_ev = SwarmEvidence {
+            codex_cmd_failed: true,
+            codex_issue_ts: rev_launch_ts + 500.0,
+            codex_issue_step: 4900,
+            opus_issue_verified: true,
+            opus_issue_ts: rev_launch_ts + 5.0,
+            ..SwarmEvidence::default()
+        };
+        merge_sticky_outage_state(&mut sticky_state, &mut later_fail_ev);
+        assert_eq!(later_fail_ev.codex_issue_step, -1);
+        assert!((later_fail_ev.codex_issue_ts - deny_ts).abs() < 2.0);
+        let err_later = engine_priority_error_for_swarm(
+            &rev_item,
+            &later_fail_ev,
+            "XHIGH",
+            &mut codex_missing,
+            &mut breaker_val,
+        );
+        assert!(err_later.is_empty(), "later in-window Codex failure must not invalidate review launched after earlier sticky outage, got: {}", err_later);
+
+        // Verify candidate-boundary reset clears codex sticky keys too.
+        reset_sticky_issue_state(&mut sticky_state);
+        assert_eq!(sticky_state.get("codex_cmd_failed"), Some(&Value::Bool(false)));
+        assert_eq!(val_to_f64(sticky_state.get("codex_issue_ts")), 0.0);
     }
 }

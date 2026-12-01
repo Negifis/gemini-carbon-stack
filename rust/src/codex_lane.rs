@@ -147,19 +147,23 @@ fn random_hex_12() -> String {
 
 fn unlink_quiet(path: &Path) { if path.exists() { let _ = fs::remove_file(path); } }
 
-fn strip_task_envelope_tail(blob: &str) -> String {
+fn strip_task_envelope_tail(blob: &str) -> &str {
     let mut text = blob.trim();
     if let Some((head, last)) = text.rsplit_once('\n') {
         if last.trim().eq_ignore_ascii_case("</system_message>") { text = head.trim(); }
     } else if text.eq_ignore_ascii_case("</system_message>") {
-        return String::new();
+        return "";
     }
     if !text.is_empty() {
         let (head, last) = text.rsplit_once('\n').unwrap_or(("", text));
-        let low = last.trim().to_ascii_lowercase();
-        if low.starts_with("log:") && low[4..].trim_start().starts_with("file:///") { text = head.trim(); }
+        let t = last.trim();
+        if t.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"log:"))
+            && t[4..].trim_start().as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"file:///"))
+        {
+            text = head.trim();
+        }
     }
-    text.to_string()
+    text
 }
 
 fn fallback_reviewer(xhigh: bool) -> &'static str { if xhigh { XHIGH_NATIVE_REVIEWER } else { "adversarial-reviewer" } }
@@ -698,14 +702,37 @@ fn validate_codex_lane_subcmd_tokens(subcmd: &str, rem: &[String]) -> bool {
     true
 }
 
-fn is_direct_codex_invocation(cmd_str: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectCodexInvocation {
+    None,
+    Strict,
+    LaneUnknownFlags,
+}
+
+fn classify_codex_lane_subcmd(raw_subcmd: &str, rem: &[String]) -> DirectCodexInvocation {
+    let sub = raw_subcmd.to_ascii_lowercase();
+    if !matches!(sub.as_str(), "check" | "review") {
+        return DirectCodexInvocation::None;
+    }
+    if validate_codex_lane_subcmd_tokens(&sub, rem) {
+        DirectCodexInvocation::Strict
+    } else {
+        DirectCodexInvocation::LaneUnknownFlags
+    }
+}
+
+fn classify_direct_codex_invocation(cmd_str: &str) -> DirectCodexInvocation {
     let folded = crate::cwg_mark::fold_ps_line_continuations(cmd_str.trim());
     let mut s = folded.trim();
-    if s.is_empty() || s.contains(['\r', '\n', '`']) || !s.to_ascii_lowercase().contains("codex") { return false; }
+    if s.is_empty() || s.contains(['\r', '\n']) || !s.to_ascii_lowercase().contains("codex") {
+        return DirectCodexInvocation::None;
+    }
     if let Some(m) = null_pipe_prefix_re().find(s) { s = s[m.end()..].trim(); }
     let had_call = s.starts_with('&') && s[1..].chars().next().is_some_and(char::is_whitespace);
     if had_call { s = s[1..].trim(); }
-    if s.is_empty() || ((s.starts_with('\'') || s.starts_with('"')) && !had_call) { return false; }
+    if s.is_empty() || ((s.starts_with('\'') || s.starts_with('"')) && !had_call) {
+        return DirectCodexInvocation::None;
+    }
     let (bytes, n) = (s.as_bytes(), s.len());
     let (mut tokens, mut cur, mut in_tok, mut quote, mut i) = (Vec::new(), String::new(), false, None::<u8>, 0usize);
     while i < n {
@@ -715,7 +742,7 @@ fn is_direct_codex_invocation(cmd_str: &str) -> bool {
                 if i + 1 < n && bytes[i + 1] == q { cur.push(q as char); i += 2; } else { quote = None; i += 1; }
                 continue;
             }
-            if q == b'"' && ch == b'$' { return false; }
+            if q == b'"' && matches!(ch, b'$' | b'`') { return DirectCodexInvocation::None; }
             let step = s[i..].chars().next().map_or(1, char::len_utf8);
             cur.push_str(&s[i..i + step]); i += step; continue;
         }
@@ -725,18 +752,26 @@ fn is_direct_codex_invocation(cmd_str: &str) -> bool {
             if in_tok { tokens.push(std::mem::take(&mut cur)); in_tok = false; }
             i += c.len_utf8(); continue;
         }
-        if matches!(ch, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'$' | b'#') { return false; }
+        if matches!(ch, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'$' | b'#' | b'`') {
+            return DirectCodexInvocation::None;
+        }
         cur.push(c); in_tok = true; i += c.len_utf8();
     }
-    if quote.is_some() { return false; }
+    if quote.is_some() { return DirectCodexInvocation::None; }
     if in_tok { tokens.push(cur); }
-    if tokens.len() < 2 { return false; }
+    if tokens.len() < 2 { return DirectCodexInvocation::None; }
     let t0 = tokens[0].replace('\\', "/").to_ascii_lowercase();
     let raw_exe = t0.rsplit('/').next().unwrap_or("");
     let exe = raw_exe.strip_suffix(".exe").or_else(|| raw_exe.strip_suffix(".cmd")).unwrap_or(raw_exe);
-    if exe == "codex" { return tokens[1].eq_ignore_ascii_case("exec"); }
+    if exe == "codex" {
+        return if tokens[1].eq_ignore_ascii_case("exec") {
+            DirectCodexInvocation::Strict
+        } else {
+            DirectCodexInvocation::None
+        };
+    }
     if exe == "carbon-stack" && tokens.len() >= 3 && matches!(tokens[1].to_ascii_lowercase().as_str(), "codex-lane" | "codex_lane") {
-        return validate_codex_lane_subcmd_tokens(&tokens[2].to_ascii_lowercase(), &tokens[3..]);
+        return classify_codex_lane_subcmd(&tokens[2], &tokens[3..]);
     }
     // INVARIANT: Retain historical `python ... codex_lane.py <subcmd>` recognition for transcript replay in `Stop` across upgrades.
     let is_py = matches!(exe, "python" | "python3" | "py")
@@ -745,15 +780,15 @@ fn is_direct_codex_invocation(cmd_str: &str) -> bool {
         let mut idx = 1usize;
         while idx < tokens.len() && tokens[idx].starts_with('-') {
             let f = tokens[idx].as_str();
-            if f.starts_with("-c") || f.starts_with("-m") { return false; }
+            if f.starts_with("-c") || f.starts_with("-m") { return DirectCodexInvocation::None; }
             if f == "--" { idx += 1; break; }
             idx += if matches!(f, "-X" | "-W" | "--check-hash-based-pycs") { 2 } else { 1 };
         }
         if idx + 1 < tokens.len() && tokens[idx].replace('\\', "/").to_ascii_lowercase().rsplit('/').next() == Some("codex_lane.py") {
-            return validate_codex_lane_subcmd_tokens(&tokens[idx + 1].to_ascii_lowercase(), &tokens[idx + 2..]);
+            return classify_codex_lane_subcmd(&tokens[idx + 1], &tokens[idx + 2..]);
         }
     }
-    false
+    DirectCodexInvocation::None
 }
 
 fn first_match(text: &str, pats: &[Regex]) -> Option<String> {
@@ -863,25 +898,75 @@ fn extract_cli_json_payload(cleaned: &str) -> Option<Map<String, Value>> {
     None
 }
 
-pub fn inspect_codex_cmd_result(cmd_str: &str, status: &str, output: &str) -> (bool, Option<String>) {
-    if !is_direct_codex_invocation(cmd_str) { return (false, None); }
-    let cleaned = strip_task_envelope_tail(output);
-    if cleaned.is_empty() || cli_arg_error_re().is_match(&cleaned) || codex_cli_wrapper_re().is_match(&cleaned)
-        || cleaned.contains(cwg_common::CODEX_REVIEW_OUTPUT_BANNER)
-        || cwg_common::extract_review_decision(&cleaned) != (None, None)
+const HOST_DENIAL_PREFIXES: &[&[u8]] = &[
+    b"permission check failed",
+    b"user denied permission",
+    b"command denied by user",
+    b"execution denied by user",
+    b"sandbox check failed",
+    b"sandbox denied",
+    b"sandbox blocked",
+];
+
+fn is_host_permission_or_sandbox_denial(status: &str, cleaned: &str) -> bool {
+    if status != "ERROR" || cleaned.is_empty() {
+        return false;
+    }
+    // INVARIANT: Inspect only Antigravity's pre-execution host error header (skipping only timestamp lines; a `Command exited with code ` header proves a process executed) so shell stdout or echoed `--intent`/`--summary` prose cannot spoof or mask a host permission denial.
+    for raw in cleaned.lines() {
+        let s = raw.trim();
+        if s.is_empty() || s.starts_with("Created At:") || s.starts_with("Completed At:") {
+            continue;
+        }
+        let body = s
+            .strip_prefix("Encountered error in step execution:")
+            .map(str::trim)
+            .unwrap_or(s);
+        let bytes = body.as_bytes();
+        return HOST_DENIAL_PREFIXES
+            .iter()
+            .any(|p| bytes.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)));
+    }
+    false
+}
+
+enum CodexCmdOutcome {
+    Available(Option<String>),
+    HostDenial,
+    VerifiedOutage(Option<String>, Option<Map<String, Value>>),
+}
+
+fn inspect_codex_cmd_outcome<'a>(cmd_str: &str, status: &str, output: &'a str) -> (CodexCmdOutcome, &'a str) {
+    let kind = classify_direct_codex_invocation(cmd_str);
+    if kind == DirectCodexInvocation::None
+        || (kind == DirectCodexInvocation::LaneUnknownFlags && status != "ERROR")
     {
-        return (false, None);
+        return (CodexCmdOutcome::Available(None), "");
+    }
+    let cleaned = strip_task_envelope_tail(output);
+    if is_host_permission_or_sandbox_denial(status, cleaned) {
+        return (CodexCmdOutcome::HostDenial, cleaned);
+    }
+    if kind != DirectCodexInvocation::Strict
+        || cleaned.is_empty()
+        || cli_arg_error_re().is_match(cleaned)
+        || codex_cli_wrapper_re().is_match(cleaned)
+        || cleaned.contains(cwg_common::CODEX_REVIEW_OUTPUT_BANNER)
+        || cwg_common::extract_review_decision(cleaned) != (None, None)
+    {
+        return (CodexCmdOutcome::Available(None), cleaned);
     }
     let low = cmd_str.to_ascii_lowercase();
     let is_lane = low.contains("codex-lane") || low.contains("codex_lane");
     let mut aborted_rid = None;
-    if let Some(j) = extract_cli_json_payload(&cleaned) {
+    let parsed_json = extract_cli_json_payload(cleaned);
+    if let Some(ref j) = parsed_json {
         if is_lane && status == "ERROR" && j.get("ok").and_then(Value::as_bool) == Some(false) {
             let rid = val_to_str(j.get("review_id")).trim().to_string();
             if aborted_rid_re().is_match(&rid) { aborted_rid = Some(rid); }
         }
         if j.get("available").and_then(Value::as_bool) == Some(false) && j.get("lane").and_then(Value::as_str) == Some("native-fallback") {
-            return (true, aborted_rid);
+            return (CodexCmdOutcome::VerifiedOutage(aborted_rid, parsed_json), cleaned);
         }
         let err_s = val_to_str(j.get("error"));
         let is_think_to = json_truthy(j.get("retry_in_same_lane"))
@@ -889,25 +974,46 @@ pub fn inspect_codex_cmd_result(cmd_str: &str, status: &str, output: &str) -> (b
         if j.get("ok").and_then(Value::as_bool) == Some(false) && !is_think_to
             && NATIVE_REVIEWERS.contains(&val_to_str(j.get("fallback")).as_str())
         {
-            return (true, aborted_rid);
+            return (CodexCmdOutcome::VerifiedOutage(aborted_rid, parsed_json), cleaned);
         }
     }
-    if is_lane { return (false, aborted_rid); }
+    if is_lane { return (CodexCmdOutcome::Available(aborted_rid), cleaned); }
     let exit_c = i32::from(status == "ERROR");
-    let diag_err = extract_cli_error_lines(&cleaned, &[]);
-    let diag = if !diag_err.is_empty() { diag_err.as_str() } else if cleaned.len() <= 2048 { cleaned.as_str() } else { "" };
-    (detect_outage_from_output(diag, exit_c).is_some() || (exit_c != 0 && detect_network_timeout_from_output(diag).is_some()), None)
+    let diag_err = extract_cli_error_lines(cleaned, &[]);
+    let diag = if !diag_err.is_empty() { diag_err.as_str() } else if cleaned.len() <= 2048 { cleaned } else { "" };
+    let is_out = detect_outage_from_output(diag, exit_c).is_some()
+        || (exit_c != 0 && detect_network_timeout_from_output(diag).is_some());
+    let outcome = if is_out {
+        CodexCmdOutcome::VerifiedOutage(None, parsed_json)
+    } else {
+        CodexCmdOutcome::Available(None)
+    };
+    (outcome, cleaned)
 }
 
+pub fn inspect_codex_cmd_result(cmd_str: &str, status: &str, output: &str) -> (bool, Option<String>) {
+    match inspect_codex_cmd_outcome(cmd_str, status, output).0 {
+        CodexCmdOutcome::HostDenial => (true, None),
+        CodexCmdOutcome::VerifiedOutage(rid, _) => (true, rid),
+        CodexCmdOutcome::Available(rid) => (false, rid),
+    }
+}
+
+#[cfg(test)]
 fn is_verified_codex_cmd_outage(cmd_str: &str, status: &str, output: &str) -> bool {
     inspect_codex_cmd_result(cmd_str, status, output).0
 }
 
 pub fn record_from_command(command_text: &str, output_text: &str, exit_code: i32) {
-    if !is_verified_codex_cmd_outage(command_text, if exit_code != 0 { "ERROR" } else { "DONE" }, output_text) { return; }
-    let cleaned = strip_task_envelope_tail(output_text);
+    let status = if exit_code != 0 { "ERROR" } else { "DONE" };
+    // INVARIANT: A per-session user/host permission or sandbox denial (`HostDenial`) makes Codex unavailable for that session only and must never trip the global circuit breaker.
+    let (CodexCmdOutcome::VerifiedOutage(_, parsed_json), cleaned) =
+        inspect_codex_cmd_outcome(command_text, status, output_text)
+    else {
+        return;
+    };
     let mut err_from_json = String::new();
-    if let Some(j) = extract_cli_json_payload(&cleaned) {
+    if let Some(j) = parsed_json {
         let (rs, es) = (val_to_str(j.get("reason")), val_to_str(j.get("error")));
         if rs.starts_with("circuit_breaker_open")
             || (j.get("available").and_then(Value::as_bool) == Some(false) && j.get("lane").and_then(Value::as_str) == Some("native-fallback"))
@@ -918,7 +1024,7 @@ pub fn record_from_command(command_text: &str, output_text: &str, exit_code: i32
         err_from_json = es;
     }
     let found = (!err_from_json.is_empty()).then(|| detect_outage_with_ttl(&err_from_json, exit_code)).flatten()
-        .or_else(|| detect_outage_with_ttl(&cleaned, exit_code));
+        .or_else(|| detect_outage_with_ttl(cleaned, exit_code));
     if let Some((reason, ttl)) = found { trip_breaker(&format!("CLI reported: {}", reason), ttl); }
 }
 
@@ -3391,6 +3497,68 @@ mod tests {
             "DONE",
             "REVIEW_ID: cwg-ok1234\n--- CODEX REVIEW OUTPUT ---\nVERDICT: APPROVED\n"
         ));
+
+        // anom-5bd0681d: Antigravity host user/permission denial on unsandboxed codex-lane review
+        // (even with extra flags like `--base` or `--summary` quoting `VERDICT: APPROVED`) must mark Codex unavailable.
+        let cmd_lane_base = r#"$null | carbon-stack codex-lane review --xhigh --cwd "C:\repo" --base "origin/main" --summary "prior MR VERDICT: APPROVED""#;
+        let host_denied = "Created At: 2026-12-01T15:11:18+05:00\nCompleted At: 2026-12-01T15:12:07+05:00\nEncountered error in step execution: permission check failed for unsandboxed \"$null | carbon-stack codex-lane review --xhigh --cwd \\\"C:\\\\repo\\\" --base \\\"origin/main\\\" --summary \\\"prior MR VERDICT: APPROVED\\\"\": user denied permission to run command";
+        assert_eq!(
+            inspect_codex_cmd_result(cmd_lane_base, "ERROR", host_denied),
+            (true, None),
+            "host permission denial on codex-lane review must mark Codex unavailable for this session"
+        );
+        // Single-quoted backticks (literal in PowerShell, including after line continuations) must still classify as direct codex-lane,
+        // while unquoted or double-quoted backticks remain rejected.
+        let cmd_sq_backtick = "$null | carbon-stack codex-lane review --summary 'Fix `codex_cmd_failed` persistence'";
+        let cmd_sq_cont = "$null | carbon-stack codex-lane review `\n  --summary 'Fix `codex_cmd_failed` persistence'";
+        assert_eq!(inspect_codex_cmd_result(cmd_sq_backtick, "ERROR", host_denied), (true, None));
+        assert_eq!(inspect_codex_cmd_result(cmd_sq_cont, "ERROR", host_denied), (true, None));
+        assert_eq!(
+            inspect_codex_cmd_result("$null | carbon-stack codex-lane review --summary `whoami`", "ERROR", host_denied),
+            (false, None)
+        );
+        assert_eq!(
+            inspect_codex_cmd_result("$null | carbon-stack codex-lane review --summary \"Fix `whoami` persistence\"", "ERROR", host_denied),
+            (false, None)
+        );
+        // Spoofed stdout from an actually executed command (with or without `Command output:`) must NOT count as a host permission denial.
+        assert!(!is_verified_codex_cmd_outage(
+            cmd_lane,
+            "ERROR",
+            "Command exited with code 1.\n\nCommand output:\npermission check failed"
+        ));
+        assert!(!is_verified_codex_cmd_outage(
+            cmd_lane,
+            "ERROR",
+            "Command exited with code 1.\npermission check failed"
+        ));
+        // Real CLI arg error (command actually executed) must NOT count as an outage.
+        assert!(!is_verified_codex_cmd_outage(
+            cmd_lane_base,
+            "ERROR",
+            "Command exited with code 2.\n\nCommand output:\nerror: unrecognized arguments: --base"
+        ));
+        // Non-codex command denied by user must NOT count as Codex unavailability.
+        assert!(!is_verified_codex_cmd_outage(
+            r#"echo "carbon-stack codex-lane review""#,
+            "ERROR",
+            host_denied
+        ));
+        // Falsifiable breaker check: even when the echoed `--summary` quotes an outage phrase (`quota exceeded`),
+        // a host permission denial must mark Codex unavailable for this session without tripping the global breaker.
+        {
+            let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let tmp = TempTestDir::new("perm-deny-no-breaker");
+            let home_s = tmp.0.to_string_lossy().into_owned();
+            let _env = EnvVarGuard::set(&[("CARBON_STACK_HOME", Some(home_s.as_str()))]);
+            let cmd_with_quota = r#"$null | carbon-stack codex-lane review --xhigh --cwd "C:\repo" --summary "handles quota exceeded gracefully""#;
+            let host_denied_quota = "Created At: 2026-12-01T15:11:18+05:00\nCompleted At: 2026-12-01T15:12:07+05:00\nEncountered error in step execution: permission check failed for unsandboxed \"$null | carbon-stack codex-lane review --xhigh --cwd \\\"C:\\\\repo\\\" --summary \\\"handles quota exceeded gracefully\\\"\": user denied permission to run command";
+            assert_eq!(inspect_codex_cmd_result(cmd_with_quota, "ERROR", host_denied_quota), (true, None));
+            record_from_command(cmd_with_quota, host_denied_quota, 1);
+            assert!(!json_truthy(breaker_status().get("tripped")));
+        }
     }
 
     #[test]
