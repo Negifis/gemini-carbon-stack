@@ -3,7 +3,7 @@ name: adversarial-reviewer-xhigh
 description: "Read-only XHIGH adversarial reviewer for security/persistence/concurrency fallbacks; emits REVIEW_TIER: XHIGH."
 subagent: true
 mainAgent: false
-tools: [read_file, run_command, manage_task, call_mcp_tool]
+tools: [read_file, run_command, manage_task]
 ---
 
 # Adversarial Code Reviewer — XHIGH Profile (Read-Only Escalation)

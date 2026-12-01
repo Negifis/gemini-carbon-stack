@@ -252,8 +252,28 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
     // INVARIANT: Live Antigravity `PreInvocation` leaves `lastUserInput` empty; fall back to `rio::last_user_input_step(tp)` with monotonic turn dedup, while never binding a new post-answer `lastUserInput` to an already answered/closed transcript step.
     let (ui, tx_step) = (rio::strip_user_request_wrapper(payload.get("lastUserInput").and_then(Value::as_str).unwrap_or("")), rio::last_user_input_step(tp));
     let tx_idx = tx_step.as_ref().map(|(i, _)| *i);
-    // INVARIANT: Only `turn_closed` (set strictly when `decide_stop` allows a turn to finish, never on `Stop -> continue` lint blocks) marks a repeated identical `lastUserInput` with lagging transcript as a new user turn.
-    let ui_fresh_turn = !ui.is_empty() && json_truthy(state.get("turn_closed"));
+    // INVARIANT: Only `turn_closed` (set strictly when `decide_stop` allows a turn to finish, never on `Stop -> continue` lint blocks) marks a repeated identical `lastUserInput` with lagging transcript as a new user turn; clear `turn_closed` on reactive SYSTEM_MESSAGE wakeups so subsequent tool-loop `PreInvocation` calls in the same wakeup cannot replay stale `lastUserInput`.
+    let turn_closed = json_truthy(state.get("turn_closed"));
+    let is_system_wakeup = turn_closed
+        && steps
+            .iter()
+            .rev()
+            .take_while(|st| {
+                st.get("source").and_then(Value::as_str) == Some("SYSTEM")
+                    || st.get("type").and_then(Value::as_str) == Some("SYSTEM_MESSAGE")
+            })
+            .any(|st| {
+                st.get("type").and_then(Value::as_str) == Some("SYSTEM_MESSAGE")
+                    || (st.get("source").and_then(Value::as_str) == Some("SYSTEM")
+                        && st
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains("[Message]")))
+            });
+    if is_system_wakeup {
+        state.insert("turn_closed".into(), Value::Bool(false));
+    }
+    let ui_fresh_turn = !ui.is_empty() && turn_closed && !is_system_wakeup;
     let (user_text, cur_step) = if !ui.is_empty() { (ui.to_string(), (!ui_fresh_turn).then(|| tx_step.as_ref().filter(|(_, c)| rio::strip_user_request_wrapper(c) == ui).map(|(i, _)| *i)).flatten()) }
         else if let Some((idx, content)) = tx_step { (rio::strip_user_request_wrapper(&content).to_string(), Some(idx)) } else { (String::new(), None) };
     if !user_text.is_empty() {
@@ -790,6 +810,46 @@ mod tests {
         assert!(crate::hook_dispatch::evaluate_stop_chain(&json!({
             "conversationId": sid_rep, "transcriptPath": tp_rep.to_string_lossy(), "lastAssistantMessage": "Исправлено начисто."
         })).is_none());
+        // Background timer/subagent SYSTEM_MESSAGE wakeup after turn_closed must NOT re-fire stale lastUserInput on either initial or subsequent tool-loop PreInvocation calls.
+        let streak_before_wake = val_to_i64(load_session_state(sid_rep).get("strong_correction_streak"));
+        let wake_t = format!(
+            "{}{}",
+            rep_t1,
+            "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] timestamp=2026-12-01T07:00:00Z sender=system content=wake\"}\n"
+        );
+        fs::write(&tp_rep, &wake_t).unwrap();
+        assert!(
+            evaluate_pre_invocation(&json!({
+                "conversationId": sid_rep, "transcriptPath": tp_rep.to_string_lossy(), "lastUserInput": "Нет, переделай"
+            })).is_none(),
+            "SYSTEM_MESSAGE wakeup replaying stale lastUserInput must not trigger correction escalation"
+        );
+        assert!(!json_truthy(load_session_state(sid_rep).get("turn_closed")));
+        // Follow-up PreInvocation after tool call advances transcript past SYSTEM_MESSAGE must still stay suppressed.
+        fs::write(
+            &tp_rep,
+            format!(
+                "{}{}",
+                wake_t,
+                "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"running check\"}\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            evaluate_pre_invocation(&json!({
+                "conversationId": sid_rep, "transcriptPath": tp_rep.to_string_lossy(), "lastUserInput": "Нет, переделай"
+            })).is_none(),
+            "follow-up PreInvocation after tool call during reactive wakeup must not trigger escalation"
+        );
+        assert_eq!(
+            val_to_i64(load_session_state(sid_rep).get("strong_correction_streak")),
+            streak_before_wake
+        );
+        // Closing the reactive wakeup re-arms turn_closed for a genuine next user turn.
+        assert!(crate::hook_dispatch::evaluate_stop_chain(&json!({
+            "conversationId": sid_rep, "transcriptPath": tp_rep.to_string_lossy(), "lastAssistantMessage": "Готово."
+        })).is_none());
+        assert!(json_truthy(load_session_state(sid_rep).get("turn_closed")));
         // Late transcript flush case: PreInvocation saw empty lastUserInput & lagged transcript, then new USER_INPUT flushes before Stop.
         assert!(evaluate_pre_invocation(&json!({
             "conversationId": sid_rep, "transcriptPath": tp_rep.to_string_lossy(), "lastUserInput": ""

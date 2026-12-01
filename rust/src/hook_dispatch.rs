@@ -19,8 +19,45 @@ pub(crate) fn evaluate_stop_chain(payload: &serde_json::Value) -> Option<String>
     None
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic"
+    }
+}
+
+fn dispatch_with_panic_guard<F>(initial_event: &str, f: F) -> i32
+where
+    F: FnOnce(&mut String) -> i32,
+{
+    let mut resolved_event = initial_event.to_string();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut resolved_event))) {
+        Ok(rc) => rc,
+        Err(panic_val) => {
+            rio::log_hook_event(
+                "hook-errors",
+                "hook_panic",
+                json!({
+                    "hook": "carbon-stack",
+                    "event": resolved_event,
+                    "error": panic_payload_message(panic_val.as_ref()),
+                }),
+            );
+            rio::emit_default_for_event(&resolved_event);
+            0
+        }
+    }
+}
+
 pub fn run_unified_hook(args: &[String]) -> i32 {
     let event = rio::parse_event_arg(args, "");
+    dispatch_with_panic_guard(&event, run_unified_hook_inner)
+}
+
+fn run_unified_hook_inner(resolved_event: &mut String) -> i32 {
     let payload = match rio::read_hook_stdin() {
         Ok(val) => val,
         Err(err) => {
@@ -29,26 +66,22 @@ pub fn run_unified_hook(args: &[String]) -> i32 {
                 "stdin_error",
                 json!({
                     "hook": "carbon-stack",
-                    "event": event,
+                    "event": resolved_event.as_str(),
                     "error": err,
                 }),
             );
-            rio::emit_default_for_event(&event);
+            rio::emit_default_for_event(resolved_event);
             return 0;
         }
     };
 
-    let actual_event = if !event.is_empty() {
-        event
-    } else {
-        payload
-            .get("hookEventName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    if resolved_event.is_empty() {
+        if let Some(ev) = payload.get("hookEventName").and_then(|v| v.as_str()) {
+            *resolved_event = ev.to_string();
+        }
+    }
 
-    match actual_event.as_str() {
+    match resolved_event.as_str() {
         "SessionStart" => {
             crate::installer::try_auto_heal_default_stage_retire();
             let (sys_msg, user_md) = continuity_hook::evaluate_session_start(&payload);
@@ -125,4 +158,48 @@ pub fn run_unified_hook(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, fs};
+
+    #[test]
+    fn test_panic_payload_message_and_fail_open_guard() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_payload_message(s.as_ref()), "boom");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+        assert_eq!(panic_payload_message(owned.as_ref()), "owned boom");
+        let num: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(panic_payload_message(num.as_ref()), "non-string panic");
+
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!("carbon-hook-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => env::set_var("CARBON_STACK_HOME", v),
+                    None => env::remove_var("CARBON_STACK_HOME"),
+                }
+            }
+        }
+        let _home_guard = HomeGuard(env::var_os("CARBON_STACK_HOME"));
+        env::set_var("CARBON_STACK_HOME", &tmp);
+        let rc = dispatch_with_panic_guard("", |ev| {
+            *ev = "PreToolUse".to_string();
+            panic!("simulated hook crash");
+        });
+        assert_eq!(rc, 0);
+        let log_path = tmp.join("state").join("logs").join("hook-errors.jsonl");
+        let log_txt = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(log_txt.contains("\"hook_panic\""), "log: {}", log_txt);
+        assert!(log_txt.contains("\"PreToolUse\""), "log: {}", log_txt);
+        assert!(log_txt.contains("simulated hook crash"), "log: {}", log_txt);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

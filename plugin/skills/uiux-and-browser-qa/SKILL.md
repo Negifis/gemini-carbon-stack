@@ -1,28 +1,35 @@
 ---
 name: uiux-and-browser-qa
-description: "Frontend UI states, accessibility, and live browser QA via Hydrogen, Playwright, and visual-qa-reviewer."
+description: "Core UI/UX design foundations (tokens, scales, critique, a11y, responsive), live browser/emulator QA, and visual-qa-reviewer."
 ---
 
-# UI/UX Engineering & Live Browser Verification
+# UI/UX Design Core & Live Visual Verification
 
-Use ONLY for frontend, web, or UI tasks (zero overhead on backend/CLI/SQL/infra).
+Единый базовый дизайн- и QA-скилл для фронтенд- и UI-задач (0 нагрузки на бэкенд/CLI/SQL/инфру). Сохраняет творческую самостоятельность модели при опоре на дизайн-систему проекта и объективную визуальную приёмку.
 
-## 1. Designing & Implementing UI
+## 1. Дизайн-фундамент и референсы
 
-- **Design plugins & skills before/during layout:**
-  - **`modern-web-guidance-plugin`** (`npx.cmd -y modern-web-guidance@latest search|retrieve`) for HTML/CSS/ARIA patterns (dialogs, popovers, selects, focus/scroll, dark mode, container queries).
-  - **`mobbin`** (`mobbin_mobbin` MCP: `search_screens`, `search_flows`, `search_sections` + skills `best-practices`, `search`, `redesign-screen`, `plain-writing`) for production references aligned with project tokens.
-  - Project design tokens + `frontend-design`, `ui-design-system`, `ui-critique`, `web-design-guidelines`, `accessibility-audit`, `responsive-design`; stack-specific skills (`vercel-react-best-practices`, `shadcn-ui`, `figma`) only when used in the project.
-- **Required UI states:** verify `loading`, `empty`, `populated` (long text, overflow, localized copy), and `error` (clear recovery).
-- **Accessibility & responsiveness:** semantic HTML, `:focus-visible`, ARIA roles/focus restoration, contrast across supported themes, `375px` mobile + `1280px+` desktop, `prefers-reduced-motion`, zero unexpected CLS.
+- **Веб-паттерны HTML/CSS/JS:** для диалогов, поповеров, таблиц, форм, dark mode, container queries, фокус-менеджмента и CWV проверяйте актуальные гайды через `modern-web-guidance` CLI:
+  `$null | npx.cmd -y modern-web-guidance@1.0.3 search "<2-5 word query>"` → `retrieve "<id>"`.
+- **Визуальный характер и референсы:** сочетайте `frontend-design` (цельная эстетика без шаблонного AI-вида) и `mobbin` MCP (`search_screens`, `search_flows`, `search_sections`) внутри токенов проекта.
+- **Токены, шкалы и композиция (переиспользуйте токены проекта):**
+  - *Цвет и контраст:* 3-уровневые токены (`primitive → semantic → component`), WCAG AA (`>= 4.5:1` обычный текст, `>= 3:1` крупный текст и UI-границы), поддержка light/dark без захардкоженных hex-литералов и цветовых ловушек без иконок/подписей.
+  - *Типографика и ритм:* модульная шкала, `line-height` `1.45–1.6` для текста (`1.1–1.25` для заголовков), длина строки `55–75ch`, единая базовая сетка отступов (`4px`/`8px`) и чёткая визуальная иерархия.
+  - *Адаптивность и a11y:* mobile-first (`375px` → `1280px+`) без горизонтального скролла, tap targets `>= 44×44px`, семантический HTML, видимый `:focus-visible`, возврат фокуса после закрытия модалок/меню, WAI-ARIA, `prefers-reduced-motion`, нулевой неожиданный CLS.
+  - *Обязательные состояния UI:* `loading`, `empty`, `populated` (длинные строки, переполнение, реальная локаль), `error` (понятное восстановление) — без заглушек.
+- **Стековые скиллы — строго по факту стека:** `vercel-react-best-practices` (React/Next.js), `shadcn-ui` (shadcn/ui), `figma` (макеты Figma), `flutter` (Flutter/Dart). Полный чеклист статического аудита веб-интерфейса — в `references/web-design-guidelines.md`.
 
-## 2. Closed-Loop Live Verification
+## 2. 4-осевое ревью дизайна (Self-Check до приёмки)
 
-Generated JSX/HTML/CSS is unverified until built, opened in a live browser, and visually inspected:
-1. Build frontend & launch local server (`run_command` with `IsDaemon: true` if needed).
-2. Capture real screenshots across viewports (`375px` + `1280px+`) and supported themes (`light`/`dark`):
-   - **`browser` subagent** on **`Gemini 4 Hydrogen`** (never Flash; via Hydrogen `swarm` worker if parent is not Hydrogen), verified against `BROWSER_HOST_FACTS`, OR
-   - **`playwright` MCP / CLI** (`toHaveScreenshot()`, `@axe-core/playwright`), OR
-   - **`chrome-devtools` MCP** (`take_screenshot`, `get_css_styles`, console/network checks, `lighthouse_audit`, `performance_start_trace`).
-   - Use `odiff <ref.png> <actual.png> <diff.png>` when comparing against mockups/references (store refs/uploads inside `browser_sandbox/{references,uploads}/`).
-3. For non-trivial visual/UX edits, pass screenshots + pre-fetched `modern-web-guidance` context (plus read-only `mobbin_mobbin`, `ui-critique`, and web research access) to strictly read-only **`visual-qa-reviewer`** until **`VISUAL_REVIEW_VERDICT: APPROVED`**.
+Перед передачей на визуальное ревью проверьте экран по 4 осям: **Visual Hierarchy** (точка входа и сканируемость), **Composition** (баланс, воздух, группировка), **Typography** (масштаб, контраст, читаемость), **Brand & Token Consistency** (соответствие токенам, голосу и состояниям).
+
+## 3. Объективная живая приёмка (Closed-Loop QA)
+
+Сгенерированная вёрстка считается непроверенной до сборки, запуска и визуальной проверки:
+1. Соберите приложение и поднимите локальный сервер (`IsDaemon: true`, если нужен dev-сервер; для Flutter — эмулятор).
+2. Проведите живую проверку и снимите реальные скриншоты (`375px` mobile + `1280px+` desktop, light/dark):
+   - **Интерактивный UI-проход:** нативный субагент `browser` (встроенный браузер Antigravity App с параллельными вкладками или `/browser` в CLI; проверяйте консоль, сеть и `BROWSER_HOST_FACTS`).
+   - **DevTools / CWV / a11y / heap / CSS-каскад:** `chrome-devtools` MCP (`take_screenshot`, `get_css_styles`, `lighthouse_audit`, `performance_start_trace`, `take_heapsnapshot`).
+   - **Воспроизводимые автотесты:** `playwright` CLI (`npx playwright test`, `toHaveScreenshot()`, `@axe-core/playwright`) — без фонового Playwright MCP.
+   - **Сверка с макетом/эталоном:** `$null | odiff <ref.png> <actual.png> <diff.png>`.
+3. Для нетривиальных визуальных изменений передайте реальные скриншоты (и при необходимости `odiff`/гайды) строго read-only субагенту **`visual-qa-reviewer`** до **`VISUAL_REVIEW_VERDICT: APPROVED`**.

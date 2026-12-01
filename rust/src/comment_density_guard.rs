@@ -5,15 +5,25 @@ use crate::{cwg_common, rio::{self, val_to_str}};
 
 macro_rules! re { ($p:expr) => {{ static R: OnceLock<Regex> = OnceLock::new(); R.get_or_init(|| Regex::new($p).expect("re")) }}; }
 
-fn token_for(raw: &str) -> Option<&'static str> {
+const HASH_CONFIG_EXTS: &str = " .toml .yaml .yml .ini .conf .cfg .env ";
+
+fn token_for(raw: &str) -> Option<(&'static str, bool)> {
     let f = Path::new(raw).file_name()?.to_str()?.to_ascii_lowercase();
-    if matches!(f.as_str(), "dockerfile" | "makefile" | "vagrantfile" | "gemfile" | "rakefile" | "brewfile" | "justfile" | "caddyfile" | "procfile") { return Some("#"); }
-    if f == "jenkinsfile" { return Some("//"); }
-    let e = format!(" {} ", match f.rfind('.') { Some(i) if i > 0 => &f[i..], _ if f.starts_with('.') => f.as_str(), _ => return None });
-    [("#", " .py .pyi .sh .bash .zsh .fish .rb .pl .r .jl .toml .yaml .yml .ini .conf .cfg .tf .tfvars .hcl .nix .ps1 .psm1 .psd1 .mk .properties .service .env .rc .gitignore .dockerignore .editorconfig .cmake "),
+    if matches!(f.as_str(), "dockerfile" | "makefile" | "vagrantfile" | "gemfile" | "rakefile" | "brewfile" | "justfile" | "caddyfile" | "procfile") { return Some(("#", false)); }
+    if f == "jenkinsfile" { return Some(("//", false)); }
+    let (ext, is_dotfile) = match f.rfind('.') {
+        Some(i) if i > 0 => (&f[i..], false),
+        _ if f.starts_with('.') => (f.as_str(), true),
+        _ => return None,
+    };
+    let e = format!(" {} ", ext);
+    if HASH_CONFIG_EXTS.contains(&e) {
+        return Some(("#", !is_dotfile || f == ".env"));
+    }
+    [("#", " .py .pyi .sh .bash .zsh .fish .rb .pl .r .jl .tf .tfvars .hcl .nix .ps1 .psm1 .psd1 .mk .properties .service .rc .gitignore .dockerignore .editorconfig .cmake "),
      ("//", " .js .mjs .cjs .jsx .ts .tsx .mts .cts .go .rs .java .c .h .cpp .hpp .cxx .hxx .cc .cs .kt .kts .swift .scala .php .dart .proto .groovy .gradle .sol .zig .v .json5 .jsonc .glsl .hlsl .ino .pde .bsl "),
      ("--", " .sql .lua .hs .elm .adb .ads .vhd .vhdl "),
-     (";", " .el .lisp .clj .cljs .cljc .scm .asm .s .reg .nsi ")].into_iter().find_map(|(t, s)| s.contains(&e).then_some(t))
+     (";", " .el .lisp .clj .cljs .cljc .scm .asm .s .reg .nsi ")].into_iter().find_map(|(t, s)| s.contains(&e).then_some((t, false)))
 }
 fn fstr(v: &Value, keys: &[&str]) -> String { val_to_str(keys.iter().find_map(|k| v.get(*k))) }
 fn classify(lines: &[String], tok: &str) -> Vec<u8> {
@@ -56,7 +66,7 @@ fn collect_added_lines(tool: &str, args: &Value, p: &str) -> Option<Vec<String>>
         _ => None,
     }
 }
-fn inspect(lines: &[String], tok: &str) -> Option<String> {
+fn inspect(lines: &[String], tok: &str, cfg_file: bool) -> Option<String> {
     let kinds = classify(lines, tok);
     let code = kinds.iter().filter(|&&k| k == 0).count();
     let nh = re!(r"(?i)\b(?:we|i) (?:tried|attempted|discovered|initially|switched|decided|realised|realized)\b|\bthe user (?:asked|wanted|requested) (?:for )?(?:this|us|me)\b|\bin (?:this|the previous|the last) (?:session|conversation|turn)\b|\bas (?:discussed|mentioned|noted) (?:above|earlier|before)\b|\bbefore (?:this|the) (?:change|fix|patch)\s*[,:;]|\b(?:our|my) (?:first|second|third) attempt\b|^(?:our |my )?(?:first|second|third) attempt (?:failed|was wrong|didn't|did not)\b|\brejected (?:this|that|the) (?:approach|option|alternative|idea)\b|\bafter (?:much|hours|days|several|some)\b.{0,20}\b(?:debugging|investigation|digging|attempts|tries|testing)\b|^(?:background|history)\s*:|\bпользовател[ья] (?:просил|попросил|хотел) (?:это|этого|об этом|нас|меня)\b|\bмы (?:пробовали|решили|выяснили)\b");
@@ -65,14 +75,14 @@ fn inspect(lines: &[String], tok: &str) -> Option<String> {
     let er = re!(r"(?i)https?://|\bCVE-\d{4}-\d+|\bRFC\s?\d{3,}|\b(?:bug|issue|ticket|pr)\s*#?\d{2,}\b|\b[a-z][\w.-]*#\d{2,}\b|\b(?:upstream|vendor|kernel|firmware|driver|browser)\b.{0,40}\b(?:bug|issue|defect|regression|limitation|quirk)\b");
     let ns = re!(r"(?i)^previously\b|\bpreviously[,: ]+(?:this|it|we|i|the code|the implementation|the config|the default|the value)\b|\bused to be\b|\bturned out\b|\bthis (?:was|used to be) an? (?:bug|hack|workaround)\b|\bthe (?:root )?cause (?:was|turned out)\b|\b(?:postmortem|post-mortem)\b|\b(?:раньше|ранее|изначально)\s+(?:тут|здесь|это|мы|был|было|была|были|стоял|стояло|стояла|использовал|работал|делал)\w*\b|\b(?:оказалось|выяснилось)\b");
     let narr = |r: &[&str], rx: &Regex| r.iter().find(|t| rx.is_match(t)).map(|t| format!("the conversation leaking into a comment: {}", t.char_indices().nth(90).map_or(*t, |(i, _)| &t[..i])));
-    let (mut cur, mut la, mut cnt, mut lp) = (Vec::new(), 0usize, 0usize, 0usize);
+    let (mut cur, mut la, mut cnt) = (Vec::new(), 0usize, 0usize);
     let mut step = |r: &mut Vec<&str>| -> Option<String> {
         if r.is_empty() { return None; }
         let n = r.len();
         if let Some(h) = narr(r, nh) { return Some(h); }
         if !bp.is_match(r[0]) {
             let decl = tg.is_match(r[0]) || er.is_match(&r.join(" "));
-            if !decl { if let Some(h) = narr(r, ns) { return Some(h); } cnt += n; lp = lp.max(n); }
+            if !decl { if let Some(h) = narr(r, ns) { return Some(h); } cnt += n; }
             la = la.max(n);
         }
         r.clear(); None
@@ -82,10 +92,10 @@ fn inspect(lines: &[String], tok: &str) -> Option<String> {
         else if let Some(h) = step(&mut cur) { return Some(h); }
     }
     if let Some(h) = step(&mut cur) { return Some(h); }
-    let run_err = |n| format!("an unbroken {}-line comment run against {} added code lines", n, code);
-    if la >= 10 && code <= 2 { return Some(run_err(la)); }
-    if cnt >= 5 && cnt > 3 * code { return Some(format!("{} added comment lines against {} added code lines", cnt, code)); }
-    (lp >= 8 && code <= 2).then(|| run_err(lp))
+    if la >= 15 && code <= 2 { return Some(format!("an unbroken {}-line comment run against {} added code lines", la, code)); }
+    let plain_min = if cfg_file && code == 0 { 7 } else { 5 };
+    if cnt >= plain_min && cnt > 3 * code { return Some(format!("{} added comment lines against {} added code lines", cnt, code)); }
+    None
 }
 pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>) {
     if ["CARBON_COMMENT_GUARD", "CLAUDE_COMMENT_GUARD"].iter().any(|k| env::var(k).ok().is_some_and(|v| { let s = v.trim(); s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") })) { return ("allow".into(), None); }
@@ -94,9 +104,9 @@ pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>) {
     let args = tc.and_then(|m| m.get("args")).cloned().unwrap_or_else(|| json!({}));
     let tp = fstr(&args, &["Path", "TargetFile", "FilePath", "AbsolutePath", "path", "file_path", "target_file"]).trim().to_string();
     if tp.is_empty() || re!(r"(?i)(?:^|[\\/])(node_modules|vendor|\.git|dist|build|out|target|\.venv|venv|site-packages|__pycache__|\.next|\.nuxt|coverage|third_party)(?:[\\/]|$)").is_match(&tp) || re!(r"(?i)\.(?:min|bundle|generated|g|pb|lock)\.[a-z0-9]+$|_pb2\.py$").is_match(&tp) { return ("allow".into(), None); }
-    let Some(tok) = token_for(&tp) else { return ("allow".into(), None); };
+    let Some((tok, cfg_file)) = token_for(&tp) else { return ("allow".into(), None); };
     let Some(lines) = collect_added_lines(&tool, &args, &tp).filter(|l| !l.is_empty()) else { return ("allow".into(), None); };
-    let Some(detail) = inspect(&lines, tok) else { return ("allow".into(), None); };
+    let Some(detail) = inspect(&lines, tok, cfg_file) else { return ("allow".into(), None); };
     let base = Path::new(&tp).file_name().and_then(|s| s.to_str()).unwrap_or(&tp);
     let rsn = format!(
         "[Comment guard] This edit to {} was not applied — {}.\nRebuild it dense instead of resubmitting it:\n- keep only what the code cannot hold — rationale, invariant, constraint, hazard, the reason a future reader would otherwise revert this;\n- drop investigation history, attempts, rejected options, \"used to be X\", restatements of the task, the ticket or the diff — the file must read as if the answer was known from the start;\n- an obvious change gets no comment; a non-obvious one usually gets one line.\nIf the long form is genuinely load-bearing, open the first line with the category it belongs to — SAFETY:, SECURITY:, WORKAROUND:, INVARIANT:, COMPAT:, ALGORITHM:, LICENSE: or @generated — or cite the source it rests on (URL, CVE, RFC, tracker id), and keep every line load-bearing.",
@@ -261,20 +271,57 @@ mod tests {
         });
         assert_eq!(evaluate_pre_tool_use(&allow8).0, "allow");
 
-        // Declared 10-line unbroken run with <=2 code lines triggers BLOCK even with INVARIANT:.
-        let run10_decl = std::iter::once("// INVARIANT: important lock order".to_string())
-            .chain((1..10).map(|i| format!("// detail {}", i)))
+        // Declared INVARIANT: run up to 14 lines is allowed; 15+ unbroken lines with <=2 code lines triggers BLOCK.
+        let run12_decl = std::iter::once("// INVARIANT: important lock order".to_string())
+            .chain((1..12).map(|i| format!("// detail {}", i)))
             .chain(["lock_a();".into(), "lock_b();".into()])
             .collect::<Vec<_>>()
             .join("\n");
-        let block10 = json!({
+        let allow12 = json!({
             "conversationId": "cg-rules-1",
             "toolCall": {
                 "name": "edit_file",
-                "args": {"Path": "src/b.rs", "Target": "old", "Replacement": run10_decl}
+                "args": {"Path": "src/b_ok.rs", "Target": "old", "Replacement": run12_decl}
             }
         });
-        assert_eq!(evaluate_pre_tool_use(&block10).0, "deny");
+        assert_eq!(evaluate_pre_tool_use(&allow12).0, "allow");
+
+        let run15_decl = std::iter::once("// INVARIANT: important lock order".to_string())
+            .chain((1..15).map(|i| format!("// detail {}", i)))
+            .chain(["lock_a();".into(), "lock_b();".into()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block15 = json!({
+            "conversationId": "cg-rules-1",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {"Path": "src/b.rs", "Target": "old", "Replacement": run15_decl}
+            }
+        });
+        assert_eq!(evaluate_pre_tool_use(&block15).0, "deny");
+
+        // Config file comment-only edits allow up to 6 lines without tripping; 7+ still block.
+        let cfg6 = (0..6).map(|i| format!("# setting {}", i)).collect::<Vec<_>>().join("\n");
+        let cfg7 = (0..7).map(|i| format!("# setting {}", i)).collect::<Vec<_>>().join("\n");
+        for path in ["config/app.toml", ".env", "prod.env"] {
+            let allow_cfg6 = json!({
+                "conversationId": "cg-rules-1",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": path, "Target": "", "Replacement": cfg6}
+                }
+            });
+            assert_eq!(evaluate_pre_tool_use(&allow_cfg6).0, "allow", "6-line config comment must allow for {}", path);
+        }
+        let block_cfg7 = json!({
+            "conversationId": "cg-rules-1",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {"Path": "config/app.toml", "Target": "", "Replacement": cfg7}
+            }
+        });
+        assert_eq!(evaluate_pre_tool_use(&block_cfg7).0, "deny");
+        assert_eq!(token_for(".toml"), Some(("#", false)));
 
         // NARRATION_HARD fails even inside an INVARIANT: run.
         let hard_in_inv = json!({

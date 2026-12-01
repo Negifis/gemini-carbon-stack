@@ -1,47 +1,38 @@
 ---
 name: code-graph-intelligence
-description: "4-layer code discovery (rg, tokenade, codebase-memory, serena/bsl-ls) for architecture and blast radius."
+description: "Adaptive code discovery, blast-radius analysis (rg, codebase-memory, serena, bsl-ls, ast-grep), and explicit tokenade compaction."
 ---
 
-# Code Graph Intelligence (CBM + Lens + Serena + Tokenade)
+# Adaptive Code Discovery & Context Efficiency
 
-Используйте этот протокол при исследовании архитектуры больших репозиториев (Charon и др.), поиске сквозных процессов, анализе влияния изменений (blast radius) и планировании рефакторинга.
+Choose the discovery tool that matches the actual question — never run a fixed sequential cascade for simple edits.
 
-## 1. Иерархия выбора инструмента (без дублирования)
+## 1. Adaptive Tool Selection
 
-| Слой | Инструмент | Когда выбирать |
+| Need | Best Tool | When to Use |
 | :--- | :--- | :--- |
-| **L0** | `carbon-stack code-search` (`rg`) | Точные строки, тексты ошибок, env-переменные, конфиги |
-| **L1** | `tokenade map \| skeleton \| query \| impact \| semantic` | Быстрая структура каталога, сигнатуры файлов, 1-hop file impact, локальный семантический поиск |
-| **L2** | **`codebase-memory` MCP (`CBM`)** | Call graph (1–15 хопов), `detect_changes` (blast radius + risk), кросс-сервисные `HTTP`/`gRPC`/`GraphQL`/`async` вызовы, инфра-топология (`Docker`/`K8s`/`HCL`/`SQL`/`CI`), Cypher-запросы |
-| **L3** | **`serena` MCP** / **`bsl-ls` MCP** | Компиляторная точность для **Dart/Flutter** (нет Hybrid LSP в CBM), сложных дженериков, `get_diagnostics_for_file`; `bsl-ls` — для **1С/BSL** |
-| **L2.5** | **`ast-grep` CLI** | Структурный поиск по AST и безопасные массовые codemod-замены |
+| **Exact strings, configs, small fixes** | Native `read_file` (`StartLine`/`EndLine`) + `rg` | Default for localized lookups, error text, env vars, and small changes |
+| **Large-repo architecture & blast radius** | **`codebase-memory` MCP (`CBM`)** | Multi-hop call graphs, `detect_changes` (risky/cross-service blast radius), cross-service HTTP/gRPC/async routes, infra topology, Cypher (`query_graph`) |
+| **Compiler-exact symbols & types** | **`serena` MCP** / **`bsl-ls` MCP** | Dart/Flutter, complex generics, `find_referencing_symbols`, `get_diagnostics_for_file`; `bsl-ls` for 1C/BSL |
+| **Structural AST search & codemods** | **`ast-grep` CLI** | Safe AST pattern matching and bulk mechanical refactors |
+| **Large logs, Office docs, huge JSON** | **`tokenade` CLI** (explicit only) | Compacting noisy output, Office/PDF multi-question extraction, concurrent web fetches |
 
-## 2. Стандартный рабочий цикл `codebase-memory`
+## 2. `codebase-memory` Workflow (for Large / Risky Tasks)
 
-1. **Проверка индекса:** вызовите `list_projects` / `index_status`.
-2. **Индексация (безопасно на Windows):**
-   - Убедитесь, что в корне монорепо есть `.cbmignore` (исключающий `node_modules/`, `build/`, `.dart_tool/`, `target/`, `codex-worktrees/`, тяжёлые бинарники/медиа).
-   - Для крупных репозиториев вызывайте `index_repository(repo_path="<path>", async=true)` и проверяйте готовность через `index_repository(repo_path="<path>", status=true)`.
-   - Если CLI-индексация возвращает ошибку блокировки SQLite, не убивайте чужой процесс — подождите завершения запроса и повторите.
-3. **Архитектурная разведка:**
-   - Обзор модулей, кластеров и точек входа: `get_architecture`.
-   - Поиск символов/маршрутов по графу: `search_graph`.
-   - Сквозная трассировка (например, в Charon: `panel`/`messenger`/`mobile-flutter` → `backend` API → `Bitrix`/`WeChat`/`Telegram` коннекторы → `license-server`/`update-agent`/`Nomad`): `trace_path` (`mode`: `calls`, `data_flow`, `cross_service`, `topology`, `deploy`, `run`).
-   - Произвольные структурные запросы: `get_graph_schema` → `query_graph` (Cypher).
-4. **Анализ влияния до и после правок (Blast Radius):**
-   - Запустите `detect_changes` по текущему `git diff` или целевой ветке: получите список затронутых вызывающих функций, риски и покрытие тестами.
-   - Для сравнения архитектуры между ветками/снимками используйте `compare_graphs`.
+1. Check index via `list_projects` / `index_status`; keep `.cbmignore` excluding `node_modules/`, `build/`, `.dart_tool/`, `target/`, `codex-worktrees/`.
+2. For large repos, run `index_repository(repo_path="<path>", async=true)` and poll with `status=true`.
+3. Use `get_architecture`, `search_graph`, `trace_path` (`calls`, `data_flow`, `cross_service`, `topology`), and `detect_changes` before/after risky cross-module edits.
+4. Optional visual 3D map: `$null | codebase-memory-mcp daemon start --open --port=9749` (loopback only).
 
-## 3. Визуальная инспекция в CBM Lens
+## 3. Explicit `tokenade` Compaction (No Auto-Wrap Hook)
 
-Если пользователю или команде нужна интерактивная 3D-карта модулей, циклов, hotspots или просмотр маршрутов поверх той же SQLite-БД без повторной индексации:
-```powershell
-$null | codebase-memory-mcp daemon start --open --port=9749
-```
-Управление: `codebase-memory-mcp daemon status` / `daemon stop` (локальный loopback `http://127.0.0.1:9749`).
+Global auto-wrap and 24h auto-updates stay disabled (`tokenade upgrade --off`) to preserve exact shell exit codes and avoid overwriting `GEMINI.md`. Use `tokenade` explicitly when it measurably shrinks context:
 
-## 4. Интеграция со Swarm 2.0
+- **Noisy tests / CI / Docker logs (preserve exit codes!):** capture `$rc = $LASTEXITCODE` on the real command first, or write stdout/stderr to a variable/temp file, then pipe through `tokenade filter "<cmd>"` (e.g., `cargo test`, `docker logs`, `glab`). Full raw output remains accessible on disk or via `tokenade expand-ref <hash>`.
+- **Office docs / PDFs / huge JSON:** `tokenade read <file> --prompt "q1, q2"` (multi-question extraction in one call).
+- **Concurrent web lookups / small transforms:** `tokenade web <u1> <u2>`, `tokenade search "<q1>"`, or `cmd | tokenade exec --lang python --script '<=20L>'`.
+- **Unfamiliar tree overview:** `tokenade map [path]` / `skeleton <files...>` / `impact <file>` only when genuinely cheaper than `rg` + `read_file`.
 
-- Скауты (`code-explorer`, `repo-architect-scout`) обязаны использовать `codebase-memory` + `tokenade` до чтения исходников целиком и передавать координатору непересекающиеся срезы `owned_paths` на основе реального графа зависимостей.
-- Перед запуском `test-author` передавайте ему затронутые узлы из `detect_changes`, чтобы тесты закрывали реальный blast radius.
+## 4. Lazy MCP Discipline
+
+Antigravity lazy-loads MCP tools by default (`<appDataDir>/mcp/<server>/<tool>.json`). Keep global configs free of stateless CLI wrappers (`trivy`, `semgrep`, `playwright`, `fetch`), pin server versions, scope broad servers with `enabledTools`, and isolate secrets in `~/.gemini/secrets/mcp-gate.env`.

@@ -1,6 +1,7 @@
 ---
 name: canonical-state
 description: "Schema reference for multi-session handoff state and requirement-replacement recovery."
+disable-model-invocation: true
 ---
 
 # Canonical State & Minimal Handoff

@@ -38,9 +38,281 @@ fn destructive_git_re() -> &'static Regex {
     })
 }
 
+fn is_protected_or_ambiguous_dest(dest: &str) -> bool {
+    let trimmed = dest.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let branch = low.strip_prefix("refs/heads/").unwrap_or(&low);
+    if matches!(branch, "main" | "master" | "head" | "@") {
+        return true;
+    }
+    trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '?' | '[' | '$' | '%' | '`' | '(' | ')' | '{' | '}'
+        )
+    })
+}
+
+fn refspec_destination(refspec: &str) -> (Option<&str>, bool) {
+    let (forced, body) = match refspec.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, refspec),
+    };
+    let dest = body.split_once(':').map(|(_, dst)| dst);
+    (dest, forced)
+}
+
+fn is_redirection_token(tok: &str) -> (bool, bool) {
+    // Returns (is_redir, expects_next_target_arg)
+    let t = tok.trim();
+    if t.is_empty() {
+        return (false, false);
+    }
+    let rest = t
+        .strip_prefix(|c: char| c.is_ascii_digit() || c == '*' || c == '&')
+        .unwrap_or(t);
+    if let Some(after) = rest
+        .strip_prefix(">>")
+        .or_else(|| rest.strip_prefix('>'))
+        .or_else(|| rest.strip_prefix('<'))
+    {
+        return (true, after.is_empty());
+    }
+    (false, false)
+}
+
+fn tokenize_shell_statements(cmd: &str) -> Vec<Vec<String>> {
+    let mut stmts: Vec<Vec<String>> = Vec::new();
+    let mut cur_stmt: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    let flush_tok = |stmt: &mut Vec<String>, tok: &mut String| {
+        if !tok.is_empty() {
+            stmt.push(std::mem::take(tok));
+        }
+    };
+    let flush_stmt = |stmts: &mut Vec<Vec<String>>, stmt: &mut Vec<String>, tok: &mut String| {
+        flush_tok(stmt, tok);
+        if !stmt.is_empty() {
+            stmts.push(std::mem::take(stmt));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\n' | '\r' | ';' | '|' => flush_stmt(&mut stmts, &mut cur_stmt, &mut cur_tok),
+            '&' => {
+                // Keep `&` inside redirections like `2>&1`, `*>&1`, `>&2`, `&>file`.
+                if cur_tok.ends_with('>') || chars.peek() == Some(&'>') {
+                    cur_tok.push('&');
+                } else {
+                    flush_stmt(&mut stmts, &mut cur_stmt, &mut cur_tok);
+                }
+            }
+            '(' | ')' | '{' | '}' => flush_tok(&mut cur_stmt, &mut cur_tok),
+            c if c.is_whitespace() => flush_tok(&mut cur_stmt, &mut cur_tok),
+            _ => cur_tok.push(ch),
+        }
+    }
+    flush_stmt(&mut stmts, &mut cur_stmt, &mut cur_tok);
+    stmts
+}
+
+fn is_git_binary_token(tok: &str) -> bool {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
+}
+
+fn is_git_global_value_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--super-prefix"
+            | "--exec-path"
+            | "--config-env"
+            | "--list-cmds"
+            | "--attr-source"
+    )
+}
+
+fn is_push_value_long_flag(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    if low.contains('=') || !low.starts_with("--") {
+        return false;
+    }
+    [
+        "--repo",
+        "--push-option",
+        "--receive-pack",
+        "--exec",
+        "--recurse-submodules",
+    ]
+    .iter()
+    .any(|&full| full.starts_with(low.as_str()) && low.len() >= 5)
+}
+
+fn is_unsafe_force_push_args(tokens: &[String]) -> bool {
+    let mut has_force_flag = false;
+    let mut force_all = false;
+    let mut tags_only = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+
+    for raw in tokens {
+        let tok = raw.as_str();
+        if tok.is_empty() {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let (is_redir, expects_arg) = is_redirection_token(tok);
+        if is_redir {
+            if expects_arg {
+                skip_next = true;
+            }
+            continue;
+        }
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            let low = tok.to_ascii_lowercase();
+            if low == "--force" {
+                has_force_flag = true;
+                continue;
+            }
+            if "--mirror".starts_with(low.as_str()) && low.len() >= 4 {
+                // INVARIANT: `git push --mirror` force-updates/deletes all remote refs even without `--force`.
+                return true;
+            }
+            if ("--all".starts_with(low.as_str()) && low.len() >= 4)
+                || ("--branches".starts_with(low.as_str()) && low.len() >= 4)
+            {
+                force_all = true;
+                continue;
+            }
+            if low == "--tags" {
+                tags_only = true;
+                continue;
+            }
+            if low == "--no-tags" {
+                tags_only = false;
+                continue;
+            }
+            if is_push_value_long_flag(tok) {
+                skip_next = true;
+                continue;
+            }
+            if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
+                let mut chars = tok[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == 'f' || c == 'F' {
+                        has_force_flag = true;
+                    } else if c == 'o' {
+                        if chars.peek().is_none() {
+                            skip_next = true;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if tok.starts_with('-') {
+                continue;
+            }
+        }
+        positionals.push(tok);
+    }
+
+    if has_force_flag && force_all {
+        return true;
+    }
+
+    // INVARIANT: Per git-push(1), positionals[0] is always `<repository>` (even with `--repo`); refspecs start at index 1.
+    let refspecs: &[&str] = if positionals.len() >= 2 {
+        &positionals[1..]
+    } else {
+        &[]
+    };
+    if !refspecs.is_empty() {
+        // INVARIANT: Force-push refspecs without explicit `:<dst>` still expand via `remote.<name>.push` in Git; require explicit non-protected `:<dst>`.
+        return refspecs.iter().any(|spec| {
+            let (dest_opt, plus_forced) = refspec_destination(spec);
+            (has_force_flag || plus_forced)
+                && dest_opt.map_or(true, is_protected_or_ambiguous_dest)
+        });
+    }
+
+    // INVARIANT: Implicit `git push --force` / `-f` (without an explicit non-protected literal refspec) fails closed so env/CWD/`--git-dir`/`push.default`/`remote.*.push` overrides cannot overwrite `main`/`master`.
+    has_force_flag && !tags_only
+}
+
+fn any_force_push_targets_protected(norm_cmd: &str) -> bool {
+    for stmt in tokenize_shell_statements(norm_cmd) {
+        let mut i = 0;
+        while i < stmt.len() {
+            if is_git_binary_token(&stmt[i]) {
+                let mut j = i + 1;
+                while j < stmt.len() {
+                    let t = stmt[j].as_str();
+                    if is_git_global_value_flag(t) {
+                        j += 2;
+                        continue;
+                    }
+                    if t.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if j < stmt.len() && stmt[j].eq_ignore_ascii_case("push") {
+                    if is_unsafe_force_push_args(&stmt[j + 1..]) {
+                        return true;
+                    }
+                }
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
 fn cmd_backtick_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"`([A-Za-z0-9_-])").expect("cmd_backtick_re"))
+    RE.get_or_init(|| Regex::new(r"`([A-Za-z0-9_+/=:-])").expect("cmd_backtick_re"))
 }
 
 fn abspath_lexical(p: &Path) -> PathBuf {
@@ -71,6 +343,9 @@ pub fn guard_shell_command_with_session(
     let norm_cmd = strip_cmd_backticks(&stripped);
 
     let low_norm_cmd = norm_cmd.to_lowercase();
+    if !low_norm_cmd.contains("git") {
+        return ("allow".to_string(), None);
+    }
     if bare_worktree_remove_re().is_match(&norm_cmd)
         && !low_norm_cmd.contains("worktree_guard")
         && !low_norm_cmd.contains("worktree-guard")
@@ -82,6 +357,16 @@ pub fn guard_shell_command_with_session(
                 "[Worktree Safety Guard] Прямой вызов `git worktree remove` на Windows опасен (Git рекурсивно обходит NTFS junctions вроде `node_modules`/`.venv` и может удалить файлы основного дерева, а незакоммиченные правки теряются). Используйте безопасную обёртку: `& \"{}\" worktree-guard remove --worktree <path>`.",
                 cs_bin
             )),
+        );
+    }
+
+    if low_norm_cmd.contains("push") && any_force_push_targets_protected(&norm_cmd) {
+        return (
+            "deny".to_string(),
+            Some(
+                "[Git Push Protection] Прямой `git push --force` / `-f` в защищённую ветку (`main`/`master`), `--mirror` или force-push без явного назначения `:<dst>` заблокирован. Укажите явный refspec с не-защищённым назначением (`git push --force origin HEAD:refs/heads/<feature-branch>`) или используйте `--force-with-lease`."
+                    .to_string(),
+            ),
         );
     }
 
@@ -700,15 +985,98 @@ mod tests {
 
         let (dec_ok, _) = guard_shell_command("git status", ".");
         assert_eq!(dec_ok, "allow");
+        assert_eq!(guard_shell_command("cargo test --offline", ".").0, "allow");
+
+        let (dec_fp_main, reason_fp_main) = guard_shell_command("git push --force origin main", ".");
+        assert_eq!(dec_fp_main, "deny");
+        assert!(reason_fp_main.unwrap().contains("Git Push Protection"));
+
+        // Explicit protected, symbolic, wildcard, dynamic, quoted, short-cluster, and implicit force-push cases must deny.
+        for deny_cmd in [
+            "git push -f origin master",
+            "git push origin main --force; echo ok",
+            "git push --fo`rce origin main",
+            "git push origin `+main",
+            "git push --force origin feat:main",
+            "git push --force origin feat/x:refs/heads/main",
+            "git push --force origin :main",
+            "git push --force origin refs/heads/main",
+            "git push --force origin Refs/Heads/main",
+            "git push --force publish feat/x",
+            "git push --force origin feat/x",
+            "git push --force origin release/main",
+            "git push origin +main",
+            "git push origin +feat/x",
+            "git push --force-with-lease --force origin main",
+            "git push --force origin main -o push",
+            "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push --force origin main",
+            "git \"push\" --force origin main",
+            "git push -4f origin main",
+            "git push -fo foo origin",
+            "git push --force --recurse-submodules no origin",
+            "git push --force --branches",
+            "git push --mirror origin",
+            "git push --force --tags --no-tags",
+            "git push --force origin HEAD",
+            "git push --force origin @",
+            "git push --force origin :",
+            "git push --force origin refs/heads/*:refs/heads/*",
+            "git push --force origin $branch",
+            "git push --force",
+            "git push -f origin",
+            "git push --force origin 2>&1",
+            "git push --force --repo=publish",
+            "git push --force --repo=foo origin",
+            "cd ../repo_main; git push --force",
+            "$repo = 'C:\\repos\\release'; git -C $repo push --force",
+            "git -C C:\\repos\\feature --git-dir=C:\\repos\\release.git push --force",
+            "GIT_DIR=C:\\repos\\release.git git push --force",
+            "(git push --force)",
+            "$(git push --force origin main)",
+        ] {
+            assert_eq!(
+                guard_shell_command(deny_cmd, ".").0,
+                "deny",
+                "command must be denied: {}",
+                deny_cmd
+            );
+        }
+
+        // Plain push, --force-with-lease, tags-only, and force-push with explicit concrete non-protected `:<dst>` must allow.
+        for allow_cmd in [
+            "git push origin main",
+            "git push --force-with-lease",
+            "git push --force-with-lease origin main",
+            "git push --force-with-lease origin feat/test",
+            "git push --force --tags",
+            "git push -f --tags origin",
+            "git push --force origin HEAD:refs/heads/feat/x",
+            "git push --force origin feat/x:feat/x",
+            "git push --force origin feat/x:feat/x 2>&1",
+            "git push --force origin release/main:release/main",
+            "git push --force origin main:feat/x",
+            "git push --force origin HEAD:feat/x",
+            "git push origin +HEAD:refs/heads/feat/x",
+            "git checkout main; git push -f origin HEAD:feat/x",
+            "git -C /work/main push -f origin HEAD:feat/x",
+            "git -C C:\\repos\\feature --git-dir=C:\\repos\\release.git push --force origin HEAD:refs/heads/feat/x",
+        ] {
+            assert_eq!(
+                guard_shell_command(allow_cmd, ".").0,
+                "allow",
+                "command must be allowed: {}",
+                allow_cmd
+            );
+        }
 
         let dir = env::temp_dir().join(format!("carbon-sg-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let (rc_init, _, _) = rio::run_git(&dir.to_string_lossy(), &["init"], 5.0);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let (rc_init, _, _) = rio::run_git(&dir_s, &["init", "-b", "main"], 5.0);
         if rc_init == 0 {
             fs::write(dir.join("dirty.txt"), "uncommitted\n").unwrap();
-            let (dec_dirty, reason_dirty) =
-                guard_shell_command("git reset --hard", &dir.to_string_lossy());
+            let (dec_dirty, reason_dirty) = guard_shell_command("git reset --hard", &dir_s);
             assert_eq!(dec_dirty, "deny");
             assert!(reason_dirty.unwrap().contains("Dirty Worktree Protection"));
         }

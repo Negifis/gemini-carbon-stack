@@ -1,6 +1,7 @@
 ---
 name: rebuild
 description: "Reconcile stale handoff state with live git status/diff after interrupted sessions."
+disable-model-invocation: true
 ---
 
 # `/rebuild` — Чистое восстановление состояния

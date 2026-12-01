@@ -8,12 +8,16 @@
   "local_claude_stack_modified": false,
   "target_host": {
     "product": "Google Antigravity 2.0",
-    "language_server_version": "hub-2.32.1",
     "cli_binary": "agy",
-    "cli_version": "1.2.10",
-    "primary_model": "Gemini 4 Carbon (High)",
-    "os": "Windows NT 10.0.26340.0",
-    "python_version": "3.13.4",
+    "cli_version": "1.5.13",
+    "primary_models": [
+      "Orchestrator (Neon)",
+      "Gemini 4 Neon (High/XHigh)",
+      "Gemini 4 Carbon (High)",
+      "Gemini 4 Hydrogen"
+    ],
+    "os": "Windows 11",
+    "python_version": "3.12",
     "codex_cli_version": "0.160.0"
   }
 }

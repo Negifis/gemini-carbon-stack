@@ -10,12 +10,7 @@ Prefer root-cause fixes over symptom treatment. Apply before any non-trivial cod
 ## 1. Engineering Standards
 
 - **No hacks or suppression:** Do not add broad fallbacks, silent error suppression, arbitrary sleeps/retries, hardcoded special cases, compatibility shims, or unsafe casts (`as any`) unless explicitly justified. Checks get no exceptions.
-- If a workaround is unavoidable, include all five elements:
-  1. `WORKAROUND:` label
-  2. root cause explanation
-  3. risk / limitation
-  4. planned structural replacement
-  5. smallest useful guard or regression test so it never becomes invisible debt
+- If a workaround is unavoidable, mark it `WORKAROUND:` with root cause, limitation, replacement path, and a minimal regression guard so it never becomes invisible debt.
 - Bounded retries are allowed only for documented transient failures with explicit limits and backoff — never masking permanent errors.
 
 ## 2. Repository Safety & Owning-Layer Fixes
@@ -29,16 +24,12 @@ Prefer root-cause fixes over symptom treatment. Apply before any non-trivial cod
 
 ## 3. Search Before Inventing
 
-Before adding new helpers, types, endpoints, or configs, search existing implementations:
-1. L0 exact text / symbols: `carbon-stack code-search grep|symbols` (`rg`)
-2. L1 structure & dependents: `tokenade map | skeleton | query | impact`
-3. L2 cross-module graph: `codebase-memory` (`get_architecture`, `trace_path`, `detect_changes`)
-4. L3 compiler-exact LSP (`serena` / `bsl-ls`) and `nlm-memory recall "<topic>"` for prior decisions and constraints.
+Before adding new helpers, types, endpoints, or configs, search existing implementations using the tool that fits the scope (`rg`/`read_file` for local code, `codebase-memory` for cross-module architecture/blast radius, `serena`/`bsl-ls` for LSP semantics, `ast-grep` for structural patterns, and `nlm-memory recall "<topic>"` for prior decisions).
 
 ## 4. Development Workflow
 
-1. Inspect coherent blocks of affected code, callers, tests, and config before editing (avoid tiny disconnected snippets). Recall prior decisions via `nlm-memory recall`.
-2. For non-trivial tasks, state `3–5` key invariants first and slice changes into atomic commits or worktrees **`<= 30–40 KB`** (~500–1,000 LOC: `schema/contract -> core -> integration`).
+1. Inspect coherent blocks of affected code, callers, tests, and config before editing. Recall prior decisions via `nlm-memory recall`.
+2. For non-trivial or risky changes, clarify the key invariants up front and structure work into clean, reviewable stages (`schema/contract -> core -> integration`).
 3. Isolate parallel writers (`workspace: "share"|"branch"` or `carbon-stack chip-handoff open`); one writer per file.
 4. Implement the smallest responsible fix at the owning layer.
 5. Add or update contract/regression tests; run narrow checks first, then affected suites.

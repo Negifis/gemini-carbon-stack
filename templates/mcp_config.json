@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/oraios/serena",
+        "git+https://github.com/oraios/serena@v2.1.0",
         "serena",
         "start-mcp-server",
         "--context=antigravity",
@@ -27,11 +27,7 @@
       ]
     },
     "context7": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@upstash/context7-mcp"
-      ],
+      "serverUrl": "https://mcp.context7.com/mcp",
       "eager": false,
       "enabledTools": [
         "resolve-library-id",

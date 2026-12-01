@@ -109,19 +109,23 @@ pub fn is_simplify_worker_name(low_name: &str) -> bool {
 
 pub fn canonical_simplify_lane_for_worker(name: &str) -> Option<&'static str> {
     let low = name.trim().to_ascii_lowercase();
-    let base = match low.rsplit_once('-') {
-        Some((prefix, suffix))
-            if !prefix.is_empty()
-                && !suffix.is_empty()
-                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            prefix
+    for &(lane, worker) in SIMPLIFY_LANE_WORKERS {
+        if low == lane || low == worker {
+            return Some(lane);
         }
-        _ => low.as_str(),
-    };
-    SIMPLIFY_LANE_WORKERS
-        .iter()
-        .find_map(|&(lane, worker)| (base == lane || base == worker).then_some(lane))
+        for prefix in [lane, worker] {
+            if let Some(suffix) = low.strip_prefix(prefix).and_then(|s| s.strip_prefix('-')) {
+                if !suffix.is_empty()
+                    && suffix.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    })
+                {
+                    return Some(lane);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn simplify_swarm_worker_for_lane(lane: &str) -> &'static str {
@@ -3608,6 +3612,7 @@ pub fn default_gate_policy() -> Value {
         "high_risk_globs": [],
         "xhigh_risk_globs": [],
         "require_review_on_standard": false,
+        "require_simplify_on_standard": true,
         "require_tests_on_standard": null,
     })
 }
@@ -3730,12 +3735,11 @@ fn parse_gate_policy(root: Option<&Path>, raw: &Map<String, Value>) -> Value {
             Value::Bool(json_truthy(raw.get("require_review_on_standard"))),
         );
     }
-    if let Some(val) = raw.get("require_tests_on_standard") {
-        if !val.is_null() {
-            policy.insert(
-                "require_tests_on_standard".to_string(),
-                Value::Bool(json_truthy(Some(val))),
-            );
+    for key in ["require_simplify_on_standard", "require_tests_on_standard"] {
+        if let Some(val) = raw.get(key) {
+            if !val.is_null() {
+                policy.insert(key.to_string(), Value::Bool(json_truthy(Some(val))));
+            }
         }
     }
     Value::Object(policy)
@@ -4535,6 +4539,29 @@ pub fn requires_review(risk: &str, policy: Option<&Value>) -> bool {
         || (up == "STANDARD" && json_truthy(pol.get("require_review_on_standard")))
 }
 
+pub fn requires_simplify(risk: &str, policy: Option<&Value>) -> bool {
+    // INVARIANT: HIGH/XHIGH simplify is unconditional; only STANDARD may be toggled reversibly.
+    if risk.eq_ignore_ascii_case("HIGH") || risk.eq_ignore_ascii_case("XHIGH") {
+        return true;
+    }
+    if !risk.eq_ignore_ascii_case("STANDARD") {
+        return false;
+    }
+    if let Ok(raw) = env::var("CARBON_STANDARD_SIMPLIFY") {
+        let s = raw.trim();
+        if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    match policy.and_then(|p| p.get("require_simplify_on_standard")) {
+        Some(v) if !v.is_null() => json_truthy(Some(v)),
+        _ => true,
+    }
+}
+
 fn standard_requires_tests_opt(
     cwd: &str,
     paths: &[String],
@@ -4788,9 +4815,16 @@ pub fn resolve_candidate_context(marker: &Value, include_tests: bool) -> Value {
             || items
                 .iter()
                 .any(|(_, p_pol, p_risk)| requires_review(p_risk, Some(p_pol)));
-        if json_truthy(policy.get("_multi_root")) && nr {
+        if json_truthy(policy.get("_multi_root")) {
+            let has_std = items.iter().any(|(_, _, r)| r == "STANDARD");
+            let std_simp = items.iter().any(|(_, p_pol, p_risk)| {
+                (!has_std || p_risk == "STANDARD") && requires_simplify("STANDARD", Some(p_pol))
+            });
             if let Value::Object(ref mut map) = policy {
-                map.insert("require_review_on_standard".to_string(), Value::Bool(nr));
+                if nr {
+                    map.insert("require_review_on_standard".to_string(), Value::Bool(nr));
+                }
+                map.insert("require_simplify_on_standard".to_string(), Value::Bool(std_simp));
             }
         }
         nr
@@ -4897,18 +4931,18 @@ pub fn receipt_requirements_summary(floor: &str, policy: Option<&Value>, has_tes
         return "honest content/render check (no adversarial review required)".to_string();
     }
     if floor == "STANDARD" {
-        let mut parts = vec![
-            if has_tests {
-                "local verification/test execution".to_string()
-            } else {
-                "self-check (run any applicable check)".to_string()
-            },
-            format!(
+        let mut parts = vec![if has_tests {
+            "local verification/test execution".to_string()
+        } else {
+            "self-check (run any applicable check)".to_string()
+        }];
+        if requires_simplify("STANDARD", Some(pol)) {
+            parts.push(format!(
                 "one mandatory `{}` pass via `swarm` ({})",
                 SIMPLIFY_SWARM_LANE,
                 simplify_model_chain_desc()
-            ),
-        ];
+            ));
+        }
         if json_truthy(pol.get("require_review_on_standard")) {
             parts.push("independent APPROVED review".to_string());
         }
@@ -7413,10 +7447,82 @@ mod tests {
         assert!(!high_summary.contains("redesign-reset"));
 
         assert_eq!(canonical_simplify_lane_for_worker("simplify-reviewer"), Some(SIMPLIFY_LANE));
+        assert_eq!(canonical_simplify_lane_for_worker("simplify-reviewer-621-fix"), Some(SIMPLIFY_LANE));
         assert_eq!(canonical_simplify_lane_for_worker("simplify-reuse"), Some(SIMPLIFY_LENSES[0]));
+        assert_eq!(canonical_simplify_lane_for_worker("simplify-reuse-ci"), Some(SIMPLIFY_LENSES[0]));
         assert_eq!(canonical_simplify_lane_for_worker("simplify-quality-2"), Some(SIMPLIFY_LENSES[1]));
         assert_eq!(canonical_simplify_lane_for_worker("simplify-efficiency-1"), Some(SIMPLIFY_LENSES[2]));
         assert_eq!(canonical_simplify_lane_for_worker("simplify-custom"), None);
+        assert_eq!(canonical_simplify_lane_for_worker("simplify-apply"), None);
+
+        {
+            let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            struct EnvVarGuard(&'static str, Option<std::ffi::OsString>);
+            impl Drop for EnvVarGuard {
+                fn drop(&mut self) {
+                    match self.1.take() {
+                        Some(v) => unsafe { env::set_var(self.0, v) },
+                        None => unsafe { env::remove_var(self.0) },
+                    }
+                }
+            }
+            let _env_guard = EnvVarGuard(
+                "CARBON_STANDARD_SIMPLIFY",
+                env::var_os("CARBON_STANDARD_SIMPLIFY"),
+            );
+            unsafe { env::remove_var("CARBON_STANDARD_SIMPLIFY") };
+
+            assert!(requires_simplify("STANDARD", None));
+            assert!(requires_simplify("HIGH", None));
+            assert!(requires_simplify("XHIGH", None));
+            assert!(!requires_simplify("LOW", None));
+            let opt_out_pol = json!({"require_simplify_on_standard": false, "require_review_on_standard": false});
+            assert!(!requires_simplify("STANDARD", Some(&opt_out_pol)));
+            assert!(requires_simplify("HIGH", Some(&opt_out_pol)), "HIGH simplify must stay unconditional");
+            assert!(requires_simplify("XHIGH", Some(&opt_out_pol)), "XHIGH simplify must stay unconditional");
+            let rev_std_pol = json!({"require_simplify_on_standard": false, "require_review_on_standard": true});
+            assert!(!requires_simplify("STANDARD", Some(&rev_std_pol)), "STANDARD opt-out must apply even when require_review_on_standard is true");
+            assert!(requires_review("STANDARD", Some(&rev_std_pol)), "STANDARD review requirement must remain enforced");
+            assert!(!receipt_requirements_summary("STANDARD", Some(&opt_out_pol), true).contains("simplify-reviewer"));
+
+            for off in ["0", "off", "false", "OFF"] {
+                unsafe { env::set_var("CARBON_STANDARD_SIMPLIFY", off) };
+                assert!(!requires_simplify("STANDARD", None));
+                assert!(requires_simplify("HIGH", None));
+                assert!(!requires_simplify("STANDARD", Some(&rev_std_pol)));
+            }
+            for on in ["1", "on", "true", "TRUE"] {
+                unsafe { env::set_var("CARBON_STANDARD_SIMPLIFY", on) };
+                assert!(requires_simplify("STANDARD", Some(&opt_out_pol)));
+            }
+            unsafe { env::remove_var("CARBON_STANDARD_SIMPLIFY") };
+
+            let td_multi = env::temp_dir().join(format!("cwg-multi-simp-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&td_multi);
+            let r1 = td_multi.join("r1");
+            let r2 = td_multi.join("r2");
+            fs::create_dir_all(r1.join(".git")).unwrap();
+            fs::create_dir_all(r2.join(".git")).unwrap();
+            let p1 = r1.join("README.md");
+            let p2 = r2.join("README.md");
+            fs::write(&p1, "a").unwrap();
+            fs::write(&p2, "b").unwrap();
+            let ctx = resolve_candidate_context(
+                &json!({
+                    "cwd": r1.to_string_lossy(),
+                    "paths": [p1.to_string_lossy(), p2.to_string_lossy()],
+                    "unattributed_floor": "STANDARD",
+                }),
+                false,
+            );
+            assert!(
+                requires_simplify("STANDARD", ctx.get("policy")),
+                "multi-root LOW items with unattributed STANDARD floor must keep simplify enabled"
+            );
+            let _ = fs::remove_dir_all(&td_multi);
+        }
         for &lane in SIMPLIFY_REVIEWERS {
             let prompt = fixed_simplify_prompt(lane).expect("fixed simplify prompt embedded");
             assert!(!prompt.starts_with("---"), "frontmatter must be stripped for {}", lane);

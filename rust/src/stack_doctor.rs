@@ -1046,13 +1046,8 @@ fn collect_engineering_suite_status(
     if let Some(ref la) = la_dir {
         glab_paths.push(la.join("Programs").join("glab").join("glab.exe"));
     }
-    let mut npm_ast_grep = Vec::new();
-    let mut npm_odiff = Vec::new();
-    if let Some(ref ad) = appdata_dir {
-        let npm_bin = ad.join("npm");
-        npm_ast_grep.push(npm_bin.join("ast-grep.cmd"));
-        npm_odiff.push(npm_bin.join("odiff.cmd"));
-    }
+    let npm_bin = appdata_dir.as_ref().map(|ad| ad.join("npm"));
+    let npm_cmd = |cmd: &str| npm_bin.as_ref().map(|b| vec![b.join(cmd)]).unwrap_or_default();
 
     let mut trivy_found: Option<String> = None;
     let mut nomad_found: Option<String> = None;
@@ -1096,7 +1091,7 @@ fn collect_engineering_suite_status(
         PathBuf::from(r"C:\tools\bsl-language-server\bsl-language-server\bsl-language-server.exe"),
     ];
 
-    let cli_specs: [(&str, Option<String>, Vec<PathBuf>); 11] = [
+    let cli_specs = [
         ("codebase-memory-mcp", None, vec![local_bin.join("codebase-memory-mcp.exe")]),
         ("drawio", None, drawio_paths),
         ("d2", None, vec![PathBuf::from(r"C:\Program Files\D2\d2.exe")]),
@@ -1104,10 +1099,11 @@ fn collect_engineering_suite_status(
         ("nomad", nomad_found, vec![]),
         ("hurl", None, vec![local_bin.join("hurl.exe")]),
         ("schemathesis", None, vec![local_bin.join("schemathesis.exe")]),
-        ("ast-grep", None, npm_ast_grep),
+        ("newman", None, npm_cmd("newman.cmd")),
+        ("ast-grep", None, npm_cmd("ast-grep.cmd")),
         ("glab", None, glab_paths),
         ("bsl-language-server", None, bsl_paths),
-        ("odiff", None, npm_odiff),
+        ("odiff", None, npm_cmd("odiff.cmd")),
     ];
 
     let mut cli_status = Map::new();
@@ -1427,13 +1423,14 @@ pub(crate) fn collect_doctor_report_for_os(
             "model_routing".to_string(),
             json!({
                 "coordinator": cwg_common::ORCHESTRATOR_NEON_MODEL,
-                "coordinator_scope": "planning and routine tasks only (never architecture or review fixes)",
+                "coordinator_scope": "native Antigravity Orchestrator (Neon/Carbon planner + Hydrogen/Neon executor) for everyday engineering; use direct Neon/Carbon for deep architecture and Codex review fixes",
                 "direct_engineering": {
                     "architecture_and_review_fixes": [
                         cwg_common::NEON_HIGH_MODEL,
                         cwg_common::NEON_XHIGH_MODEL,
+                        cwg_common::CARBON_HIGH_MODEL,
                     ],
-                    "planning_and_routine": cwg_common::ORCHESTRATOR_NEON_MODEL,
+                    "orchestrator_default": cwg_common::ORCHESTRATOR_NEON_MODEL,
                 },
                 "pipeline_order": format!(
                     "unittest -> mandatory simplify (STANDARD: 1x {}; HIGH/XHIGH: 3 parallel fixed lenses [{}] via swarm {} -> {} -> {} before review) -> primary review (1..{}) -> APPROVED | (Round {} ESCALATE -> mandatory research -> fix + re-test -> <={} --closure passes -> pr-ready/draft-blocked)",
@@ -1476,7 +1473,6 @@ pub(crate) fn collect_doctor_report_for_os(
                     "xhigh_escalation_model": cwg_common::CARBON_HIGH_MODEL,
                 },
                 "neon_swarm": {
-                    "replaces": "gemini-4-argon (superseded)",
                     "models_by_complexity": neon_levels,
                     "swarm_brief_roles": [
                         "root-cause-debugger",
@@ -1846,7 +1842,11 @@ mod tests {
         );
         assert_eq!(
             report["model_routing"]["direct_engineering"]["architecture_and_review_fixes"],
-            json!([cwg_common::NEON_HIGH_MODEL, cwg_common::NEON_XHIGH_MODEL])
+            json!([
+                cwg_common::NEON_HIGH_MODEL,
+                cwg_common::NEON_XHIGH_MODEL,
+                cwg_common::CARBON_HIGH_MODEL
+            ])
         );
         assert_eq!(
             report["model_routing"]["plugin_agents"],

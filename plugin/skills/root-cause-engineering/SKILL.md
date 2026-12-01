@@ -9,10 +9,10 @@ Apply for any bug, failing/flaky test, lint/type regression, unclear failure, or
 
 1. **Reproduce or characterize the failure:**
    - Capture exact command, error output, observed behavior, and expected behavior.
-   - Check memory first (`nlm-memory recall "<symptom>"` / `carbon-stack carbon-memory recall`) — known gotchas surface in under a second.
+   - Check memory first (`nlm-memory recall "<symptom>"` / `carbon-stack carbon-memory recall`) — known gotchas surface immediately.
    - Do not edit files blindly before isolating the failure boundary.
 2. **Identify ownership:**
-   - Locate the authoritative source of truth (contract, schema, state machine, lifecycle, type definition, config, or IPC boundary) using `carbon-stack code-search` (`rg`), `tokenade impact`, `codebase-memory`, or `serena`/`bsl-ls`.
+   - Locate the authoritative source of truth (contract, schema, state machine, lifecycle, type definition, config, or IPC boundary) using the best-fit tool (`rg`, `read_file`, `codebase-memory`, `serena`/`bsl-ls`, or `ast-grep`).
    - Follow callers, callees, and state transitions across coherent code blocks rather than isolated snippets.
 3. **Search existing patterns:**
    - Inspect sibling code paths, existing helpers, tests, and prior commits (`git log` / `git blame`).

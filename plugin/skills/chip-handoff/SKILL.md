@@ -1,6 +1,7 @@
 ---
 name: chip-handoff
 description: "Parallel git-worktree child-task handoff workflow via carbon-stack chip-handoff."
+disable-model-invocation: true
 ---
 
 # Chip Handoff & Multi-Session Orchestration

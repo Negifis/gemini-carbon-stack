@@ -1092,11 +1092,15 @@ mod tests {
             }
             Self { saved }
         }
+        fn set(&mut self, key: &'static str, val: impl AsRef<std::ffi::OsStr>) {
+            self.saved.push((key, env::var_os(key)));
+            env::set_var(key, val);
+        }
     }
 
     impl Drop for EnvRestore {
         fn drop(&mut self) {
-            for (k, v) in &self.saved {
+            for (k, v) in self.saved.iter().rev() {
                 match v {
                     Some(val) => env::set_var(k, val),
                     None => env::remove_var(k),
@@ -1118,9 +1122,10 @@ mod tests {
         let _guard = crate::win32_sqlite::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _env = EnvRestore::clear_worker_keys();
+        let mut _env = EnvRestore::clear_worker_keys();
 
         let repo = make_temp_dir("swarm-ctl-own");
+        _env.set("CARBON_STACK_HOME", repo.join(".carbon-home"));
         let repo_s = repo.to_string_lossy().into_owned();
         let (rc_init, _, _) = rio::run_git(&repo_s, &["init"], 5.0);
         if rc_init == 0 {

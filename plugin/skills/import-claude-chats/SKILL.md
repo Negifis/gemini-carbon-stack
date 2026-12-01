@@ -1,6 +1,7 @@
 ---
 name: import-claude-chats
 description: "Import Claude Code sessions into Antigravity across all 5 storage layers with FTS5 indexing."
+disable-model-invocation: true
 ---
 
 # `/import-claude-chats` — Импорт истории чатов Claude Code в Google Antigravity

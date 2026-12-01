@@ -3,7 +3,7 @@ name: adversarial-reviewer
 description: "Read-only escalation adversarial reviewer (Opus/Neon) used only when Codex lane fails; ends with VERDICT."
 subagent: true
 mainAgent: false
-tools: [read_file, run_command, manage_task, call_mcp_tool]
+tools: [read_file, run_command, manage_task]
 ---
 
 # Adversarial Code Reviewer (Read-Only Escalation Fallback)

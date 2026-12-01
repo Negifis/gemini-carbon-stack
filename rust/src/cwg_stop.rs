@@ -4624,6 +4624,7 @@ fn simplify_lanes_current(
 fn missing_simplify_lenses(
     effective_risk: &str,
     states: &HashMap<&'static str, SimplifyLaneState>,
+    policy: Option<&Value>,
 ) -> Vec<&'static str> {
     match effective_risk {
         "HIGH" | "XHIGH" => cwg_common::SIMPLIFY_LENSES
@@ -4632,6 +4633,9 @@ fn missing_simplify_lenses(
             .filter(|&l| !simplify_lane_current(states, l))
             .collect(),
         "STANDARD" => {
+            if !cwg_common::requires_simplify("STANDARD", policy) {
+                return Vec::new();
+            }
             // INVARIANT: Completing all 3 fixed-prompt lenses strictly supersedes 1-lens `simplify-reviewer` on STANDARD (partial 1/3 or 2/3 still blocks).
             if simplify_lane_current(states, cwg_common::SIMPLIFY_LANE)
                 || simplify_lanes_current(states, cwg_common::SIMPLIFY_LENSES)
@@ -5956,7 +5960,7 @@ fn validate_candidate_closure_inner(
         (HashMap::new(), Vec::new(), false)
     } else {
         let states = evaluate_simplify_states(&eff_simp, durable_ts);
-        let mut missing = missing_simplify_lenses(&effective_risk, &states);
+        let mut missing = missing_simplify_lenses(&effective_risk, &states, policy);
         if !missing.is_empty() && is_standalone_doc() {
             missing.clear();
         }
@@ -15614,6 +15618,32 @@ Command output:
                 "NTFS junction must be classified as reparse point"
             );
             let _ = fs::remove_dir(&junc_path);
+        }
+    }
+
+    #[test]
+    fn test_missing_simplify_lenses_respects_standard_opt_out() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = env::var_os("CARBON_STANDARD_SIMPLIFY");
+        env::remove_var("CARBON_STANDARD_SIMPLIFY");
+        let empty: HashMap<&'static str, SimplifyLaneState> = HashMap::new();
+        let opt_out = json!({"require_simplify_on_standard": false, "require_review_on_standard": false});
+        let opt_out_with_rev = json!({"require_simplify_on_standard": false, "require_review_on_standard": true});
+        assert!(missing_simplify_lenses("STANDARD", &empty, Some(&opt_out)).is_empty());
+        assert!(missing_simplify_lenses("STANDARD", &empty, Some(&opt_out_with_rev)).is_empty());
+        assert_eq!(
+            missing_simplify_lenses("STANDARD", &empty, None),
+            vec![cwg_common::SIMPLIFY_LANE]
+        );
+        assert_eq!(
+            missing_simplify_lenses("HIGH", &empty, Some(&opt_out_with_rev)),
+            cwg_common::SIMPLIFY_LENSES.to_vec()
+        );
+        match prev {
+            Some(v) => env::set_var("CARBON_STANDARD_SIMPLIFY", v),
+            None => env::remove_var("CARBON_STANDARD_SIMPLIFY"),
         }
     }
 }

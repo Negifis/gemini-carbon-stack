@@ -1,6 +1,7 @@
 ---
 name: stack-doctor
 description: "Health diagnostics for gemini-carbon-stack installation, hooks, Codex lane, and Language Server."
+disable-model-invocation: true
 ---
 
 # `/stack-doctor` — Engineering Stack Health Check

@@ -223,17 +223,14 @@ fi
 
 if [[ "${WITH_TOOLCHAINS}" -eq 1 ]]; then
   if command -v npm >/dev/null 2>&1 && ! command -v tokenade >/dev/null 2>&1; then
-    npm install -g @tokenade/cli
+    npm install -g @tokenade/cli@2.0.13
   fi
   if command -v tokenade >/dev/null 2>&1; then
-    tokenade install --only antigravity --no-wrap-mcps --yes
+    tokenade upgrade --off >/dev/null 2>&1 || true
   fi
-  mkdir -p "${HOME}/.gemini/config" "${HOME}/.gemini/antigravity-cli"
+  mkdir -p "${HOME}/.gemini/config"
   if [[ ! -s "${HOME}/.gemini/config/mcp_config.json" ]]; then
     cp "${SCRIPT_DIR}/templates/mcp_config.json" "${HOME}/.gemini/config/mcp_config.json"
-  fi
-  if [[ ! -s "${HOME}/.gemini/antigravity-cli/mcp_config.json" ]]; then
-    cp "${SCRIPT_DIR}/templates/mcp_config.json" "${HOME}/.gemini/antigravity-cli/mcp_config.json"
   fi
   if [[ ! -f "${HOME}/.gemini/GEMINI.md" ]]; then
     cp "${SCRIPT_DIR}/templates/GEMINI.md" "${HOME}/.gemini/GEMINI.md"
