@@ -702,6 +702,9 @@ fn is_benign_ps_env_assign(seg: &str) -> bool {
             | "PYTHONSTARTUP"
             | "PYTHONPATH"
             | "PYTHONHOME"
+            | "PYTHONOPTIMIZE"
+            | "PYTHONINSPECT"
+            | "PYTHONUSERBASE"
             | "RUBYOPT"
             | "PERL5OPT"
             | "JAVA_TOOL_OPTIONS"
@@ -743,6 +746,7 @@ fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<Stri
     let body = rio::leading_null_pipe_re().replace(seg.trim_start(), "");
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut in_token = false;
     let mut quote: Option<char> = None;
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -787,21 +791,24 @@ fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<Stri
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            in_token = true;
         } else if ch.is_whitespace() {
             if !ch.is_ascii_whitespace() {
                 return None;
             }
-            if !cur.is_empty() {
+            if in_token {
                 out.push(std::mem::take(&mut cur));
+                in_token = false;
             }
         } else {
             cur.push(ch);
+            in_token = true;
         }
     }
     if quote.is_some() {
         return None;
     }
-    if !cur.is_empty() {
+    if in_token {
         out.push(cur);
     }
     Some(out)
@@ -938,6 +945,30 @@ fn consume_flag_value(
         }
     }
     FlagScan::NotValueFlag
+}
+
+fn consume_short_opt_value(
+    tokens: &[String],
+    i: &mut usize,
+    flag: &str,
+    validate: fn(&str) -> bool,
+) -> FlagScan {
+    let Some(rest) = tokens[*i].strip_prefix(flag) else {
+        return FlagScan::NotValueFlag;
+    };
+    let (val, step) = if rest.is_empty() {
+        let Some(next) = tokens.get(*i + 1) else {
+            return FlagScan::Malformed;
+        };
+        (next.as_str(), 2)
+    } else {
+        (rest, 1)
+    };
+    if !validate(val) {
+        return FlagScan::Malformed;
+    }
+    *i += step;
+    FlagScan::Consumed
 }
 
 #[derive(Clone, Copy)]
@@ -1245,28 +1276,29 @@ enum PhpRunnerTool {
     Phpcs,
 }
 
-fn is_php_interp(cmd_base: &str) -> bool {
+fn is_versioned_interp(cmd_base: &str, prefix: &str) -> bool {
     let stem = cmd_base.strip_suffix(".exe").unwrap_or(cmd_base);
-    let Some(rest) = stem.strip_prefix("php") else {
+    let Some(rest) = stem.strip_prefix(prefix) else {
         return false;
     };
-    if rest.is_empty() {
-        return true;
-    }
-    let mut saw_dot = false;
-    let mut saw_digit_after_dot = false;
-    for (idx, b) in rest.bytes().enumerate() {
-        if b.is_ascii_digit() {
-            if saw_dot {
-                saw_digit_after_dot = true;
-            }
-        } else if b == b'.' && idx > 0 && !saw_dot {
-            saw_dot = true;
-        } else {
-            return false;
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    rest.is_empty()
+        || match rest.split_once('.') {
+            Some((major, minor)) => is_digits(major) && is_digits(minor),
+            None => is_digits(rest),
         }
-    }
-    !saw_dot || saw_digit_after_dot
+}
+
+fn is_php_interp(cmd_base: &str) -> bool {
+    is_versioned_interp(cmd_base, "php")
+}
+
+fn is_py_launcher(cmd_base: &str) -> bool {
+    matches!(cmd_base, "py" | "py.exe")
+}
+
+fn is_python_interp(cmd_base: &str) -> bool {
+    is_versioned_interp(cmd_base, "python") || is_py_launcher(cmd_base)
 }
 
 fn php_runner_tool(cmd_base: &str, allow_win_wrappers: bool) -> Option<PhpRunnerTool> {
@@ -1305,65 +1337,172 @@ fn is_safe_php_ini_override(val: &str) -> bool {
         )
 }
 
-fn is_safe_php_target_path(path: &str) -> bool {
+fn is_safe_script_target_path(path: &str) -> bool {
     let p = path.trim();
     if p.is_empty()
         || p.starts_with('-')
         || p.contains(['\r', '\n', '$', '`', '*', '?', '[', ']'])
-        || p.split(['/', '\\']).any(|seg| seg == "..")
+        || p.as_bytes()
+            .get(..6)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"php://"))
     {
         return false;
     }
-    let low = p.to_ascii_lowercase();
-    if low.starts_with("php://") {
-        return false;
+    let mut segs = [""; 4];
+    let mut n = 0usize;
+    for seg in p.split(['/', '\\']) {
+        if seg == ".." {
+            return false;
+        }
+        if !seg.is_empty() && seg != "." {
+            if n < segs.len() {
+                segs[n] = seg;
+            }
+            n += 1;
+        }
     }
-    let norm_segs: Vec<&str> = low
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    !matches!(
-        norm_segs.as_slice(),
-        ["dev", "null" | "stdin"]
-            | ["dev", "fd", "0"]
-            | ["proc", "self" | "thread-self", "fd", "0"]
-            | ["nul" | "nul:" | "con" | "con:"]
-    )
+    !match n {
+        1 => ["nul", "nul:", "con", "con:"]
+            .iter()
+            .any(|d| segs[0].eq_ignore_ascii_case(d)),
+        2 => segs[0].eq_ignore_ascii_case("dev")
+            && (segs[1].eq_ignore_ascii_case("null") || segs[1].eq_ignore_ascii_case("stdin")),
+        3 => segs[0].eq_ignore_ascii_case("dev")
+            && segs[1].eq_ignore_ascii_case("fd")
+            && segs[2] == "0",
+        4 => segs[0].eq_ignore_ascii_case("proc")
+            && (segs[1].eq_ignore_ascii_case("self")
+                || segs[1].eq_ignore_ascii_case("thread-self"))
+            && segs[2].eq_ignore_ascii_case("fd")
+            && segs[3] == "0",
+        _ => false,
+    }
 }
 
-fn is_php_validation_script_path(path: &str, allow_extended: bool) -> bool {
-    if !is_safe_php_target_path(path) {
-        return false;
-    }
-    let fname = path.rsplit(['/', '\\']).next().unwrap_or("");
+fn is_validation_script_path(path: &str, ext: &str, allow_extended: bool) -> bool {
+    let fname = path.trim().rsplit(['/', '\\']).next().unwrap_or("");
     let bytes = fname.as_bytes();
-    if bytes.len() <= 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".php") {
+    let ext_bytes = ext.as_bytes();
+    if bytes.len() <= ext_bytes.len()
+        || !bytes[bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    {
         return false;
     }
-    let stem = &fname[..fname.len() - 4];
-    let low = stem.to_ascii_lowercase();
-    let is_strict_test = low.starts_with("test_")
-        || low.starts_with("test-")
-        || low.ends_with("_test")
-        || low.ends_with("-test")
-        || low.ends_with(".test")
-        || low.ends_with("_tests")
-        || low.ends_with("-tests")
-        || low.ends_with(".tests")
-        || low.ends_with(".spec")
-        || (stem.len() > 4 && stem.ends_with("Test"))
-        || (stem.len() > 5 && stem.ends_with("Tests"));
-    if is_strict_test {
+    let stem = &fname[..fname.len() - ext_bytes.len()];
+    let sb = stem.as_bytes();
+    const STRICT_TEST_PREFIXES: &[&[u8]] = &[b"test_", b"test-"];
+    const STRICT_TEST_SUFFIXES: &[&[u8]] = &[
+        b"_test", b"-test", b".test", b"_tests", b"-tests", b".tests", b".spec",
+    ];
+    const STRICT_CAMEL_TEST_SUFFIXES: &[&str] = &["Test", "Tests"];
+    let is_strict_test = STRICT_TEST_PREFIXES
+        .iter()
+        .any(|p| sb.len() > p.len() && sb[..p.len()].eq_ignore_ascii_case(p))
+        || STRICT_TEST_SUFFIXES
+            .iter()
+            .any(|s| sb.len() > s.len() && sb[sb.len() - s.len()..].eq_ignore_ascii_case(s))
+        || STRICT_CAMEL_TEST_SUFFIXES
+            .iter()
+            .any(|s| stem.strip_suffix(s).is_some_and(|r| !r.is_empty()));
+    let is_match = is_strict_test
+        || (allow_extended
+            && EXTENDED_VALIDATION_VERBS.iter().any(|v| {
+                let vb = v.as_bytes();
+                let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'.');
+                sb.eq_ignore_ascii_case(vb)
+                    || (sb.len() > vb.len() + 1
+                        && ((sb[..vb.len()].eq_ignore_ascii_case(vb) && is_sep(sb[vb.len()]))
+                            || (sb[sb.len() - vb.len()..].eq_ignore_ascii_case(vb)
+                                && is_sep(sb[sb.len() - vb.len() - 1]))))
+            }));
+    is_match && is_safe_script_target_path(path)
+}
+
+fn is_py_launcher_version_flag(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix("-3") else {
+        return false;
+    };
+    let ver = rest
+        .strip_suffix("-64")
+        .or_else(|| rest.strip_suffix("-32"))
+        .unwrap_or(rest);
+    if ver.is_empty() {
         return true;
     }
-    if !allow_extended {
+    let Some(minor) = ver.strip_prefix('.') else {
+        return false;
+    };
+    !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_python_x_opt(val: &str) -> bool {
+    ["utf8", "utf8=1", "utf8=0", "dev", "faulthandler", "warn_default_encoding"]
+        .iter()
+        .any(|opt| val.eq_ignore_ascii_case(opt))
+}
+
+fn is_safe_python_w_opt(val: &str) -> bool {
+    if val.is_empty() || val.contains(['\r', '\n', '$', '`']) {
         return false;
     }
-    EXTENDED_VALIDATION_VERBS.iter().any(|v| {
-        low == *v
-            || low.strip_prefix(v).is_some_and(|r| r.starts_with(['-', '_', '.']))
-            || low.strip_suffix(v).is_some_and(|r| r.ends_with(['-', '_', '.']))
-    })
+    let action = val.split(':').next().unwrap_or("");
+    ["default", "error", "always", "module", "once", "ignore"]
+        .iter()
+        .any(|opt| action.eq_ignore_ascii_case(opt))
+}
+
+fn parse_python_pre_flags(tokens: &[String], is_launcher: bool) -> Option<usize> {
+    // SAFETY: Allow only assert-preserving, non-code-executing Python CLI flags before a script path. Explicitly rejects `-O`/`-OO` (which strip `assert` statements), `-c`, `-m`, `-i`, `-V`/`-h`/`-?`/`--*`, and `py -0`/`--list*`.
+    let mut i = 1usize;
+    if is_launcher && tokens.get(i).is_some_and(|t| is_py_launcher_version_flag(t)) {
+        i += 1;
+    }
+    const PY_VALUE_FLAGS: &[(&str, fn(&str) -> bool)] = &[
+        ("-X", is_safe_python_x_opt),
+        ("-W", is_safe_python_w_opt),
+    ];
+    'outer: while i < tokens.len() {
+        for &(flag, validate) in PY_VALUE_FLAGS {
+            match consume_short_opt_value(tokens, &mut i, flag, validate) {
+                FlagScan::Consumed => continue 'outer,
+                FlagScan::Malformed => return None,
+                FlagScan::NotValueFlag => {}
+            }
+        }
+        let t = tokens[i].as_str();
+        // Reject `-` (stdin), `--*` long options (contain `-`), and any unallowlisted short flag (`-O`, `-c`, `-m`, `-i`, `-V`, `-h`, `-v`, etc.).
+        if let Some(cluster) = t.strip_prefix('-') {
+            if cluster.is_empty()
+                || !cluster.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b'u' | b'B' | b'E' | b's' | b'S' | b'I' | b'P' | b'b' | b'q'
+                    )
+                })
+            {
+                return None;
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+fn parse_python_validation_script(seg: &str, tokens: &[String], cmd_base: &str) -> bool {
+    // SAFETY: Gate-check-only (`allow_extended=true`) recognition for direct Python test scripts (`test_*.py`, `*_test.py`, `*.spec.py`, `*Test.py`) and extended validation scripts (`validate*.py`, `verify*.py`, `check*.py`, `lint*.py`) with assert-preserving pre-flags — never widens strict `classify_shell_command` (File Ownership Guard) or bypasses `--output` mutation detection, and blocks PowerShell backtick escapes, `-O`/`-OO`, `-c`, `-m`, stdin `-`, and non-validation scripts.
+    let is_launcher = is_py_launcher(cmd_base);
+    if !is_launcher && !is_versioned_interp(cmd_base, "python") {
+        return false;
+    }
+    let Some(script_i) = parse_python_pre_flags(tokens, is_launcher) else {
+        return false;
+    };
+    tokens
+        .get(script_i)
+        .is_some_and(|script| is_validation_script_path(script, ".py", true))
+        && !seg.contains('`')
 }
 
 fn parse_phpstan_analyse(args: &[String]) -> bool {
@@ -1397,19 +1536,13 @@ fn parse_php_pre_flags(tokens: &[String]) -> Option<(usize, bool)> {
     let mut i = 1usize;
     let mut lint_mode = false;
     while i < tokens.len() {
+        match consume_short_opt_value(tokens, &mut i, "-d", is_safe_php_ini_override) {
+            FlagScan::Consumed => continue,
+            FlagScan::Malformed => return None,
+            FlagScan::NotValueFlag => {}
+        }
         let t = tokens[i].as_str();
         if t == "-n" {
-            i += 1;
-        } else if t == "-d" {
-            let val = tokens.get(i + 1)?;
-            if !is_safe_php_ini_override(val) {
-                return None;
-            }
-            i += 2;
-        } else if let Some(val) = t.strip_prefix("-d").filter(|v| !v.is_empty()) {
-            if !is_safe_php_ini_override(val) {
-                return None;
-            }
             i += 1;
         } else if t == "-l" || t.eq_ignore_ascii_case("--syntax-check") {
             lint_mode = true;
@@ -1446,7 +1579,7 @@ fn parse_php_tool_invocation(
         return None;
     }
     let target = tokens.get(target_i)?;
-    if !is_safe_php_target_path(target) {
+    if !is_safe_script_target_path(target) {
         return None;
     }
     let tool = php_runner_tool(&cmd_basename_lower(target), false)?;
@@ -1523,11 +1656,11 @@ fn parse_php_validation_runner(
     };
     if lint_mode {
         // SAFETY: PHP CLI `-l` only syntax-checks the first file argument and silently ignores subsequent arguments; require exactly one literal non-flag, non-stdin, non-glob file path.
-        return tokens.len() == i + 1 && is_safe_php_target_path(&tokens[i]);
+        return tokens.len() == i + 1 && is_safe_script_target_path(&tokens[i]);
     }
     tokens
         .get(i)
-        .is_some_and(|script| is_php_validation_script_path(script, allow_extended))
+        .is_some_and(|script| is_validation_script_path(script, ".php", allow_extended))
 }
 
 fn has_non_executing_validation_arg_tokens(
@@ -1633,7 +1766,11 @@ fn has_non_executing_validation_arg_tokens(
         {
             return true;
         }
-        if matches!(key.as_str(), "-b" | "--build") {
+        // WORKAROUND: `key` lowercases Python `-B` (`dont_write_bytecode`) to `-b`; exempt Python interpreters so `-B` does not trip TypeScript's `tsc -b --clean` guard.
+        if !saw_build_flag
+            && matches!(key.as_str(), "-b" | "--build")
+            && !is_python_interp(cmd_base)
+        {
             saw_build_flag = true;
         }
         if is_go && key == "-list" {
@@ -1728,11 +1865,42 @@ fn has_non_executing_validation_arg_tokens(
     false
 }
 
+fn has_unquoted_bg_amp(seg: &str) -> bool {
+    // SAFETY: PowerShell 7 runs a command as an asynchronous background `Job` on unquoted `&` (e.g. `python script.py &`), returning before exit status is known. Permit only a single leading `&` call operator and `>&1`..`>&6` stream-merge redirections.
+    if !seg.contains('&') {
+        return false;
+    }
+    let unq = strip_quoted(seg);
+    let stripped = rio::leading_null_pipe_re().replace(unq.trim_start(), "");
+    let trimmed = stripped.trim_start();
+    let body = trimmed
+        .strip_prefix('&')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '"'))
+        .unwrap_or(trimmed);
+    let bytes = body.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'&' {
+            continue;
+        }
+        let is_stream_merge = i > 0
+            && bytes[i - 1] == b'>'
+            && bytes.get(i + 1).is_some_and(|d| matches!(d, b'1'..=b'6'))
+            && bytes.get(i + 2).is_none_or(|c| c.is_ascii_whitespace());
+        if !is_stream_merge {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_validation_segment_with_mode(
     seg: &str,
     allow_extended: bool,
     lazy_cwd: Option<&mut LazyShellCwd<'_>>,
 ) -> bool {
+    if has_unquoted_bg_amp(seg) {
+        return false;
+    }
     let low = seg.to_ascii_lowercase();
     if low.contains("semgrep") && semgrep_autofix_re().is_match(seg) {
         return false;
@@ -1771,7 +1939,8 @@ fn is_validation_segment_with_mode(
         return true;
     }
     if allow_extended
-        && (extended_gate_validation_re().is_match(seg)
+        && (parse_python_validation_script(seg, tokens, &cmd_base)
+            || extended_gate_validation_re().is_match(seg)
             || lazy_cwd.is_some_and(|lc| is_confirmed_extended_pkg_script(seg, lc)))
     {
         return true;
@@ -8937,5 +9106,160 @@ mod tests {
             "local package.json must never authorize remote ssh `npm run validate`"
         );
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_anom_6482941c_python_validation_script_classification() {
+        // 1. Standalone Python test & validation scripts are recognized in Code Work Gate ONLY (strict `classify_shell_command` stays UNCERTAIN so File Ownership Guard and `--output` detection are never weakened).
+        let exact_step_2200 = r#"python -X utf8 -B "C:\Users\in\.gemini\config\skills\charon-sales-intelligence\scripts\validate_and_dedup.py" --self-test"#;
+        for ok_py in [
+            "python tests/test_sync.py",
+            "python3 -X utf8 -B tests/smoke_test.py -v",
+            "python3.12 -uB -I -P scripts/self_test.py",
+            "py -3 -X utf8 -B tests/test-dedup.py",
+            "py -3.12-64 -W ignore tests/SyncTest.py",
+            "py.exe -3 -Xutf8 -W error::DeprecationWarning tests/crm.spec.py",
+            r#"& "C:\Python312\python.exe" -X utf8 -B "C:\Users\in\.gemini\scripts\test_crm.py" --self-test"#,
+            "python -B tests/test_cleanup.py --clean",
+            "python tests/тест_test.py",
+            exact_step_2200,
+            r#"$null | python -X utf8 -B "C:\Users\in\.gemini\config\skills\charon-sales-intelligence\scripts\validate_and_dedup.py" --self-test"#,
+            "py -3 -X utf8 -B scripts/validate_and_dedup.py --self-test",
+            "python3 -X utf8=1 -B scripts/verify_crm.py",
+            "python3.12 -W default scripts/schema_check.py",
+            "python scripts/lint.py",
+            "python scripts/validate.py",
+            "python3 scripts/тест_validate.py",
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test 2>&1",
+            r#"python tests/test_sync.py -k "a & b""#,
+            "$env:PYTHONUTF8 = '1'; python -X utf8 -B scripts/validate_and_dedup.py --self-test",
+        ] {
+            assert_eq!(
+                classify_shell_command(ok_py),
+                "UNCERTAIN",
+                "strict classify_shell_command must stay UNCERTAIN for Python test/validation script: {}",
+                ok_py
+            );
+            assert_eq!(
+                classify_gate_check_with_val(ok_py, None),
+                ("VALIDATION", true),
+                "gate check must accept standalone Python test/validation script: {}",
+                ok_py
+            );
+        }
+
+        // Standalone remote SSH Python validation script keeps `ssh` MUTATING in strict mode and VALIDATION in gate-check mode.
+        let ssh_py = "$null | ssh -o BatchMode=yes root@mycontainers24.ru 'python3 -X utf8 -B /tmp/validate_and_dedup.py --self-test'";
+        assert_eq!(classify_shell_command(ssh_py), "MUTATING");
+        assert_eq!(classify_gate_check_with_val(ssh_py, None), ("VALIDATION", true));
+
+        // 2. Chained / piped Python validation scripts and assert-stripping / interactive env prefixes (`PYTHONOPTIMIZE`, `PYTHONINSPECT`, `PYTHONUSERBASE`) MUST be UNCERTAIN (`has_val = true`), NEVER VALIDATION.
+        let chained_step_2184 = r#"$null | python "C:\Users\in\.gemini\config\skills\charon-sales-intelligence\scripts\validate_and_dedup.py" --self-test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output ok"#;
+        for chained_py in [
+            chained_step_2184,
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test; Write-Output ok",
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test | Select-Object -First 5",
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test && python tests/test_sync.py",
+            "$env:PYTHONOPTIMIZE = '1'; python -X utf8 -B scripts/validate_and_dedup.py --self-test",
+            "$env:PYTHONOPTIMIZE = '2'; python tests/test_sync.py",
+            "$env:PYTHONINSPECT = '1'; python tests/test_sync.py",
+            "$env:PYTHONUSERBASE = 'C:\\tmp\\site'; python tests/test_sync.py",
+        ] {
+            assert_ne!(classify_shell_command(chained_py), "VALIDATION");
+            assert_eq!(
+                classify_gate_check_with_val(chained_py, None),
+                ("UNCERTAIN", true),
+                "chained/unsafe-env Python validator must be (UNCERTAIN, true): {}",
+                chained_py
+            );
+        }
+
+        // 3. Adversarial bypasses, pwsh 7 background `&`, & non-validation Python scripts MUST NEVER classify as VALIDATION or set has_val.
+        for bad_py in [
+            "python -O tests/test_sync.py",
+            "python -OO scripts/validate_and_dedup.py --self-test",
+            "python -uO tests/test_sync.py",
+            r#"python -c "print(1)" tests/test_sync.py"#,
+            r#"python -X utf8 -c "pass" scripts/validate_and_dedup.py"#,
+            "python -m http.server tests/test_sync.py",
+            "python -m validate_and_dedup",
+            "python -i tests/test_sync.py",
+            "python -v tests/test_sync.py",
+            "python -V tests/test_sync.py",
+            "python -VV tests/test_sync.py",
+            "python -h tests/test_sync.py",
+            "python --help-all tests/test_sync.py",
+            "python -X badopt tests/test_sync.py",
+            "python -X tests/test_sync.py",
+            "python -W tests/test_sync.py",
+            "python -W badaction tests/test_sync.py",
+            "py -0 scripts/validate_and_dedup.py",
+            "py -0p tests/test_sync.py",
+            "py --list tests/test_sync.py",
+            "py --list-paths tests/test_sync.py",
+            "py -2 tests/test_sync.py",
+            "python -3 tests/test_sync.py",
+            "python -",
+            "python /dev/null",
+            "python /dev/stdin",
+            "python NUL",
+            r#"python "" tests/test_sync.py"#,
+            r#"python -X "" tests/test_sync.py"#,
+            r#"php -l "" a.php"#,
+            "python ../tests/test_sync.py",
+            "python tests/test_*.py",
+            r#"python "scripts/validate_`n_and_dedup.py""#,
+            r#"python "$env:SCRIPT""#,
+            "pythonw tests/test_sync.py",
+            "pythonw.exe scripts/validate_and_dedup.py",
+            "python scripts/validate_and_dedup.py.bak",
+            "python scripts/validate_and_dedup.pyc",
+            "python scripts/validate_.py",
+            "python scripts/_test.py",
+            "python scripts/daily_sales_intelligence.py",
+            "python scripts/sync_state.py",
+            "python -X utf8 -B scripts/validate_and_dedup.py --help",
+            "python -X utf8 -B scripts/validate_and_dedup.py --dry-run",
+            "python -X utf8 -B scripts/validate_and_dedup.py --list-tests",
+            "python -X utf8 -B scripts/validate_and_dedup.py --version",
+            "python -X utf8 -B scripts/validate_and_dedup.py -h",
+            "python -X utf8 -B scripts/validate_and_dedup.py -V",
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test &",
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test&",
+            r#"$null | & "C:\Python312\python.exe" -X utf8 -B scripts/validate_and_dedup.py --self-test &"#,
+            "python -X utf8 -B scripts/validate_and_dedup.py --self-test 2>&1&",
+            "python tests/test_sync.py & Write-Output ok",
+            "pytest -q &",
+        ] {
+            assert_ne!(
+                classify_shell_command(bad_py),
+                "VALIDATION",
+                "strict must reject Python bypass/non-validator: {}",
+                bad_py
+            );
+            let (pol, has_val) = classify_gate_check_with_val(bad_py, None);
+            assert!(
+                pol != "VALIDATION" && !has_val,
+                "gate check must reject Python bypass/non-validator without has_val (got {:?}): {}",
+                (pol, has_val),
+                bad_py
+            );
+        }
+
+        // 4. Mutating output/redirect flags on BOTH test and validation Python scripts MUST stay (MUTATING, false).
+        for mut_py in [
+            "python tests/test_report.py --output report.json",
+            "python tests/test_report.py -o report.json",
+            "python -X utf8 -B scripts/validate_and_dedup.py --output out.json",
+            "python -X utf8 -B scripts/validate_and_dedup.py > out.txt",
+        ] {
+            assert_eq!(classify_shell_command(mut_py), "MUTATING", "must stay MUTATING: {}", mut_py);
+            assert_eq!(
+                classify_gate_check_with_val(mut_py, None),
+                ("MUTATING", false),
+                "gate check must keep mutating Python script (MUTATING, false): {}",
+                mut_py
+            );
+        }
     }
 }

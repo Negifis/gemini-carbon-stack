@@ -17373,6 +17373,23 @@ Command output:
         assert_eq!(late_ids, vec!["conf-old", "bg-clean"]);
     }
 
+    fn record_run_command_step(sess: &str, cwd: &str, id: &str, cmd: &str, response: &str) {
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": cwd,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id }
+        }));
+        assert_eq!(
+            crate::cwg_mark::evaluate_post_tool_use(&json!({
+                "conversationId": sess,
+                "cwd": cwd,
+                "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id },
+                "response": response
+            })),
+            0
+        );
+    }
+
     #[test]
     fn test_anom_b9bd6a1e_remote_ssh_php_verification_in_stop_gate() {
         let _lock = crate::win32_sqlite::TEST_ENV_LOCK
@@ -17418,20 +17435,7 @@ Command output:
         assert!(edit_ts > 0.0);
 
         let run_ssh_step = |id: &str, cmd: &str, response: &str| {
-            crate::cwg_mark::record_pre_tool_use(&json!({
-                "conversationId": sess,
-                "cwd": skill_s,
-                "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id }
-            }));
-            assert_eq!(
-                crate::cwg_mark::evaluate_post_tool_use(&json!({
-                    "conversationId": sess,
-                    "cwd": skill_s,
-                    "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id },
-                    "response": response
-                })),
-                0
-            );
+            record_run_command_step(sess, &skill_s, id, cmd, response);
             read_checks_evidence_with_steps_in_cwd(sess, edit_ts - 5.0, &[], &skill_s)
         };
 
@@ -17466,6 +17470,115 @@ Command output:
         assert!(
             ev_pass.latest_pass_ts + TS_EPS >= edit_ts,
             "standalone remote ssh php -l pass must credit post-edit start_ts ({} vs {})",
+            ev_pass.latest_pass_ts,
+            edit_ts
+        );
+    }
+
+    #[test]
+    fn test_anom_6482941c_python_validation_script_in_stop_gate() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-6482941c");
+        let stack_home = td.path.join("stack");
+        let skill_dir = td.path.join("skills").join("charon-sales-intelligence");
+        fs::create_dir_all(&stack_home).unwrap();
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        fs::create_dir_all(skill_dir.join("workflows")).unwrap();
+        let wf_file = skill_dir.join("workflows").join("daily_sales_intelligence.py");
+        let val_file = skill_dir.join("scripts").join("validate_and_dedup.py");
+        fs::write(&wf_file, "def run():\n    return True\n").unwrap();
+        fs::write(&val_file, "print('ok')\n").unwrap();
+        let wf_s = rio::normalize_path(&wf_file.to_string_lossy());
+        let val_win = val_file.to_string_lossy().replace('/', "\\");
+        let skill_s = rio::normalize_path(&skill_dir.to_string_lossy());
+
+        let sess = "sess-anom-6482941c";
+        fs::create_dir_all(skill_dir.join(".agents")).unwrap();
+        fs::write(
+            skill_dir.join(".agents/carbon-gate.json"),
+            r#"{"high_risk_globs":["workflows/*.py"]}"#,
+        )
+        .unwrap();
+
+        let run_cmd_step = |id: &str, cmd: &str, response: &str| {
+            record_run_command_step(sess, &skill_s, id, cmd, response);
+        };
+
+        // 1. Pre-edit `python -m py_compile` pass (mirrors Step 1409) followed by latest durable edit (mirrors Step 2180).
+        run_cmd_step(
+            "call-py-compile-old",
+            &format!(r#"python -m py_compile "{}""#, val_win),
+            "Command exited with code 0.\n",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            crate::cwg_mark::evaluate_post_tool_use(&json!({
+                "conversationId": sess,
+                "cwd": skill_s,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": wf_s, "Target": "True", "Replacement": "True" },
+                    "id": "call-wf-edit"
+                },
+                "response": "OK"
+            })),
+            0
+        );
+        let marker = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(
+            cwg_common::resolve_candidate_context(&marker, false).get("floor"),
+            Some(&json!("HIGH"))
+        );
+        let edit_ts = val_to_f64(marker.get("last_durable_ts"));
+        assert!(edit_ts > 0.0);
+
+        // 2. Chained post-edit validation (Step 2184 shape) records `uncertain_check` without counting as a fresh pass.
+        let chained_cmd = format!(
+            r#"$null | python "{}" --self-test; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; Write-Output ok"#,
+            val_win
+        );
+        run_cmd_step(
+            "call-py-chain",
+            &chained_cmd,
+            "Command exited with code 0.\n\nCommand output:\n{\"self_test\": \"OK\"}",
+        );
+        let ev_chain = read_checks_evidence_with_steps_in_cwd(sess, edit_ts - 5.0, &[], &skill_s);
+        assert_eq!(ev_chain.checks_count, 1, "only pre-edit py_compile should be in checks_count");
+        assert!(
+            ev_chain.latest_pass_ts < edit_ts,
+            "chained validation must NOT advance latest_pass_ts past edit_ts"
+        );
+        assert!(
+            ev_chain.latest_uncertain_pass_ts + TS_EPS >= edit_ts,
+            "chained validation must set latest_uncertain_pass_ts >= edit_ts for standalone guidance"
+        );
+
+        // 3. Failing standalone `python -X utf8 -B validate_and_dedup.py --self-test` records a failed check.
+        let standalone_cmd = format!(r#"python -X utf8 -B "{}" --self-test"#, val_win);
+        run_cmd_step(
+            "call-py-fail",
+            &standalone_cmd,
+            "Command exited with code 1.\n\nCommand output:\nAssertionError",
+        );
+        let ev_fail = read_checks_evidence_with_steps_in_cwd(sess, edit_ts - 5.0, &[], &skill_s);
+        assert_eq!(ev_fail.checks_count, 2);
+        assert_eq!(ev_fail.passed_count, 1);
+        assert!(ev_fail.latest_pass_ts < edit_ts, "exit 1 must NOT advance latest_pass_ts");
+
+        // 4. Passing standalone `python -X utf8 -B validate_and_dedup.py --self-test` (exact Step 2200 shape) credits a post-edit pass.
+        run_cmd_step(
+            "call-py-pass",
+            &standalone_cmd,
+            "Command exited with code 0.\n\nCommand output:\n{\"self_test\": \"OK\"}",
+        );
+        let ev_pass = read_checks_evidence_with_steps_in_cwd(sess, edit_ts - 5.0, &[], &skill_s);
+        assert_eq!(ev_pass.checks_count, 3);
+        assert_eq!(ev_pass.passed_count, 2);
+        assert!(
+            ev_pass.latest_pass_ts + TS_EPS >= edit_ts,
+            "standalone python -X utf8 -B validate_and_dedup.py --self-test must credit post-edit pass ({} vs {})",
             ev_pass.latest_pass_ts,
             edit_ts
         );
