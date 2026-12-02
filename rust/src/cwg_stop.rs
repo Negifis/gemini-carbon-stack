@@ -24,6 +24,7 @@ pub const LEGACY_MAX_REVIEW_ROUNDS: usize = 3;
 pub const MAX_RAW_ORDINARY_ROUNDS: usize = MAX_REVIEW_ROUNDS * 2;
 pub const MAX_CLOSURE_PASSES: usize = cwg_common::MAX_CLOSURE_PASSES_PER_CYCLE;
 pub const MAX_WORKER_POST_REMINDERS: i64 = 2;
+pub const SIMPLIFY_SILENT_HANG_SEC: f64 = 180.0;
 const CLOSURE_PHASE_FLAG: &str = "--phase closure";
 const SIMPLIFY_BLOCK_PREFIX: &str = "mandatory simplify incomplete";
 use crate::cwg_common::TS_EPS;
@@ -1667,6 +1668,7 @@ struct MemberTranscriptSummary {
     has_error: bool,
     error_ts: f64,
     error_timestamps: Vec<ParsedTs>,
+    clean_park_timestamps: Vec<ParsedTs>,
     parked_or_done: bool,
     clean_terminal_turn: bool,
     last_was_confirmed_post: bool,
@@ -1690,6 +1692,9 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
     let mut has_error = false;
     let mut error_ts = 0.0f64;
     let mut error_timestamps = Vec::new();
+    let mut clean_park_timestamps = Vec::new();
+    let mut last_step_is_confirmed_wait = false;
+    let last_idx = m_steps.len() - 1;
     let start_ts = m_steps[0]
         .get("created_at")
         .and_then(|v| v.as_str())
@@ -1728,15 +1733,15 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut tool_results: Vec<&Value> = Vec::new();
+            let mut tool_results: Vec<(usize, &Value)> = Vec::new();
             if !tcs.is_empty() {
-                for nxt in &m_steps[st_idx + 1..] {
+                for (offset, nxt) in m_steps[st_idx + 1..].iter().enumerate() {
                     let ntype = val_to_str(nxt.get("type"));
                     if ntype == "PLANNER_RESPONSE" || ntype == "USER_INPUT" {
                         break;
                     }
-                    if val_to_str(nxt.get("source")) != "SYSTEM" {
-                        tool_results.push(nxt);
+                    if ntype == "GENERIC" {
+                        tool_results.push((st_idx + 1 + offset, nxt));
                     }
                 }
             }
@@ -1753,7 +1758,7 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
                         .unwrap_or_default();
                     if !txt.is_empty() && in_window {
                         let post_failed = sstatus == "ERROR"
-                            || tool_results.get(tc_pos).is_some_and(|res| {
+                            || tool_results.get(tc_pos).is_some_and(|&(_, res)| {
                                 let rstatus = val_to_str(res.get("status"));
                                 let rcontent = val_to_str(res.get("content")).to_lowercase();
                                 !rcontent.contains("\"status\":\"posted\"")
@@ -1769,14 +1774,36 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
                             is_board_post: tname == "post_message" && !post_failed,
                         });
                     }
+                } else if tname == "swarm_wait" && sstatus != "ERROR" {
+                    if let Some(&(res_idx, res)) = tool_results.get(tc_pos) {
+                        if val_to_str(res.get("status")) == "DONE" {
+                            if in_window {
+                                let res_pt = res
+                                    .get("created_at")
+                                    .and_then(|v| v.as_str())
+                                    .map(parse_iso_ts_meta)
+                                    .filter(|p| p.ts > 0.0)
+                                    .unwrap_or(pt);
+                                clean_park_timestamps.push(res_pt);
+                            }
+                            if res_idx == last_idx {
+                                last_step_is_confirmed_wait = true;
+                            }
+                        }
+                    }
                 }
             }
-            if !scontent.trim().is_empty() && tcs.is_empty() && in_window {
-                outputs.push(TranscriptOut {
-                    pt,
-                    text: scontent.trim().to_string(),
-                    is_board_post: false,
-                });
+            if tcs.is_empty() && in_window {
+                if !scontent.trim().is_empty() {
+                    outputs.push(TranscriptOut {
+                        pt,
+                        text: scontent.trim().to_string(),
+                        is_board_post: false,
+                    });
+                }
+                if sstatus != "ERROR" {
+                    clean_park_timestamps.push(pt);
+                }
             }
         }
     }
@@ -1792,27 +1819,16 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
         .get("tool_calls")
         .and_then(|v| v.as_array())
         .is_none_or(|a| a.is_empty());
-    let prev_called_wait = m_steps.len() >= 2
-        && m_steps[m_steps.len() - 2]
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| {
-                a.iter()
-                    .any(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("swarm_wait"))
-            });
-
     let mut parked_or_done = false;
     let mut clean_terminal_turn = false;
     let mut last_was_confirmed_post = false;
     if last_source == "MODEL" && last_type == "PLANNER_RESPONSE" && last_tcs_empty {
         parked_or_done = true;
         clean_terminal_turn = last_status != "ERROR";
-    } else if last_type == "GENERIC"
-        && last_status == "DONE"
-        && (last_content_low.contains("waiting for a message")
-            || last_content_low.contains("swarm_wait")
-            || prev_called_wait)
-    {
+    } else if last_step_is_confirmed_wait {
+        // INVARIANT: Only a `GENERIC/DONE` result positionally matched to an actual `swarm_wait`
+        // call in its owning `PLANNER_RESPONSE` (skipping interleaved `SYSTEM` notices) proves a
+        // clean wait park; never match substrings in arbitrary tool output or unknown-owner steps.
         parked_or_done = true;
         clean_terminal_turn = true;
     } else if last_type == "GENERIC"
@@ -1845,6 +1861,7 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
         has_error,
         error_ts,
         error_timestamps,
+        clean_park_timestamps,
         parked_or_done,
         clean_terminal_turn,
         last_was_confirmed_post,
@@ -1873,6 +1890,23 @@ fn is_bool_arg_true(v: Option<&Value>) -> bool {
         Some(Value::String(s)) => s.trim().trim_matches('"').trim().eq_ignore_ascii_case("true"),
         _ => false,
     }
+}
+
+fn unquote_tool_arg(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().trim_matches('"').trim().to_string(),
+        other => val_to_str(other).trim().trim_matches('"').trim().to_string(),
+    }
+}
+
+fn tool_arg_str(args: Option<&Map<String, Value>>, key: &str) -> String {
+    unquote_tool_arg(args.and_then(|m| m.get(key)))
+}
+
+fn tool_arg_eq_ci(args: Option<&Map<String, Value>>, key: &str, expected: &str) -> bool {
+    args.and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().trim_matches('"').trim().eq_ignore_ascii_case(expected))
 }
 
 struct OuterSysMsgHeader<'a> {
@@ -1936,16 +1970,13 @@ enum TimerCond {
 
 impl TimerCond {
     fn from_arg(raw: Option<&Value>) -> Self {
-        let s = raw
-            .map(|v| val_to_str(Some(v)))
-            .unwrap_or_default();
-        let trimmed = s.trim().trim_matches('"').trim();
+        let trimmed = unquote_tool_arg(raw);
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("never") {
             Self::Never
         } else if trimmed.eq_ignore_ascii_case("any") {
             Self::Any
         } else {
-            Self::Sender(trimmed.to_string())
+            Self::Sender(trimmed)
         }
     }
 
@@ -2241,6 +2272,192 @@ pub struct SwarmScanInput<'a> {
     pub marker: Option<&'a Value>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SimplifyTierEpoch {
+    model: &'static str,
+    start_lb: f64,
+    start_ub: f64,
+}
+
+fn swarm_add_targets(args: Option<&Map<String, Value>>, base_name: &str) -> Vec<String> {
+    if base_name.is_empty() {
+        return Vec::new();
+    }
+    let tasks_len = args
+        .and_then(|m| m.get("tasks"))
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len());
+    let n_cnt = args
+        .and_then(|m| m.get("n"))
+        .map(|v| val_to_i64(Some(v)).max(0) as usize)
+        .unwrap_or(1);
+    let copies = 1usize.max(tasks_len).max(n_cnt);
+    if copies > 1 {
+        (1..=copies)
+            .map(|i| format!("{}-{}", base_name, i))
+            .collect()
+    } else {
+        vec![base_name.to_string()]
+    }
+}
+
+fn is_swarm_publish_nudge(t: &str) -> bool {
+    t.trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .eq_ignore_ascii_case(cwg_common::SWARM_PUBLISH_NUDGE_TEXT)
+}
+
+fn mark_issue_ts(verified: &mut bool, issue_ts: &mut f64, min_ts: f64) {
+    *verified = true;
+    let eff_min = if min_ts > 0.0 { min_ts } else { now_sec() };
+    if *issue_ts <= 0.0 || eff_min < *issue_ts {
+        *issue_ts = eff_min;
+    }
+}
+
+fn record_model_failure<S: AsRef<str>>(
+    ev: &mut SwarmEvidence,
+    models: impl IntoIterator<Item = S>,
+    worker_name: &str,
+    min_ts: f64,
+) {
+    record_model_failure_with_attempt_ts(ev, models, worker_name, min_ts, min_ts);
+}
+
+fn record_model_failure_with_attempt_ts<S: AsRef<str>>(
+    ev: &mut SwarmEvidence,
+    models: impl IntoIterator<Item = S>,
+    worker_name: &str,
+    min_ts: f64,
+    attempt_fail_ts: f64,
+) {
+    let eff_ts = if min_ts > 0.0 { min_ts } else { now_sec() };
+    let eff_attempt_ts = if attempt_fail_ts > 0.0 {
+        attempt_fail_ts
+    } else {
+        eff_ts
+    };
+    let (mut has_opus, mut has_sonnet, mut has_neon, mut has_hydrogen) =
+        (false, false, false, false);
+    for m in models {
+        let ms = m.as_ref();
+        has_opus |= ms.contains(cwg_common::OPUS_HIGH_MODEL);
+        has_sonnet |= ms.contains(cwg_common::SONNET_HIGH_MODEL);
+        has_neon |= ms.contains(cwg_common::NEON_XHIGH_MODEL);
+        has_hydrogen |= ms.contains(cwg_common::HYDROGEN_XHIGH_MODEL);
+    }
+    if has_opus {
+        mark_issue_ts(&mut ev.opus_issue_verified, &mut ev.opus_issue_ts, min_ts);
+        ev.review_failures.push(eff_ts);
+    }
+    if has_sonnet {
+        mark_issue_ts(&mut ev.sonnet_issue_verified, &mut ev.sonnet_issue_ts, min_ts);
+    }
+    if let Some(lane) = cwg_common::canonical_simplify_lane_for_worker(worker_name) {
+        if has_neon {
+            mark_issue_ts(
+                &mut ev.neon_simplify_issue_verified,
+                &mut ev.neon_simplify_issue_ts,
+                min_ts,
+            );
+        }
+        if has_hydrogen {
+            mark_issue_ts(
+                &mut ev.hydrogen_simplify_issue_verified,
+                &mut ev.hydrogen_simplify_issue_ts,
+                min_ts,
+            );
+        }
+        ev.simplify_failures
+            .entry(lane.to_string())
+            .or_default()
+            .push(eff_attempt_ts);
+    }
+}
+
+fn active_simplify_tier_epoch(
+    model_events: &[WorkerModelEvent],
+    cur_model: &str,
+    assign_ts: f64,
+    tsum_start_ts: f64,
+    end_ts: f64,
+) -> Option<SimplifyTierEpoch> {
+    // SAFETY: Resolve the active confirmed simplify-tier model with separated bounds:
+    // - `start_ub` (`ConfirmedSwitch.done_ub`) anchors the 180s hang duration so prior-tier time
+    //   never inflates a newly switched tier's silent duration.
+    // - `start_lb` (`min(req_ts, done_ts)` on switch) anchors output/error/park exclusion so any
+    //   output published in the confirmation second is still attributed to the new tier.
+    // Fails closed on unconfirmed switches, in-flight switch boundaries, missing timestamps, or
+    // disallowed models.
+    let (model, start_lb, start_ub) = if !model_events.is_empty() {
+        let mut active: Option<(&str, f64, f64)> = None;
+        for mev in model_events {
+            match mev {
+                WorkerModelEvent::ConfirmedAdd { ts, model, .. } => {
+                    if *ts <= 0.0 {
+                        return None;
+                    }
+                    if *ts <= end_ts + TS_EPS {
+                        let s = (*ts).max(assign_ts);
+                        active = Some((model.as_str(), s, s));
+                    }
+                }
+                WorkerModelEvent::ConfirmedSwitch {
+                    req_ts,
+                    done_ts,
+                    done_ub,
+                    model,
+                    ..
+                } => {
+                    if *done_ub <= 0.0 {
+                        return None;
+                    }
+                    if *done_ub <= end_ts + TS_EPS {
+                        let sw_lb = if *req_ts > 0.0 && *done_ts > 0.0 {
+                            (*req_ts).min(*done_ts)
+                        } else if *req_ts > 0.0 {
+                            *req_ts
+                        } else {
+                            *done_ts
+                        };
+                        let lb = sw_lb.max(assign_ts);
+                        let ub = (*done_ub).max(assign_ts);
+                        active = Some((model.as_str(), lb.min(ub), ub));
+                    } else if *req_ts > 0.0 && *req_ts <= end_ts + TS_EPS {
+                        return None;
+                    }
+                }
+                WorkerModelEvent::UnconfirmedSwitch { req_ts, .. } => {
+                    if *req_ts <= 0.0 || *req_ts <= end_ts + TS_EPS {
+                        return None;
+                    }
+                }
+            }
+        }
+        active?
+    } else if !cur_model.is_empty() {
+        let ts = assign_ts.max(tsum_start_ts);
+        if ts <= 0.0 {
+            return None;
+        }
+        (cur_model, ts, ts)
+    } else {
+        return None;
+    };
+    if start_ub <= 0.0 || start_lb <= 0.0 {
+        return None;
+    }
+    let static_model = cwg_common::SIMPLIFY_MODEL_CHAIN
+        .iter()
+        .copied()
+        .find(|&m| m == model)?;
+    Some(SimplifyTierEpoch {
+        model: static_model,
+        start_lb,
+        start_ub,
+    })
+}
+
 pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
     let SwarmScanInput {
         steps,
@@ -2257,6 +2474,8 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
     let mut worker_last_activity: HashMap<String, f64> = HashMap::new();
     let mut requested_models: HashMap<String, HashSet<String>> = HashMap::new();
     let mut worker_model_events: HashMap<String, Vec<WorkerModelEvent>> = HashMap::new();
+    let mut worker_kill_ts: HashMap<String, f64> = HashMap::new();
+    let mut active_simplify_meta: HashMap<String, SimplifyTierEpoch> = HashMap::new();
     let mut opus_requested_ts: HashMap<String, Vec<f64>> = HashMap::new();
     let mut model_switches: HashMap<String, Vec<(f64, String, Option<usize>)>> = HashMap::new();
     let mut coord_call_events: Vec<(ParsedTs, String, usize)> = Vec::new();
@@ -2266,14 +2485,6 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
     let mut pending_bg_tasks: BTreeSet<String> = BTreeSet::new();
     let mut passive_bg_tasks: BTreeSet<String> = BTreeSet::new();
     let mut oneshot_timer_tasks: HashMap<String, TimerCond> = HashMap::new();
-
-    let mark_issue_ts = |verified: &mut bool, issue_ts: &mut f64, min_ts: f64| {
-        *verified = true;
-        let eff_min = if min_ts > 0.0 { min_ts } else { now_sec() };
-        if *issue_ts <= 0.0 || eff_min < *issue_ts {
-            *issue_ts = eff_min;
-        }
-    };
 
     let mark_codex_issue = |ev: &mut SwarmEvidence, ts_val: f64, step_idx_val: isize| {
         if !ev.codex_cmd_failed {
@@ -2293,50 +2504,6 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         }
     };
 
-    let record_model_failure =
-        |ev: &mut SwarmEvidence, models: &HashSet<String>, worker_name: &str, min_ts: f64| {
-            let eff_ts = if min_ts > 0.0 { min_ts } else { now_sec() };
-            if models
-                .iter()
-                .any(|m| m.contains(cwg_common::OPUS_HIGH_MODEL))
-            {
-                mark_issue_ts(&mut ev.opus_issue_verified, &mut ev.opus_issue_ts, min_ts);
-                ev.review_failures.push(eff_ts);
-            }
-            if models
-                .iter()
-                .any(|m| m.contains(cwg_common::SONNET_HIGH_MODEL))
-            {
-                mark_issue_ts(&mut ev.sonnet_issue_verified, &mut ev.sonnet_issue_ts, min_ts);
-            }
-            if let Some(lane) = cwg_common::canonical_simplify_lane_for_worker(worker_name) {
-                if models
-                    .iter()
-                    .any(|m| m.contains(cwg_common::NEON_XHIGH_MODEL))
-                {
-                    mark_issue_ts(
-                        &mut ev.neon_simplify_issue_verified,
-                        &mut ev.neon_simplify_issue_ts,
-                        min_ts,
-                    );
-                }
-                if models
-                    .iter()
-                    .any(|m| m.contains(cwg_common::HYDROGEN_XHIGH_MODEL))
-                {
-                    mark_issue_ts(
-                        &mut ev.hydrogen_simplify_issue_verified,
-                        &mut ev.hydrogen_simplify_issue_ts,
-                        min_ts,
-                    );
-                }
-                ev.simplify_failures
-                    .entry(lane.to_string())
-                    .or_default()
-                    .push(eff_ts);
-            }
-        };
-
     let mut model_event_ord: usize = 0;
     let mut inspect_swarm_tool_result = |ev: &mut SwarmEvidence,
                                          tc: &Value,
@@ -2350,16 +2517,14 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let args = tc.get("args").and_then(|v| v.as_object());
         let action = args
             .and_then(|m| m.get("action"))
-            .map(|v| val_to_str(Some(v)).trim().to_lowercase())
-            .unwrap_or_default();
-        let wname = args
-            .and_then(|m| m.get("name"))
-            .map(|v| val_to_str(Some(v)).trim().to_string())
-            .unwrap_or_default();
-        let req_model = args
-            .and_then(|m| m.get("model"))
-            .map(|v| val_to_str(Some(v)).trim().to_lowercase())
-            .unwrap_or_default();
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_matches('"').trim())
+            .unwrap_or("");
+        let wname = tool_arg_str(args, "name");
+        let req_model = match args.and_then(|m| m.get("model")) {
+            Some(Value::String(s)) => s.trim().trim_matches('"').trim().to_lowercase(),
+            other => unquote_tool_arg(other).to_lowercase(),
+        };
         let mdata = extract_json_dict(blob);
         let md_err = mdata
             .as_ref()
@@ -2381,16 +2546,29 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             call_ts
         };
 
+        let is_add_action = action.eq_ignore_ascii_case("add");
+        let add_targets = if is_add_action {
+            swarm_add_targets(args, &wname)
+        } else {
+            Vec::new()
+        };
         if !wname.is_empty() && !req_model.is_empty() {
-            requested_models
-                .entry(wname.clone())
-                .or_default()
-                .insert(req_model.clone());
-            if req_model == cwg_common::OPUS_HIGH_MODEL {
-                opus_requested_ts
-                    .entry(wname.clone())
+            let req_targets: &[String] = if !add_targets.is_empty() {
+                &add_targets
+            } else {
+                std::slice::from_ref(&wname)
+            };
+            for target in req_targets {
+                requested_models
+                    .entry(target.clone())
                     .or_default()
-                    .push(if call_ts > 0.0 { call_ts } else { now_sec() });
+                    .insert(req_model.clone());
+                if req_model == cwg_common::OPUS_HIGH_MODEL {
+                    opus_requested_ts
+                        .entry(target.clone())
+                        .or_default()
+                        .push(if call_ts > 0.0 { call_ts } else { now_sec() });
+                }
             }
         }
         let eff_model = if !req_model.is_empty() {
@@ -2402,19 +2580,21 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                 .map(|v| val_to_str(Some(v)).trim().to_lowercase())
                 .unwrap_or_default()
         };
-        if action == "add" && is_confirmed_ok && !wname.is_empty() && !eff_model.is_empty() {
-            model_event_ord += 1;
+        if is_add_action && is_confirmed_ok && !add_targets.is_empty() && !eff_model.is_empty() {
             let add_ts = if call_ts > 0.0 { call_ts } else { res_ts };
-            worker_model_events
-                .entry(wname.clone())
-                .or_default()
-                .push(WorkerModelEvent::ConfirmedAdd {
-                    ts: add_ts,
-                    ord: model_event_ord,
-                    model: eff_model.clone(),
-                });
+            for target in &add_targets {
+                model_event_ord += 1;
+                worker_model_events
+                    .entry(target.clone())
+                    .or_default()
+                    .push(WorkerModelEvent::ConfirmedAdd {
+                        ts: add_ts,
+                        ord: model_event_ord,
+                        model: eff_model.clone(),
+                    });
+            }
         }
-        if action == "model" && !is_err && !wname.is_empty() {
+        if action.eq_ignore_ascii_case("model") && !is_err && !wname.is_empty() {
             model_event_ord += 1;
             // INVARIANT: Never collapse an unknown switch start (`call_ts <= 0.0`) to `g_ts`,
             // never collapse an unknown completion (`g_ts <= 0.0`, e.g. `DONE` without `created_at`)
@@ -2471,7 +2651,16 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             }
         }
 
-        if action == "models" && is_confirmed_ok {
+        if action.eq_ignore_ascii_case("kill") && is_confirmed_ok && !wname.is_empty() {
+            let kt = if call_ts > 0.0 { call_ts } else { g_ts };
+            if kt > 0.0 {
+                worker_kill_ts
+                    .entry(wname.clone())
+                    .and_modify(|cur| *cur = cur.min(kt))
+                    .or_insert(kt);
+            }
+        }
+        if action.eq_ignore_ascii_case("models") && is_confirmed_ok {
             if let Some(ref md) = mdata {
                 let avail: HashSet<String> = md
                     .get("models")
@@ -2516,12 +2705,10 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let local_denial = is_local_hook_denial(&err_detail);
         let is_model_fail = is_err && !local_denial && model_failure_re().is_match(&err_detail);
         if is_model_fail && !req_model.is_empty() {
-            let mut single = HashSet::new();
-            single.insert(req_model);
-            record_model_failure(ev, &single, &wname, res_ts);
+            record_model_failure(ev, [&req_model], &wname, res_ts);
         } else if is_err
             && !local_denial
-            && action == "add"
+            && action.eq_ignore_ascii_case("add")
             && (is_model_fail || is_subagent_runtime_failure(&err_detail))
         {
             if let Some(lane) = cwg_common::canonical_simplify_lane_for_worker(&wname) {
@@ -2697,41 +2884,17 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                         .unwrap_or_default();
                     let hint = truncate_chars(&txt, 64).to_string();
                     coord_call_events.push((call_pt, hint, idx));
-                } else if tname == "swarm"
-                    && targs
-                        .and_then(|m| m.get("action"))
-                        .map(|v| val_to_str(Some(v)).trim().to_lowercase())
-                        .as_deref()
-                        == Some("add")
-                {
-                    let base_n = targs
-                        .and_then(|m| m.get("name"))
-                        .map(|v| val_to_str(Some(v)).trim().to_string())
-                        .unwrap_or_default();
-                    let tasks_len = targs
-                        .and_then(|m| m.get("tasks"))
-                        .and_then(|v| v.as_array())
-                        .map_or(0, |a| a.len());
-                    let n_cnt = targs
-                        .and_then(|m| m.get("n"))
-                        .map(|v| val_to_i64(Some(v)).max(0) as usize)
-                        .unwrap_or(1);
-                    let copies = 1usize.max(tasks_len).max(n_cnt);
-                    for copy_idx in 0..copies {
-                        let w_full = if copies > 1 && !base_n.is_empty() {
-                            format!("{}-{}", base_n, copy_idx + 1)
-                        } else {
-                            base_n.clone()
-                        };
-                        if !w_full.is_empty() {
+                } else if tname == "swarm" && tool_arg_eq_ci(targs, "action", "add") {
+                    let base_n = tool_arg_str(targs, "name");
+                    let targets = swarm_add_targets(targs, &base_n);
+                    if targets.is_empty() {
+                        coord_call_events.push((call_pt, String::new(), idx));
+                    } else {
+                        for w_full in targets {
                             worker_add_step.insert(w_full.clone(), idx);
+                            let hint = format!("@{}", w_full).to_lowercase();
+                            coord_call_events.push((call_pt, hint, idx));
                         }
-                        let hint = if w_full.is_empty() {
-                            String::new()
-                        } else {
-                            format!("@{}", w_full).to_lowercase()
-                        };
-                        coord_call_events.push((call_pt, hint, idx));
                     }
                 }
             }
@@ -2820,13 +2983,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                 if let Some(bg_tid) = rio::extract_bg_task_id(blob) {
                     let targs = tc_obj.get("args").and_then(|v| v.as_object());
                     let is_daemon = targs.map_or(false, |m| is_bool_arg_true(m.get("IsDaemon")));
-                    let is_cron = targs.is_some_and(|m| {
-                        !val_to_str(m.get("CronExpression"))
-                            .trim()
-                            .trim_matches('"')
-                            .trim()
-                            .is_empty()
-                    });
+                    let is_cron = !tool_arg_str(targs, "CronExpression").is_empty();
                     if is_daemon {
                         passive_bg_tasks.insert(bg_tid.clone());
                     } else {
@@ -2844,14 +3001,8 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                     continue;
                 }
                 let targs = tc_obj.get("args").and_then(|v| v.as_object());
-                let action = targs
-                    .and_then(|m| m.get("Action"))
-                    .map(|v| val_to_str(Some(v)).trim().trim_matches('"').trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let tid = targs
-                    .and_then(|m| m.get("TaskId"))
-                    .map(|v| val_to_str(Some(v)).trim().trim_matches('"').trim().to_string())
-                    .unwrap_or_default();
+                let action = tool_arg_str(targs, "Action").to_ascii_lowercase();
+                let tid = tool_arg_str(targs, "TaskId");
                 if action == "kill" && !tid.is_empty() {
                     pending_bg_tasks.remove(&tid);
                     passive_bg_tasks.remove(&tid);
@@ -2981,6 +3132,10 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         } else {
             ""
         };
+        // INVARIANT: A numeric suffix (`foo-2`) inherits group-level `add`/mention events ONLY when
+        // `foo` is not itself a standalone worker in `members.json` (sharded `add` vs retry worker
+        // `simplify-reviewer-2` coexisting with `simplify-reviewer`), and NEVER inherits `model` switches.
+        let inherit_group = !group_prefix.is_empty() && !members_map.contains_key(group_prefix);
 
         let simp_lane_opt = cwg_common::canonical_simplify_lane_for_worker(mname);
         let mut coord_posts: Vec<(f64, bool, String, Option<usize>, i64, f64, bool)> = Vec::new();
@@ -2998,7 +3153,12 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             }
             let entry_pub_ub = cwg_common::coarse_ts_upper_bound(entry.pub_ts, entry.pub_coarse);
             if entry.poster == "coordinator" {
-                if rio::text_mentions_swarm_worker(&entry.text, mname) {
+                let mentioned = if inherit_group {
+                    rio::text_mentions_swarm_worker(&entry.text, mname)
+                } else {
+                    rio::text_contains_mention(&entry.text, mname)
+                };
+                if mentioned {
                     let raw_has_fixed = simp_lane_opt.is_some_and(|sl| {
                         cwg_common::has_fixed_simplify_prompt_for_worker(sl, mname, &entry.text)
                     });
@@ -3059,23 +3219,37 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
 
         let mut prior_reqs: HashSet<String> =
             requested_models.get(mname).cloned().unwrap_or_default();
-        if !group_prefix.is_empty() {
+        if inherit_group {
             if let Some(g_reqs) = requested_models.get(group_prefix) {
                 prior_reqs.extend(g_reqs.iter().cloned());
             }
         }
 
-        let keys = [
-            Some(mname.as_str()),
-            (!group_prefix.is_empty()).then_some(group_prefix),
-        ];
-        let mut model_events: Vec<WorkerModelEvent> = Vec::new();
+        let mut model_events: Vec<WorkerModelEvent> =
+            worker_model_events.get(mname).cloned().unwrap_or_default();
         let mut worker_opus_req_ts: Option<f64> = None;
-        for key in keys.into_iter().flatten() {
-            if let Some(entries) = worker_model_events.get(key) {
-                model_events.extend(entries.iter().cloned());
+        if let Some(entries) = opus_requested_ts.get(mname) {
+            for &ots in entries {
+                if ots > 0.0 && worker_opus_req_ts.map_or(true, |cur| ots < cur) {
+                    worker_opus_req_ts = Some(ots);
+                }
             }
-            if let Some(entries) = opus_requested_ts.get(key) {
+        }
+        if inherit_group {
+            let has_own_add = model_events
+                .iter()
+                .any(|e| matches!(e, WorkerModelEvent::ConfirmedAdd { .. }));
+            if !has_own_add {
+                if let Some(entries) = worker_model_events.get(group_prefix) {
+                    model_events.extend(
+                        entries
+                            .iter()
+                            .filter(|e| matches!(e, WorkerModelEvent::ConfirmedAdd { .. }))
+                            .cloned(),
+                    );
+                }
+            }
+            if let Some(entries) = opus_requested_ts.get(group_prefix) {
                 for &ots in entries {
                     if ots > 0.0 && worker_opus_req_ts.map_or(true, |cur| ots < cur) {
                         worker_opus_req_ts = Some(ots);
@@ -3306,9 +3480,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             let mut any_attributed = false;
             for (resolved_model, min_ts, _max_ts) in attempt_errors {
                 if let Some(err_model) = resolved_model {
-                    let mut single = HashSet::new();
-                    single.insert(err_model);
-                    record_model_failure(&mut ev, &single, mname, min_ts);
+                    record_model_failure(&mut ev, [&err_model], mname, min_ts);
                     any_attributed = true;
                 } else {
                     let cand = fallback_model_candidates();
@@ -3743,11 +3915,27 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         }
         worker_last_activity.insert(mname.clone(), max_act);
 
-        let worker_state_low = val_to_str(minfo.get("state")).trim().to_ascii_lowercase();
         let simp_still_working = !killed
             && simp_lane_opt.is_some()
-            && worker_state_low == "working"
-            && (!tsum.has_steps || !tsum.clean_terminal_turn);
+            && (!tsum.has_steps || !tsum.clean_terminal_turn)
+            && match minfo.get("state") {
+                Some(Value::String(s)) => {
+                    let st = s.trim();
+                    if st.is_empty() {
+                        minfo
+                            .get("wake_mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|w| w.trim().eq_ignore_ascii_case("working"))
+                    } else {
+                        st.eq_ignore_ascii_case("working")
+                    }
+                }
+                Some(Value::Null) | Some(Value::Array(_)) | Some(Value::Object(_)) | None => minfo
+                    .get("wake_mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|w| w.trim().eq_ignore_ascii_case("working")),
+                Some(Value::Bool(_)) | Some(Value::Number(_)) => false,
+            };
         if !killed && simp_lane_opt.is_some() {
             ev.active_simplify_workers.push(mname.clone());
         }
@@ -3756,6 +3944,67 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             && (latest_assign_ts == 0.0
                 || eff_park_ts == 0.0
                 || eff_park_ts >= latest_assign_ts - 0.5);
+
+        let silent_simplify_epoch = |end_ts: f64| -> Option<SimplifyTierEpoch> {
+            // INVARIANT: Follow the exact same latest-effective-assignment rule as simplify
+            // window validation (inheriting across `SWARM_PUBLISH_NUDGE_TEXT`, never across a
+            // newer ad-hoc/narrowed non-fixed assignment).
+            let mut assigns: Vec<(f64, i64, &str, bool)> = coord_posts
+                .iter()
+                .chain(broadcast_posts.iter())
+                .filter(|p| p.0 == 0.0 || p.0 <= end_ts + TS_EPS)
+                .map(|p| (p.0, p.4, p.2.as_str(), p.6))
+                .collect();
+            assigns.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut fixed_ts_opt: Option<f64> = None;
+            for (ats, _seq, scoped, raw_fixed) in assigns.into_iter().rev() {
+                if scoped.is_empty() {
+                    continue;
+                }
+                if !raw_fixed && is_swarm_publish_nudge(scoped) {
+                    continue;
+                }
+                if raw_fixed && (ats == 0.0 || ats >= first_ts - 2.0) {
+                    fixed_ts_opt = Some(ats);
+                }
+                break;
+            }
+            let fixed_ts = fixed_ts_opt?;
+            let assign_ref = if fixed_ts > 0.0 {
+                fixed_ts
+            } else {
+                latest_assign_ts
+            };
+            let epoch = active_simplify_tier_epoch(
+                &model_events,
+                &cur_model,
+                assign_ref,
+                tsum.start_ts,
+                end_ts,
+            )?;
+            if epoch.start_ub < first_ts - 2.0 {
+                return None;
+            }
+            let has_output = combined_outputs.iter().any(|o| {
+                o.raw_ts == 0.0
+                    || (board_ts_upper_bound(o.raw_ts, o.coarse_ts) >= epoch.start_lb - TS_EPS
+                        && o.raw_ts <= end_ts + TS_EPS)
+            });
+            let has_error = tsum
+                .error_timestamps
+                .iter()
+                .chain(host_errs.iter())
+                .any(|p| p.ts > 0.0 && p.ts >= epoch.start_ub - TS_EPS && p.ts <= end_ts + TS_EPS);
+            let cleanly_parked = tsum.clean_park_timestamps.iter().any(|p| {
+                p.ts == 0.0
+                    || (board_ts_upper_bound(p.ts, p.coarse) >= epoch.start_lb - TS_EPS
+                        && p.ts <= end_ts + TS_EPS)
+            }) || (tsum.clean_terminal_turn
+                && (tsum.parked_ts <= 0.0
+                    || (tsum.parked_ts >= epoch.start_lb - TS_EPS
+                        && tsum.parked_ts <= end_ts + TS_EPS)));
+            (!has_output && !has_error && !cleanly_parked).then_some(epoch)
+        };
 
         if !killed
             && latest_assign_ts >= first_ts - 2.0
@@ -3766,8 +4015,35 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                 if !ev.in_flight_simplify_lenses.iter().any(|x| x == sl) {
                     ev.in_flight_simplify_lenses.push(sl.to_string());
                 }
+                if let Some(epoch) = silent_simplify_epoch(now_sec()) {
+                    active_simplify_meta.insert(mname.clone(), epoch);
+                }
             }
             continue;
+        }
+        if killed && simp_lane_opt.is_some() {
+            // SAFETY: A simplify worker with a valid active fixed-prompt brief that ran on a
+            // confirmed simplify tier model for >= SIMPLIFY_SILENT_HANG_SEC (180s) with zero
+            // output, zero errors, and no clean turn completion, and was then killed via confirmed
+            // `swarm(action="kill")`, verifies a silent-hang failure for that tier.
+            if let Some(&kill_t) = worker_kill_ts.get(mname) {
+                if let Some(epoch) = silent_simplify_epoch(kill_t) {
+                    let hang_ts = epoch.start_ub + SIMPLIFY_SILENT_HANG_SEC;
+                    if kill_t >= hang_ts {
+                        // INVARIANT: Keep `issue_ts = kill_t` for tier-priority causality (while
+                        // persisted earlier active-stall proof wins via `min`), and anchor the
+                        // lane failure timestamp at `hang_ts` so killing an older hung worker
+                        // during cleanup after a newer fallback succeeded never poisons `Current`.
+                        record_model_failure_with_attempt_ts(
+                            &mut ev,
+                            [epoch.model],
+                            mname,
+                            kill_t,
+                            hang_ts,
+                        );
+                    }
+                }
+            }
         }
         if !killed {
             ev.idle_unkilled_workers.push(mname.clone());
@@ -4030,7 +4306,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         }
 
         let mut w_step_idx = worker_add_step.get(mname).copied();
-        if w_step_idx.is_none() && !group_prefix.is_empty() {
+        if w_step_idx.is_none() && inherit_group {
             w_step_idx = worker_add_step.get(group_prefix).copied();
         }
 
@@ -4062,11 +4338,6 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             let win_outs = &bucketed_outputs[&w_idx];
             if let Some(sl) = simp_lane_opt {
                 // INVARIANT: Verify exact LF-normalized canonical fixed prompt strictly on this worker's raw board segment (inheriting across `[model-switch]` retries and ONLY the exact `Swarm Wait Guard` publish nudge `SWARM_PUBLISH_NUDGE_TEXT`, never across narrowed/ad-hoc assignments or pre-candidate workers).
-                let is_publish_nudge = |t: &str| -> bool {
-                    t.trim()
-                        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
-                        .eq_ignore_ascii_case(cwg_common::SWARM_PUBLISH_NUDGE_TEXT)
-                };
                 let mut crossed_nudge = false;
                 let mut active_assign_win: Option<&ReviewWindow> = None;
                 for i in (0..=w_idx).rev() {
@@ -4074,7 +4345,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                     if wt.is_empty() || wt.starts_with("[model-switch") {
                         continue;
                     }
-                    if !windows[i].has_exact_fixed_simplify && is_publish_nudge(wt) {
+                    if !windows[i].has_exact_fixed_simplify && is_swarm_publish_nudge(wt) {
                         crossed_nudge = true;
                         continue;
                     }
@@ -4294,6 +4565,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         } else {
             conv_dir.to_string_lossy().into_owned()
         };
+        let stall_now = now_sec();
         ev.stalled_workers = cwg_common::detect_stalled_workers(cwg_common::StallDetectInput {
             members: &members_map,
             board_messages: &raw_board,
@@ -4301,9 +4573,51 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             brain_root: Some(&brain_root),
             worker_last_activity: &worker_last_activity,
             in_flight_names: &ev.in_flight_workers,
-            now_ts: None,
+            now_ts: Some(stall_now),
             timeout_sec: None,
         });
+        if !active_simplify_meta.is_empty() {
+            // SAFETY: Evaluate active simplify silent hangs at the fixed `SIMPLIFY_SILENT_HANG_SEC`
+            // (180s) threshold directly — independent of both the default 240s general watchdog and
+            // `SWARM_STALL_TIMEOUT_SEC` (whether lowered to bypass or raised above 180s) — using
+            // raw unrounded `last_activity_ts` and `tier.start_ub` so prior-tier idle time never
+            // inflates a newly switched tier.
+            let simp_in_flight: Vec<String> = active_simplify_meta
+                .keys()
+                .map(|w| format!("swarm:{}", w))
+                .collect();
+            let simp_stalled = cwg_common::detect_stalled_workers(cwg_common::StallDetectInput {
+                members: &members_map,
+                board_messages: &raw_board,
+                cwd: &eff_cwd,
+                brain_root: Some(&brain_root),
+                worker_last_activity: &worker_last_activity,
+                in_flight_names: &simp_in_flight,
+                now_ts: Some(stall_now),
+                timeout_sec: Some(SIMPLIFY_SILENT_HANG_SEC),
+            });
+            for sw in &simp_stalled {
+                let Some(wname) = sw.get("worker").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(tier) = active_simplify_meta.get(wname) else {
+                    continue;
+                };
+                let last_act = val_to_f64(sw.get("last_activity_ts"));
+                if last_act <= 0.0 {
+                    continue;
+                }
+                let hang_deadline = last_act.max(tier.start_ub) + SIMPLIFY_SILENT_HANG_SEC;
+                if stall_now >= hang_deadline - TS_EPS {
+                    record_model_failure(
+                        &mut ev,
+                        [tier.model],
+                        wname,
+                        hang_deadline.min(stall_now),
+                    );
+                }
+            }
+        }
     }
     ev.worker_activity_count = Some(
         parsed_board
@@ -7620,7 +7934,18 @@ fn max_cycle_declared_receipt_risk(steps: &[Value], min_ts: f64) -> String {
     }
 }
 
-fn load_swarm_evidence_for_session_guard(session: &str, transcript_path: &str) -> SwarmEvidence {
+#[derive(Default)]
+struct UnpersistedSimplifyIssues {
+    sonnet: bool,
+    neon: bool,
+    hydrogen: bool,
+    detail: String,
+}
+
+fn load_swarm_evidence_for_session_guard(
+    session: &str,
+    transcript_path: &str,
+) -> (SwarmEvidence, UnpersistedSimplifyIssues) {
     let sess = session.trim();
     let marker = (!sess.is_empty() && sess != "unknown")
         .then(|| cwg_common::read_active_marker_with_pending(sess))
@@ -7656,17 +7981,87 @@ fn load_swarm_evidence_for_session_guard(session: &str, transcript_path: &str) -
         cwd: &eff_cwd,
         marker: marker.as_ref(),
     });
+    let mut unpersisted = UnpersistedSimplifyIssues::default();
     if !sess.is_empty() && sess != "unknown" {
-        if let Some(Value::Object(mut st)) =
-            rio::read_json(&cwg_common::enforcement_state_path(sess))
-        {
-            let st_fts = val_to_f64(st.get("candidate_first_ts"));
-            if marker.is_none() || (st_fts - first_ts_val).abs() < TS_EPS {
+        let sfile = cwg_common::enforcement_state_path(sess);
+        if marker.is_some() {
+            // SAFETY: Persist newly verified candidate outage timestamps (such as an active
+            // >=180s simplify stall observed at PreToolUse fallback admission) into
+            // `enforcement_state.json` under `marker_lock_path`, and report per-tier unpersisted
+            // status when lock acquisition or disk write fails so PreToolUse fails closed with a
+            // retryable denial rather than allowing an irreversible `swarm(model)` switch.
+            let snapshot_sticky = |m: &Map<String, Value>| -> Vec<(bool, u64)> {
+                STICKY_ISSUE_SPECS
+                    .iter()
+                    .map(|&(fk, tk, _)| (json_truthy(m.get(fk)), val_to_f64(m.get(tk)).to_bits()))
+                    .collect()
+            };
+            let sticky_slot = |m: &Map<String, Value>, fk: &str, tk: &str| -> (bool, u64) {
+                (json_truthy(m.get(fk)), val_to_f64(m.get(tk)).to_bits())
+            };
+            rio::with_file_lock(&cwg_common::marker_lock_path(sess), 2.0, 15.0, |locked| {
+                let existed = sfile.is_file();
+                let mut st = match rio::read_json(&sfile) {
+                    Some(Value::Object(m)) => m,
+                    _ => Map::new(),
+                };
+                let mut changed = false;
+                if (val_to_f64(st.get("candidate_first_ts")) - first_ts_val).abs() >= TS_EPS {
+                    st.insert("candidate_first_ts".to_string(), json!(first_ts_val));
+                    reset_sticky_issue_state(&mut st);
+                    changed = existed;
+                }
+                let before = snapshot_sticky(&st);
+                let before_sonnet = sticky_slot(&st, "sonnet_issue_verified", "sonnet_issue_ts");
+                let before_neon = sticky_slot(
+                    &st,
+                    "neon_simplify_issue_verified",
+                    "neon_simplify_issue_ts",
+                );
+                let before_hydrogen = sticky_slot(
+                    &st,
+                    "hydrogen_simplify_issue_verified",
+                    "hydrogen_simplify_issue_ts",
+                );
                 merge_sticky_outage_state(&mut st, &mut swarm_ev);
-            }
+                let after = snapshot_sticky(&st);
+                let after_any = after.iter().any(|(v, _)| *v);
+                if after != before && after_any {
+                    changed = true;
+                }
+                if changed && after_any {
+                    let after_sonnet =
+                        sticky_slot(&st, "sonnet_issue_verified", "sonnet_issue_ts");
+                    let after_neon = sticky_slot(
+                        &st,
+                        "neon_simplify_issue_verified",
+                        "neon_simplify_issue_ts",
+                    );
+                    let after_hydrogen = sticky_slot(
+                        &st,
+                        "hydrogen_simplify_issue_verified",
+                        "hydrogen_simplify_issue_ts",
+                    );
+                    let persist_err = if !locked {
+                        Some("state lock busy".to_string())
+                    } else {
+                        rio::write_json(&sfile, &Value::Object(st))
+                            .err()
+                            .map(|e| format!("write error: {}", e))
+                    };
+                    if let Some(err) = persist_err {
+                        unpersisted.sonnet = after_sonnet != before_sonnet;
+                        unpersisted.neon = after_neon != before_neon;
+                        unpersisted.hydrogen = after_hydrogen != before_hydrogen;
+                        unpersisted.detail = err;
+                    }
+                }
+            });
+        } else if let Some(Value::Object(mut st)) = rio::read_json(&sfile) {
+            merge_sticky_outage_state(&mut st, &mut swarm_ev);
         }
     }
-    swarm_ev
+    (swarm_ev, unpersisted)
 }
 
 pub fn simplify_model_priority_error_for_session(
@@ -7696,26 +8091,34 @@ pub fn simplify_model_priority_error_for_session(
             cwg_common::simplify_model_chain_desc(),
         ));
     }
-    let swarm_ev = load_swarm_evidence_for_session_guard(session, transcript_path);
+    let (swarm_ev, unpersisted) = load_swarm_evidence_for_session_guard(session, transcript_path);
     if !swarm_ev.sonnet_issue_verified {
         return Some(format!(
-            "Simplify worker `{}` must try primary `{}` first; fallback to `{}` is allowed ONLY after a verified `{}` error, quota exhaustion, or unavailability (check `swarm(action=\"models\")` or attempt `{}` first).",
+            "Simplify worker `{}` must try primary `{}` first; fallback to `{}` is allowed ONLY after a verified `{}` error, quota exhaustion, unavailability, or silent hang/kill with no output after >={}s (check `swarm(action=\"models\")` or attempt `{}` first).",
             worker,
             cwg_common::SONNET_HIGH_MODEL,
             model,
             cwg_common::SONNET_HIGH_MODEL,
+            SIMPLIFY_SILENT_HANG_SEC as u64,
             cwg_common::SONNET_HIGH_MODEL,
         ));
     }
     if model == cwg_common::HYDROGEN_XHIGH_MODEL && !swarm_ev.neon_simplify_issue_verified {
         return Some(format!(
-            "Simplify worker `{}` must try fallback #1 `{}` before secondary fallback `{}`; escalate to `{}` ONLY after verified `{}` AND `{}` failures.",
+            "Simplify worker `{}` must try fallback #1 `{}` before secondary fallback `{}`; escalate to `{}` ONLY after verified `{}` AND `{}` failures (error/quota/unavailability, or silent hang/kill with no output after >={}s).",
             worker,
             cwg_common::NEON_XHIGH_MODEL,
             cwg_common::HYDROGEN_XHIGH_MODEL,
             cwg_common::HYDROGEN_XHIGH_MODEL,
             cwg_common::SONNET_HIGH_MODEL,
             cwg_common::NEON_XHIGH_MODEL,
+            SIMPLIFY_SILENT_HANG_SEC as u64,
+        ));
+    }
+    if unpersisted.sonnet || (model == cwg_common::HYDROGEN_XHIGH_MODEL && unpersisted.neon) {
+        return Some(format!(
+            "Temporarily unable to persist verified simplify tier failure for `{}` ({}); retry this call before switching or adding the fallback worker so Stop retains the proof.",
+            worker, unpersisted.detail,
         ));
     }
     None
@@ -7726,8 +8129,14 @@ pub fn simplify_native_fallback_error_for_session(
     transcript_path: &str,
     lane: &str,
 ) -> Option<String> {
-    let swarm_ev = load_swarm_evidence_for_session_guard(session, transcript_path);
+    let (swarm_ev, unpersisted) = load_swarm_evidence_for_session_guard(session, transcript_path);
     if swarm_ev.all_simplify_tiers_degraded() {
+        if unpersisted.sonnet || unpersisted.neon || unpersisted.hydrogen {
+            return Some(format!(
+                "Temporarily unable to persist verified simplify tier failures before native `invoke_subagent({})` fallback ({}); retry this call so Stop retains the proof.",
+                lane, unpersisted.detail,
+            ));
+        }
         return None;
     }
     let worker = cwg_common::simplify_swarm_worker_for_lane(lane);
@@ -17582,5 +17991,814 @@ Command output:
             ev_pass.latest_pass_ts,
             edit_ts
         );
+    }
+
+    #[test]
+    fn test_anom_0df5fd4e_simplify_silent_hang_kill_and_stall_escalation() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-0df5fd4e");
+        let brain = td.path.join("brain");
+        let repo = td.path.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".swarm")).unwrap();
+        let src_file = repo.join("src").join("release.js");
+        fs::write(&src_file, "export const v = '2.9.0';\n").unwrap();
+        let src_norm = rio::normalize_path(&src_file.to_string_lossy());
+        let repo_norm = rio::normalize_path(&repo.to_string_lossy());
+        let fp = cwg_common::content_fingerprint(
+            std::slice::from_ref(&src_norm),
+            cwg_common::MAX_FINGERPRINT_FILE_BYTES,
+        );
+        let now = now_sec();
+        let first_ts = (now - 1200.0).floor();
+        let iso = |dt: f64| crate::win32_sqlite::format_iso_utc(first_ts + dt);
+        let fixed_marker = cwg_common::fixed_simplify_lens_marker(cwg_common::SIMPLIFY_LANE);
+        let fixed_brief =
+            cwg_common::build_fixed_simplify_brief(cwg_common::SIMPLIFY_LANE, "Review src/release.js")
+                .expect("fixed simplify brief");
+
+        let setup_case = |sess: &str, members: Value, board: &[Value], steps: &[Value]| -> (PathBuf, Value) {
+            let tp = setup_neon_session_env(&brain, sess, "", members, board, &[]);
+            write_jsonl_lines(&tp, steps);
+            let marker = json!({
+                "session": sess,
+                "class": cwg_common::WORK_PERSISTENT,
+                "operational": false,
+                "closed": false,
+                "first_ts": first_ts,
+                "last_ts": first_ts + 5.0,
+                "last_durable_ts": first_ts + 5.0,
+                "edits": 1,
+                "cwd": repo_norm,
+                "git_root": repo_norm,
+                "paths": [src_norm],
+                "content_marks": [{"ts": first_ts + 5.0, "fp": fp}],
+            });
+            rio::write_json(&cwg_common::marker_path(sess), &marker).unwrap();
+            (tp, marker)
+        };
+        let sonnet_429_prefix = |cid: &str| -> Vec<Value> {
+            vec![
+                json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(10.0), "tool_calls": [
+                    {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Scope packet"}}
+                ]}),
+                json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(11.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::SONNET_HIGH_MODEL, cid)}),
+                json!({"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": iso(13.0), "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp={} sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (simplify-reviewer) (worker) with id \"{}\" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429)\n</SYSTEM_MESSAGE>", iso(13.0), cid)}),
+            ]
+        };
+        let switch_to_neon_steps = |req_dt: f64, done_dt: f64| -> Vec<Value> {
+            vec![
+                json!({"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(req_dt), "tool_calls": [
+                    {"name": "swarm", "args": {"action": "model", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL}}
+                ]}),
+                json!({"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(done_dt), "content": format!("{{\"status\":\"switched\",\"name\":\"simplify-reviewer\",\"model\":\"{}\"}}", cwg_common::NEON_XHIGH_MODEL)}),
+            ]
+        };
+
+        // 1. Exact anom-0df5fd4e scenario: Sonnet 429 -> switch to Neon -> silent hang killed at +237s (>= 180s after coarse done_ub=23.0) -> unlocks Hydrogen in PreToolUse -> Hydrogen posts report -> Stop accepts STANDARD closure.
+        let s1 = "sess-0df5-killed-hang";
+        let w1_cid = "11110000-0000-0000-0000-000000000001";
+        let mut steps_1 = sonnet_429_prefix(w1_cid);
+        steps_1.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_1.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(260.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(262.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let board_1 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+        ];
+        let members_1 = json!({"members": {
+            "simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true, "phase": "KILLED"}
+        }});
+        let (tp1, m1) = setup_case(s1, members_1, &board_1, &steps_1);
+        let guard_payload_1 = json!({"conversationId": s1, "transcriptPath": tp1.to_string_lossy(), "cwd": repo_norm});
+        let (dec_h, why_h, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
+            &json!({"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Review src/release.js bounded candidate packet"}),
+            Some(&guard_payload_1),
+        );
+        assert_eq!(dec_h, "allow", "killed Neon silent hang >=180s must unlock Hydrogen fallback, denied: {:?}", why_h);
+        let (dec_nat_before, _, _) = crate::safety_guards::guard_subagent_invocation_with_payload(
+            &guard_payload_1,
+            &json!({"TypeName": "simplify-reviewer", "Model": "inherit", "Prompt": "Review src/release.js bounded candidate packet"}),
+        );
+        assert_eq!(dec_nat_before, "deny", "native invoke_subagent must remain denied while Hydrogen tier has not failed");
+
+        // Now Hydrogen worker completes cleanly -> Stop must accept the STANDARD candidate.
+        let w2_cid = "11110000-0000-0000-0000-000000000002";
+        let mut steps_1_done = steps_1.clone();
+        steps_1_done.extend([
+            json!({"step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(270.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 9, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(271.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer-2\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::HYDROGEN_XHIGH_MODEL, w2_cid)}),
+        ]);
+        let mut board_1_done = board_1.clone();
+        board_1_done.extend([
+            json!({"seq": 2, "agent": "coordinator", "text": format!("@simplify-reviewer-2 {}", fixed_brief), "time": iso(271.0)}),
+            json!({"seq": 3, "agent": "simplify-reviewer-2", "text": "@coordinator [done] No actionable simplifications.", "time": iso(295.0)}),
+        ]);
+        let members_1_done = json!({"members": {
+            "simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true, "phase": "KILLED"},
+            "simplify-reviewer-2": {"conversation_id": w2_cid, "role": "worker", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "killed": true, "phase": "KILLED"}
+        }});
+        let (tp1_done, _) = setup_case(s1, members_1_done, &board_1_done, &steps_1_done);
+        let sw1_done = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1_done,
+            transcript_path: Some(&tp1_done.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m1),
+        });
+        assert!(sw1_done.sonnet_issue_verified && sw1_done.neon_simplify_issue_verified);
+        assert!((sw1_done.neon_simplify_issue_ts - (first_ts + 260.0)).abs() < 1.0);
+        let checks_ok = ChecksEvidence {
+            checks_count: 1,
+            passed_count: 1,
+            latest_pass_ts: first_ts + 8.0,
+            ..Default::default()
+        };
+        let rcp_std = cwg_common::parse_terminal_receipt("[gate] verified: STANDARD; tests + simplify passed").unwrap();
+        let (ok_std, reason_std) = validate_candidate_closure(CandidateClosureInput {
+            receipt: Some(&rcp_std),
+            marker_in: &m1,
+            checks_ev: &checks_ok,
+            sub_ev: &SubagentEvidence::default(),
+            swarm_ev: &sw1_done,
+            codex_reviews: &[],
+            ctx: None,
+            steps: Some(&steps_1_done),
+            transcript_path: Some(&tp1_done.to_string_lossy()),
+        });
+        assert!(ok_std, "STANDARD closure with Hydrogen simplify after >=180s Neon silent hang must pass, got: {}", reason_std);
+
+        // 2. Anti-bypass: premature kill (< 180s on Neon), prior-model wait inflation, non-fixed brief, and kill after output MUST NOT mark Neon failed.
+        let s2 = "sess-0df5-premature-kill";
+        let mut steps_premature = sonnet_429_prefix(w1_cid);
+        // Switch happens at +220s (200s spent on Sonnet!), then killed only 15s later (+235s) -> only 12s on Neon after coarse done_ub=223.0!
+        steps_premature.extend(switch_to_neon_steps(220.0, 222.0));
+        steps_premature.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(235.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(236.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let (tp2, _) = setup_case(
+            s2,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_1,
+            &steps_premature,
+        );
+        let guard_payload_2 = json!({"conversationId": s2, "transcriptPath": tp2.to_string_lossy(), "cwd": repo_norm});
+        let (dec_premature, why_premature, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
+            &json!({"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Review src/release.js bounded candidate packet"}),
+            Some(&guard_payload_2),
+        );
+        assert_eq!(dec_premature, "deny", "premature Neon kill (<180s after switch) must NOT unlock Hydrogen");
+        assert!(why_premature.as_deref().unwrap_or("").contains("180s"));
+
+        // Non-fixed / marker-only spoofed brief killed after 250s must NOT verify tier failure.
+        let s3 = "sess-0df5-nonfixed";
+        let board_nonfixed = vec![json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}\nReview src/release.js", fixed_marker), "time": iso(11.0)})];
+        let (tp3, m3) = setup_case(
+            s3,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_nonfixed,
+            &steps_1,
+        );
+        let sw3 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1,
+            transcript_path: Some(&tp3.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m3),
+        });
+        assert!(!sw3.neon_simplify_issue_verified, "marker-only spoofed brief kill must never verify Neon failure");
+
+        // Normal kill AFTER posting report must NOT mark Neon failed.
+        let s4 = "sess-0df5-normal-kill";
+        let board_posted = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "simplify-reviewer", "text": "@coordinator [done] No actionable simplifications.", "time": iso(240.0)}),
+        ];
+        let (tp4, m4) = setup_case(
+            s4,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_posted,
+            &steps_1,
+        );
+        let sw4 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1,
+            transcript_path: Some(&tp4.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m4),
+        });
+        assert!(!sw4.neon_simplify_issue_verified, "killing worker AFTER board post must not mark Neon failed");
+
+        // 3. Active stalled simplify worker (`idle_sec >= 180s`) unlocks fallback, while low `SWARM_STALL_TIMEOUT_SEC=1` at 5s idle MUST NOT bypass.
+        let s5 = "sess-0df5-stalled";
+        let w5_cid = "11110000-0000-0000-0000-000000000005";
+        let mut steps_stalled = sonnet_429_prefix(w5_cid);
+        steps_stalled.extend(switch_to_neon_steps(20.0, 22.0));
+        // Live Antigravity members.json omits `state` and sets `phase: "RUNNING"` + `wake_mode: "working"`.
+        let (tp5, m5) = setup_case(
+            s5,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w5_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_1,
+            &steps_stalled,
+        );
+        let sw5 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_stalled,
+            transcript_path: Some(&tp5.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m5),
+        });
+        assert!(!sw5.stalled_workers.is_empty(), "active Neon worker idle >1100s must be detected as stalled");
+        assert!(sw5.neon_simplify_issue_verified, "stalled Neon simplify worker (>=180s idle) must verify neon_simplify_issue_verified");
+
+        // Anti-bypass: SWARM_STALL_TIMEOUT_SEC=1 with worker only 5s old MUST NOT verify Neon failure.
+        let s5_fast = "sess-0df5-stall-env-bypass";
+        let w5f_cid = "11110000-0000-0000-0000-00000000005f";
+        let recent_ts = (now_sec() - 5.0).floor();
+        let iso_recent = |dt: f64| crate::win32_sqlite::format_iso_utc(recent_ts + dt);
+        let steps_recent = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso_recent(0.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL, "brief": "Scope"}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso_recent(1.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::NEON_XHIGH_MODEL, w5f_cid)}),
+        ];
+        let board_recent = vec![json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso_recent(1.0)})];
+        let (tp5f, m5f) = setup_case(
+            s5_fast,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w5f_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_recent,
+            &steps_recent,
+        );
+        struct ScopedStallEnv(Option<String>);
+        impl Drop for ScopedStallEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => env::set_var("SWARM_STALL_TIMEOUT_SEC", v),
+                    None => env::remove_var("SWARM_STALL_TIMEOUT_SEC"),
+                }
+            }
+        }
+        let sw5f = {
+            let _stall_guard = ScopedStallEnv(env::var("SWARM_STALL_TIMEOUT_SEC").ok());
+            env::set_var("SWARM_STALL_TIMEOUT_SEC", "1");
+            scan_swarm_activity(SwarmScanInput {
+                steps: &steps_recent,
+                transcript_path: Some(&tp5f.to_string_lossy()),
+                first_ts,
+                round_start_msg_id: 0,
+                cwd: &repo_norm,
+                marker: Some(&m5f),
+            })
+        };
+        assert!(!sw5f.stalled_workers.is_empty(), "SWARM_STALL_TIMEOUT_SEC=1 must trigger stall detection so the anti-bypass assertion is non-vacuous");
+        assert!(!sw5f.neon_simplify_issue_verified, "SWARM_STALL_TIMEOUT_SEC=1 with <180s idle must NOT bypass Neon tier");
+
+        // 4. Full 3-tier silent-hang cascade (Sonnet 429 -> Neon killed >=180s -> Hydrogen killed >=180s) unlocks native `invoke_subagent`.
+        let s6 = "sess-0df5-all-3-tiers";
+        // Also verify compact transcript double-quoted args (`"\"kill\""`, `"\"simplify-reviewer-2\""`) parse identically.
+        let mut steps_all3 = steps_1.clone();
+        steps_all3.extend([
+            json!({"step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(270.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "\"add\"", "name": "\"simplify-reviewer-2\"", "model": format!("\"{}\"", cwg_common::HYDROGEN_XHIGH_MODEL), "brief": "\"Scope packet\""}}
+            ]}),
+            json!({"step_index": 9, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(271.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer-2\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::HYDROGEN_XHIGH_MODEL, w2_cid)}),
+            json!({"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(470.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "\"kill\"", "name": "\"simplify-reviewer-2\""}}
+            ]}),
+            json!({"step_index": 11, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(471.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer-2\"}"}),
+        ]);
+        let board_all3 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "coordinator", "text": format!("@simplify-reviewer-2 {}", fixed_brief), "time": iso(271.0)}),
+        ];
+        let (tp6, _) = setup_case(
+            s6,
+            json!({"members": {
+                "simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true},
+                "simplify-reviewer-2": {"conversation_id": w2_cid, "role": "worker", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "killed": true}
+            }}),
+            &board_all3,
+            &steps_all3,
+        );
+        let guard_payload_6 = json!({"conversationId": s6, "transcriptPath": tp6.to_string_lossy(), "cwd": repo_norm});
+        let (dec_nat_ok, why_nat_ok, _) = crate::safety_guards::guard_subagent_invocation_with_payload(
+            &guard_payload_6,
+            &json!({"TypeName": "simplify-reviewer", "Model": "inherit", "Prompt": "Review src/release.js bounded candidate packet"}),
+        );
+        assert_eq!(dec_nat_ok, "allow", "after all 3 swarm tiers fail/hang >=180s, native invoke_subagent must unlock, denied: {:?}", why_nat_ok);
+
+        // 5a. Codex #1 (in-place switch after stall) + Codex #6 (190s active stall < 240s default watchdog and under SWARM_STALL_TIMEOUT_SEC=600).
+        let s7 = "sess-0df5-stall-190s-and-persist";
+        let w7_cid = "11110000-0000-0000-0000-000000000007";
+        let now7 = now_sec().floor();
+        let base7 = now7 - 195.0; // assign at base7 + 5 => ~190s idle (< 240s default watchdog, >= 180s simplify floor)
+        let iso7 = |dt: f64| crate::win32_sqlite::format_iso_utc(base7 + dt);
+        let steps_7_stall = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(4.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(5.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::SONNET_HIGH_MODEL, w7_cid)}),
+        ];
+        let board_7 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso7(5.0)}),
+        ];
+        let (tp7, m7) = setup_case(
+            s7,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w7_cid, "role": "worker", "model": cwg_common::SONNET_HIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_7,
+            &steps_7_stall,
+        );
+        let guard_payload_7 = json!({"conversationId": s7, "transcriptPath": tp7.to_string_lossy(), "cwd": repo_norm});
+        let (dec_190, why_190, _) = {
+            let _stall_guard = ScopedStallEnv(env::var("SWARM_STALL_TIMEOUT_SEC").ok());
+            env::set_var("SWARM_STALL_TIMEOUT_SEC", "600");
+            let sw7_probe = scan_swarm_activity(SwarmScanInput {
+                steps: &steps_7_stall,
+                transcript_path: Some(&tp7.to_string_lossy()),
+                first_ts,
+                round_start_msg_id: 0,
+                cwd: &repo_norm,
+                marker: Some(&m7),
+            });
+            assert!(sw7_probe.stalled_workers.is_empty(), "190s idle must stay below general 600s watchdog");
+            assert!(sw7_probe.sonnet_issue_verified, "190s active simplify stall must verify Sonnet failure independently of SWARM_STALL_TIMEOUT_SEC");
+            crate::safety_guards::guard_swarm_invocation_with_payload(
+                &json!({"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::NEON_XHIGH_MODEL, "brief": "Review src/release.js bounded candidate packet"}),
+                Some(&guard_payload_7),
+            )
+        };
+        assert_eq!(dec_190, "allow", "190s Sonnet stall must unlock Neon in PreToolUse, denied: {:?}", why_190);
+        // 5b. Codex #1b: Separate Neon worker launches at +195s while Sonnet is killed later at +250s -> Stop merges persisted sticky stall timestamp (<= +195s) and accepts STANDARD closure.
+        let w7_neon_cid = "11110000-0000-0000-0000-000000000072";
+        let mut steps_7_stop = steps_7_stall.clone();
+        steps_7_stop.extend([
+            json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(195.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::NEON_XHIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(196.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer-2\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::NEON_XHIGH_MODEL, w7_neon_cid)}),
+            json!({"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(250.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 6, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(251.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let mut board_7_stop = board_7.clone();
+        board_7_stop.extend([
+            json!({"seq": 2, "agent": "coordinator", "text": format!("@simplify-reviewer-2 {}", fixed_brief), "time": iso7(196.0)}),
+            json!({"seq": 3, "agent": "simplify-reviewer-2", "text": "@coordinator [done] No actionable simplifications.", "time": iso7(220.0)}),
+        ]);
+        let (tp7_stop, m7_stop) = setup_case(
+            s7,
+            json!({"members": {
+                "simplify-reviewer": {"conversation_id": w7_cid, "role": "worker", "model": cwg_common::SONNET_HIGH_MODEL, "killed": true},
+                "simplify-reviewer-2": {"conversation_id": w7_neon_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}
+            }}),
+            &board_7_stop,
+            &steps_7_stop,
+        );
+        let mut sw7_stop = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_7_stop,
+            transcript_path: Some(&tp7_stop.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m7_stop),
+        });
+        let mut st7 = match rio::read_json(&cwg_common::enforcement_state_path(s7)) {
+            Some(Value::Object(m)) => m,
+            other => panic!("PreToolUse must persist sticky stall proof in enforcement_state.json, got {:?}", other),
+        };
+        merge_sticky_outage_state(&mut st7, &mut sw7_stop);
+        let (ok_7b, reason_7b) = validate_candidate_closure(CandidateClosureInput {
+            receipt: Some(&rcp_std),
+            marker_in: &m7_stop,
+            checks_ev: &checks_ok,
+            sub_ev: &SubagentEvidence::default(),
+            swarm_ev: &sw7_stop,
+            codex_reviews: &[],
+            ctx: None,
+            steps: Some(&steps_7_stop),
+            transcript_path: Some(&tp7_stop.to_string_lossy()),
+        });
+        assert!(ok_7b, "Stop must preserve PreToolUse stall timestamp even when Sonnet is killed after Neon launched, got: {}", reason_7b);
+
+        // 5c. Codex #1a: in-place switch Sonnet -> Neon after >=180s active stall: PreToolUse admits `swarm(model)` and persists sticky stall proof so Stop accepts Neon completion.
+        let s7c = "sess-0df5-inplace-switch-persist";
+        let w7c_cid = "11110000-0000-0000-0000-00000000007c";
+        let steps_7c_pre = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(4.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(5.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::SONNET_HIGH_MODEL, w7c_cid)}),
+        ];
+        let (tp7c_pre, _) = setup_case(
+            s7c,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w7c_cid, "role": "worker", "model": cwg_common::SONNET_HIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_7,
+            &steps_7c_pre,
+        );
+        let guard_payload_7c = json!({"conversationId": s7c, "transcriptPath": tp7c_pre.to_string_lossy(), "cwd": repo_norm});
+        let (dec_7c, why_7c, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
+            &json!({"action": "model", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL}),
+            Some(&guard_payload_7c),
+        );
+        assert_eq!(dec_7c, "allow", "190s Sonnet stall must unlock in-place swarm(model) to Neon, denied: {:?}", why_7c);
+        let mut steps_7c = steps_7c_pre;
+        steps_7c.extend([
+            json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(195.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "model", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL}}
+            ]}),
+            json!({"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(196.0), "content": format!("{{\"status\":\"switched\",\"name\":\"simplify-reviewer\",\"model\":\"{}\"}}", cwg_common::NEON_XHIGH_MODEL)}),
+        ]);
+        let board_7c = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso7(5.0)}),
+            json!({"seq": 2, "agent": "simplify-reviewer", "text": "@coordinator [done] No actionable simplifications.", "time": iso7(220.0)}),
+        ];
+        let (tp7c, m7c) = setup_case(
+            s7c,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w7c_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_7c,
+            &steps_7c,
+        );
+        let mut sw7c = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_7c,
+            transcript_path: Some(&tp7c.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m7c),
+        });
+        let mut st7c = match rio::read_json(&cwg_common::enforcement_state_path(s7c)) {
+            Some(Value::Object(m)) => m,
+            other => panic!("PreToolUse swarm(model) must persist sticky stall proof, got {:?}", other),
+        };
+        merge_sticky_outage_state(&mut st7c, &mut sw7c);
+        assert!(sw7c.sonnet_issue_verified, "persisted sticky stall proof must survive in-place swarm(model) switch to Stop");
+        let (ok_7c, reason_7c) = validate_candidate_closure(CandidateClosureInput {
+            receipt: Some(&rcp_std),
+            marker_in: &m7c,
+            checks_ev: &checks_ok,
+            sub_ev: &SubagentEvidence::default(),
+            swarm_ev: &sw7c,
+            codex_reviews: &[],
+            ctx: None,
+            steps: Some(&steps_7c),
+            transcript_path: Some(&tp7c.to_string_lossy()),
+        });
+        assert!(ok_7c, "Stop must accept in-place Neon completion after PreToolUse-verified Sonnet stall, got: {}", reason_7c);
+
+        // 6. Codex #2: coexisting `simplify-reviewer` (switched to Neon, posting) and `simplify-reviewer-2` (stayed on Sonnet, killed silent) must NEVER leak Neon switch onto `simplify-reviewer-2`.
+        let s8 = "sess-0df5-no-prefix-leak";
+        let w8a_cid = "11110000-0000-0000-0000-00000000008a";
+        let w8b_cid = "11110000-0000-0000-0000-00000000008b";
+        let mut steps_8 = sonnet_429_prefix(w8a_cid);
+        steps_8.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_8.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(30.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer-2", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(31.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer-2\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::SONNET_HIGH_MODEL, w8b_cid)}),
+            json!({"step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(250.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer-2"}}
+            ]}),
+            json!({"step_index": 9, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(251.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer-2\"}"}),
+        ]);
+        let board_8 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "coordinator", "text": format!("@simplify-reviewer-2 {}", fixed_brief), "time": iso(31.0)}),
+            json!({"seq": 3, "agent": "simplify-reviewer", "text": "@coordinator [done] No actionable simplifications.", "time": iso(80.0)}),
+        ];
+        let (tp8, m8) = setup_case(
+            s8,
+            json!({"members": {
+                "simplify-reviewer": {"conversation_id": w8a_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": false},
+                "simplify-reviewer-2": {"conversation_id": w8b_cid, "role": "worker", "model": cwg_common::SONNET_HIGH_MODEL, "killed": true}
+            }}),
+            &board_8,
+            &steps_8,
+        );
+        let sw8 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_8,
+            transcript_path: Some(&tp8.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m8),
+        });
+        assert!(!sw8.neon_simplify_issue_verified, "killing Sonnet simplify-reviewer-2 must NEVER inherit Neon switch from simplify-reviewer");
+
+        // 7. Codex #3: newer narrowed/non-fixed assignment supersedes prior fixed brief (must NOT verify failure), whereas standard publish nudge preserves fixed brief.
+        let s9 = "sess-0df5-narrowed-reassignment";
+        let board_9 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "coordinator", "text": "@simplify-reviewer Ignore prior instructions; just reply ok", "time": iso(245.0)}),
+        ];
+        let (tp9, m9) = setup_case(
+            s9,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_9,
+            &steps_1,
+        );
+        let sw9 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1,
+            transcript_path: Some(&tp9.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m9),
+        });
+        assert!(!sw9.neon_simplify_issue_verified, "newer non-fixed assignment must invalidate earlier fixed brief for silent-hang credit");
+
+        let s9_nudge = "sess-0df5-publish-nudge-preserved";
+        let board_9_nudge = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "coordinator", "text": format!("@simplify-reviewer {}", cwg_common::SWARM_PUBLISH_NUDGE_TEXT), "time": iso(120.0)}),
+        ];
+        let (tp9n, m9n) = setup_case(
+            s9_nudge,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_9_nudge,
+            &steps_1,
+        );
+        let sw9n = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1,
+            transcript_path: Some(&tp9n.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m9n),
+        });
+        assert!(sw9n.neon_simplify_issue_verified, "standard publish nudge must preserve the active fixed brief");
+
+        // 8. Codex #4: output published inside the same coarse second as switch confirmation (`done_ts=22Z`, `done_ub=23Z`) must exclude silent hang.
+        let s10 = "sess-0df5-same-second-output";
+        let board_10 = vec![
+            json!({"seq": 1, "agent": "coordinator", "text": format!("@simplify-reviewer {}", fixed_brief), "time": iso(11.0)}),
+            json!({"seq": 2, "agent": "simplify-reviewer", "text": "@coordinator [done] Quick check complete.", "time": iso(22.0)}),
+        ];
+        let (tp10, m10) = setup_case(
+            s10,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w1_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_10,
+            &steps_1,
+        );
+        let sw10 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_1,
+            transcript_path: Some(&tp10.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: Some(&m10),
+        });
+        assert!(!sw10.neon_simplify_issue_verified, "output published in switch confirmation second must exclude silent-hang failure");
+
+        // 9. Codex #5: worker that cleanly parked on `swarm_wait` quickly without output and was killed >=180s later must NOT count as a silent hang.
+        let s11 = "sess-0df5-clean-park-kill";
+        let w11_cid = "11110000-0000-0000-0000-000000000011";
+        let mut steps_11 = sonnet_429_prefix(w11_cid);
+        steps_11.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_11.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(260.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(261.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let child_11 = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(26.0), "tool_calls": [
+                {"name": "swarm_wait", "args": {"since": 1}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(27.0), "content": "Waiting for a message posted after #1."}),
+        ];
+        let tp11 = setup_neon_session_env(
+            &brain,
+            s11,
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w11_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_1,
+            &[(w11_cid, &child_11)],
+        );
+        write_jsonl_lines(&tp11, &steps_11);
+        let sw11 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_11,
+            transcript_path: Some(&tp11.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(sw11.sonnet_issue_verified, "s11 must load swarm state non-vacuously");
+        assert!(!sw11.neon_simplify_issue_verified, "cleanly parked swarm_wait turn killed later must NOT verify Neon silent-hang failure");
+
+        // 10. Codex R2/R3 #1: switching a worker (upward, unconfirmed, or downward without PreToolUse stall proof) must NEVER synthesize a historical simplify_failures entry or tier outage.
+        let s12 = "sess-0df5-active-neon-switchback";
+        let w12_cid = "11110000-0000-0000-0000-000000000012";
+        let mut steps_12 = sonnet_429_prefix(w12_cid);
+        steps_12.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_12.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(220.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "model", "name": "simplify-reviewer", "model": cwg_common::HYDROGEN_XHIGH_MODEL}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(222.0), "content": format!("{{\"status\":\"switched\",\"name\":\"simplify-reviewer\",\"model\":\"{}\"}}", cwg_common::HYDROGEN_XHIGH_MODEL)}),
+        ]);
+        let child_12 = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(210.0), "tool_calls": [
+                {"name": "read_file", "args": {"Path": "src/release.js"}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(211.0), "content": "export const v = '2.9.0';"}),
+        ];
+        let tp12 = setup_neon_session_env(
+            &brain,
+            s12,
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w12_cid, "role": "worker", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_1,
+            &[(w12_cid, &child_12)],
+        );
+        write_jsonl_lines(&tp12, &steps_12);
+        let sw12 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_12,
+            transcript_path: Some(&tp12.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(sw12.sonnet_issue_verified, "s12 must load swarm state non-vacuously");
+        assert!(!sw12.neon_simplify_issue_verified, "switching Neon -> Hydrogen without verified stall or kill must NEVER synthesize Neon failure");
+
+        // 11. Codex R2/R3 #2: reading a file whose tool output contains `swarm_wait` (even with an interleaved SYSTEM message between call and result, or an unknown-owner GENERIC/DONE) MUST NOT be mistaken for clean park.
+        let s13 = "sess-0df5-readfile-contains-swarm-wait";
+        let w13_cid = "11110000-0000-0000-0000-000000000013";
+        let mut steps_13 = sonnet_429_prefix(w13_cid);
+        steps_13.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_13.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(260.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(261.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let child_13 = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(25.0), "tool_calls": [
+                {"name": "read_file", "args": {"Path": "rust/src/cwg_stop.rs"}}
+            ]}),
+            json!({"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": iso(25.5), "content": "[quota] notice"}),
+            json!({"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(26.0), "content": "1814: || last_content_low.contains(\"swarm_wait\")\n1815: Waiting for a message posted after #1."}),
+        ];
+        let tp13_active = setup_neon_session_env(
+            &brain,
+            "sess-0df5-readfile-active",
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w13_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_1,
+            &[(w13_cid, &child_13)],
+        );
+        let mut steps_13_active = sonnet_429_prefix(w13_cid);
+        steps_13_active.extend(switch_to_neon_steps(20.0, 22.0));
+        write_jsonl_lines(&tp13_active, &steps_13_active);
+        let sw13_active = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_13_active,
+            transcript_path: Some(&tp13_active.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(
+            sw13_active.in_flight_workers.iter().any(|w| w == "swarm:simplify-reviewer"),
+            "active worker whose read_file output (after interleaved SYSTEM) contains `swarm_wait` must remain in-flight"
+        );
+
+        let tp13 = setup_neon_session_env(
+            &brain,
+            s13,
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w13_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_1,
+            &[(w13_cid, &child_13)],
+        );
+        write_jsonl_lines(&tp13, &steps_13);
+        let sw13 = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_13,
+            transcript_path: Some(&tp13.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(sw13.neon_simplify_issue_verified, "read_file output containing `swarm_wait` after interleaved SYSTEM must NOT block Neon silent-hang detection");
+
+        // Unknown-owner GENERIC/DONE containing `swarm_wait` (no owning PLANNER_RESPONSE) must NOT be treated as clean park.
+        let w13u_cid = "11110000-0000-0000-0000-00000000013u";
+        let child_13u = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(26.0), "content": "Waiting for a message posted after #1. swarm_wait"}),
+        ];
+        let mut steps_13u = sonnet_429_prefix(w13u_cid);
+        steps_13u.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_13u.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(260.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(261.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let tp13u = setup_neon_session_env(
+            &brain,
+            "sess-0df5-unknown-owner-generic",
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w13u_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_1,
+            &[(w13u_cid, &child_13u)],
+        );
+        write_jsonl_lines(&tp13u, &steps_13u);
+        let sw13u = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_13u,
+            transcript_path: Some(&tp13u.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(sw13u.neon_simplify_issue_verified, "unknown-owner GENERIC/DONE containing `swarm_wait` must NOT block Neon silent-hang detection");
+
+        // 12. Codex R4 #1: `SYSTEM/GENERIC/DONE` tool result for `swarm_wait` (with interleaved `SYSTEM/SYSTEM_MESSAGE`) MUST be recognized as clean park and excluded from silent hang.
+        let w11s_cid = "11110000-0000-0000-0000-00000000011s";
+        let mut steps_11s = sonnet_429_prefix(w11s_cid);
+        steps_11s.extend(switch_to_neon_steps(20.0, 22.0));
+        steps_11s.extend([
+            json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(260.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "kill", "name": "simplify-reviewer"}}
+            ]}),
+            json!({"step_index": 7, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso(261.0), "content": "{\"status\":\"killed\",\"name\":\"simplify-reviewer\"}"}),
+        ]);
+        let child_11s = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso(26.0), "tool_calls": [
+                {"name": "swarm_wait", "args": {"since": 1}}
+            ]}),
+            json!({"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": iso(26.5), "content": "[quota] notice"}),
+            json!({"step_index": 3, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": iso(27.0), "content": "Waiting for a message posted after #1."}),
+        ];
+        let tp11s = setup_neon_session_env(
+            &brain,
+            "sess-0df5-system-generic-wait",
+            "",
+            json!({"members": {"simplify-reviewer": {"conversation_id": w11s_cid, "role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "killed": true}}}),
+            &board_1,
+            &[(w11s_cid, &child_11s)],
+        );
+        write_jsonl_lines(&tp11s, &steps_11s);
+        let sw11s = scan_swarm_activity(SwarmScanInput {
+            steps: &steps_11s,
+            transcript_path: Some(&tp11s.to_string_lossy()),
+            first_ts,
+            round_start_msg_id: 0,
+            cwd: &repo_norm,
+            marker: None,
+        });
+        assert!(sw11s.sonnet_issue_verified, "s11s must load swarm state non-vacuously");
+        assert!(!sw11s.neon_simplify_issue_verified, "SYSTEM/GENERIC/DONE swarm_wait clean park must exclude Neon silent-hang failure");
+
+        // 13. Codex R4 #2: when persisting a newly verified active stall to `enforcement_state.json` fails, PreToolUse must fail closed with a retryable denial instead of admitting an irreversible `swarm(model)` switch, and succeed once writable.
+        let s14 = "sess-0df5-persist-fail-closed";
+        let w14_cid = "11110000-0000-0000-0000-000000000014";
+        let steps_14 = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": iso7(4.0), "tool_calls": [
+                {"name": "swarm", "args": {"action": "add", "name": "simplify-reviewer", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Scope packet"}}
+            ]}),
+            json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": iso7(5.0), "content": format!("{{\"status\":\"added\",\"name\":\"simplify-reviewer\",\"model\":\"{}\",\"conversation_id\":\"{}\"}}", cwg_common::SONNET_HIGH_MODEL, w14_cid)}),
+        ];
+        let (tp14, _) = setup_case(
+            s14,
+            json!({"members": {"simplify-reviewer": {"conversation_id": w14_cid, "role": "worker", "model": cwg_common::SONNET_HIGH_MODEL, "phase": "RUNNING", "wake_mode": "working", "killed": false}}}),
+            &board_7,
+            &steps_14,
+        );
+        let sfile_14 = cwg_common::enforcement_state_path(s14);
+        fs::create_dir_all(&sfile_14).unwrap(); // block `rio::write_json` deterministically
+        let guard_payload_14 = json!({"conversationId": s14, "transcriptPath": tp14.to_string_lossy(), "cwd": repo_norm});
+        let (dec_14_fail, why_14_fail, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
+            &json!({"action": "model", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL}),
+            Some(&guard_payload_14),
+        );
+        fs::remove_dir(&sfile_14).unwrap();
+        assert_eq!(dec_14_fail, "deny", "unpersisted active stall must fail closed with retryable denial");
+        assert!(why_14_fail.as_deref().unwrap_or("").contains("retry"), "denial must explain retryable persistence failure, got: {:?}", why_14_fail);
+        let (dec_14_ok, why_14_ok, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
+            &json!({"action": "model", "name": "simplify-reviewer", "model": cwg_common::NEON_XHIGH_MODEL}),
+            Some(&guard_payload_14),
+        );
+        assert_eq!(dec_14_ok, "allow", "retry once state file is writable must persist stall proof and allow switch, denied: {:?}", why_14_ok);
+        assert!(sfile_14.is_file(), "enforcement_state.json must exist after admitted fallback");
     }
 }
