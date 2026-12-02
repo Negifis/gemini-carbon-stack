@@ -375,10 +375,19 @@ pub fn uri_to_path(uri: &str) -> String {
 }
 
 pub fn catch_up_unmeasured_changes(marker: &Value) -> Value {
-    catch_up_unmeasured_changes_at(marker, None)
+    catch_up_unmeasured_changes_with_ctx(marker, None, None, None)
 }
 
 pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Value {
+    catch_up_unmeasured_changes_with_ctx(marker, at_ts, None, None)
+}
+
+pub fn catch_up_unmeasured_changes_with_ctx(
+    marker: &Value,
+    at_ts: Option<f64>,
+    steps: Option<&[Value]>,
+    transcript_path: Option<&str>,
+) -> Value {
     let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
     if dpaths.is_empty() {
         return marker.clone();
@@ -399,6 +408,15 @@ pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Val
     let recovering_catchup =
         cwg_common::last_mark_cause(marker) == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT);
     if now_fp_opt != last_fp_opt || recovering_catchup {
+        let check_now = at_ts.unwrap_or_else(now_sec);
+        if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
+            marker,
+            check_now,
+            steps,
+            transcript_path,
+        ) {
+            return reconciled;
+        }
         if let Some(now_s) = now_fp_opt {
             if let Some((clean_head, anchor_ts, keep_len)) = clean_head_sync_anchor(marker, &marks) {
                 if is_clean_remote_merge_sync(marker, &dpaths, &clean_head) {
@@ -458,14 +476,19 @@ pub fn catch_up_unmeasured_changes_at(marker: &Value, at_ts: Option<f64>) -> Val
         }
         return updated;
     }
-    if !marks.is_empty() && val_to_str(marker.get("current_diff_hash")) != now_fp {
-        let mut updated = marker.clone();
+    let mut updated = cwg_common::prune_stale_pending_clean_wt_removals_with_ctx(
+        marker,
+        at_ts.unwrap_or_else(now_sec),
+        steps,
+        transcript_path,
+    )
+    .unwrap_or_else(|| marker.clone());
+    if !marks.is_empty() && val_to_str(updated.get("current_diff_hash")) != now_fp {
         if let Some(obj) = updated.as_object_mut() {
             obj.insert("current_diff_hash".to_string(), Value::String(now_fp));
         }
-        return updated;
     }
-    marker.clone()
+    updated
 }
 
 fn clean_head_sync_anchor(marker: &Value, marks: &[Value]) -> Option<(String, f64, usize)> {
@@ -771,7 +794,16 @@ fn is_clean_remote_merge_sync(marker: &Value, dpaths: &[String], clean_head: &st
         return false;
     }
     let marker_cwd = val_to_str(marker.get("cwd"));
-    if cwg_common::verify_paths_clean_in_git_root(&git_root, dpaths, &marker_cwd, true).is_err() {
+    let known_roots = cwg_common::known_git_roots_from_marker(marker);
+    if cwg_common::verify_paths_clean_in_git_root_with_known(
+        &git_root,
+        dpaths,
+        &marker_cwd,
+        true,
+        &known_roots,
+    )
+    .is_err()
+    {
         return false;
     }
     // SAFETY: Require current `HEAD` to be landed on a remote tracking ref so unpushed local merges still trigger normal review/verification.
@@ -830,7 +862,14 @@ pub fn candidate_restored_to_clean_head(marker: &Value) -> (bool, String) {
     }
     let git_root = val_to_str(marker.get("git_root"));
     let marker_cwd = val_to_str(marker.get("cwd"));
-    if let Err(why) = cwg_common::verify_paths_clean_in_git_root(&git_root, &dpaths, &marker_cwd, false) {
+    let known_roots = cwg_common::known_git_roots_from_marker(marker);
+    if let Err(why) = cwg_common::verify_paths_clean_in_git_root_with_known(
+        &git_root,
+        &dpaths,
+        &marker_cwd,
+        false,
+        &known_roots,
+    ) {
         return (false, why);
     }
     let oh = val_to_str(marker.get("opening_head"));
@@ -5058,19 +5097,19 @@ fn mark_fp(m: &Map<String, Value>) -> Option<&str> {
     m.get("fp").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
 }
 
-fn is_clean_merge_sync_mark(m: &Map<String, Value>) -> bool {
-    m.get("cause").and_then(|v| v.as_str()) == Some(cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+fn is_clean_reconcile_mark(m: &Map<String, Value>) -> bool {
+    cwg_common::is_clean_reconcile_cause(m.get("cause").and_then(|v| v.as_str()))
 }
 
 fn is_review_fresh_marks(launch_ts: f64, marks: &[&Map<String, Value>]) -> bool {
     if marks.is_empty() {
         return true;
     }
-    // INVARIANT: A mark with a concrete SHA-256 `fp` is cryptographically measured; only `fp is None` is unmeasured. A post-launch `clean_remote_merge_sync` mark enforces its `clean_head_ts` lower bound unconditionally even if its post-merge `fp` collides with an older covered fingerprint.
+    // INVARIANT: A mark with a concrete SHA-256 `fp` is cryptographically measured; only `fp is None` is unmeasured. A post-launch clean-reconcile mark (`clean_remote_merge_sync` or `clean_worktree_remove`) enforces its anchor-timestamp lower bound unconditionally even if its post-reconcile `fp` collides with an older covered fingerprint.
     let mut covered_fps: HashSet<&str> = HashSet::new();
     for m in marks {
         let mts = val_to_f64(m.get("ts"));
-        if is_clean_merge_sync_mark(m) && mts > launch_ts {
+        if is_clean_reconcile_mark(m) && mts > launch_ts {
             return false;
         }
         if let Some(fp) = mark_fp(m) {
@@ -5624,7 +5663,7 @@ impl<'a> ClosureEvalCtx<'a> {
                 if mts <= app_vts {
                     continue;
                 }
-                if is_clean_merge_sync_mark(m) || mark_fp(m).map_or(true, |s| !covered_fps.contains(s)) {
+                if is_clean_reconcile_mark(m) || mark_fp(m).map_or(true, |s| !covered_fps.contains(s)) {
                     return Some(mts);
                 }
             }
@@ -7760,13 +7799,6 @@ pub fn evaluate_closure_cycle_for_marker(
     } else {
         marker
     };
-    let caught_marker = catch_up_unmeasured_changes(base_marker);
-    let eff_marker: &Value = &caught_marker;
-    let first_ts_val = val_to_f64(eff_marker.get("first_ts"));
-    if first_ts_val <= 0.0 {
-        return codex_lane::ClosureCycleSummary::default();
-    }
-    let eff_round_start = val_to_i64(eff_marker.get("round_start_msg_id"));
     let eff_tp = resolve_session_transcript_path(session, transcript_path);
     let tp_opt = if eff_tp.is_empty() {
         None
@@ -7778,6 +7810,14 @@ pub fn evaluate_closure_cycle_for_marker(
     } else {
         Vec::new()
     };
+    let caught_marker =
+        catch_up_unmeasured_changes_with_ctx(base_marker, None, Some(&steps), tp_opt);
+    let eff_marker: &Value = &caught_marker;
+    let first_ts_val = val_to_f64(eff_marker.get("first_ts"));
+    if first_ts_val <= 0.0 {
+        return codex_lane::ClosureCycleSummary::default();
+    }
+    let eff_round_start = val_to_i64(eff_marker.get("round_start_msg_id"));
     let sub_ev = scan_native_subagents(&steps, tp_opt, first_ts_val);
     let eff_cwd = if !git_root.is_empty() {
         git_root.to_string()
@@ -8324,7 +8364,12 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
             if !merged.is_object() || json_truthy(merged.get("closed")) {
                 return (None, Vec::new(), BTreeMap::new());
             }
-            let caught = catch_up_unmeasured_changes(&merged);
+            let caught = catch_up_unmeasured_changes_with_ctx(
+                &merged,
+                None,
+                Some(&steps),
+                transcript_path,
+            );
             let stats = snapshot_path_stats(&caught);
             if locked && (!consumed_ids.is_empty() || Some(&caught) != raw_marker.as_ref()) {
                 if rio::write_json(&mfile, &caught).is_ok() && !consumed_ids.is_empty() {
@@ -16229,7 +16274,7 @@ Command output:
 
         // Negative 1 (Dirty candidate file after sync): MUST fail closed and report the actually dirty filename.
         fs::write(repo.join(nomad_rel), format!("{}# dirty edit\n", m2_hcl)).unwrap();
-        let dirty_err = cwg_common::verify_paths_clean_in_git_root(&repo_s, std::slice::from_ref(&nomad_abs), &repo_s, true).unwrap_err();
+        let dirty_err = cwg_common::verify_paths_clean_in_git_root_with_known(&repo_s, std::slice::from_ref(&nomad_abs), &repo_s, true, &[]).unwrap_err();
         assert!(dirty_err.contains("charon-control.nomad.hcl"), "expected dirty filename in diagnostic: {}", dirty_err);
         let caught_dirty = catch_up_unmeasured_changes_at(&caught_m2, Some(edit_ts + 100.0));
         assert!(!is_review_fresh(&rev_after_edit, &caught_dirty));
@@ -16369,5 +16414,962 @@ Command output:
         run_g(&repo, &["checkout", "-B", "trunk-with-wt", "origin/trunk-with-wt"]);
         let caught_wt = catch_up_unmeasured_changes_at(&m_after_commit, Some(edit_ts + 150.0));
         assert!(!is_review_fresh(&rev_after_edit, &caught_wt), "commit from active linked worktree merged into trunk must be caught via reflog and fail closed");
+    }
+
+    #[test]
+    fn test_anom_82399eef_clean_worktree_remove_preserves_review_root_and_freshness() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-82399eef");
+        let stack_home = td.path.join("stack");
+        let repo = td.path.join("wa-tg-tun-new");
+        let wt_537 = repo.join("codex-worktrees").join("daily-gitlab-537");
+        let wt_sched = repo.join("codex-worktrees").join("daily-gitlab-537-scheduling");
+        let wt_ci = repo.join("codex-worktrees").join("ci-pin-node-image-677");
+        let wt_sync = repo.join("codex-worktrees").join("sync-rm-wt");
+        let wt_dirty = repo.join("codex-worktrees").join("dirty-rm-wt");
+        let wt_denied = repo.join("codex-worktrees").join("denied-rm-wt");
+        fs::create_dir_all(&stack_home).unwrap();
+        fs::create_dir_all(repo.join("backend/src/api/routes")).unwrap();
+        fs::create_dir_all(repo.join("codex-worktrees")).unwrap();
+
+        let run_g = |dir: &Path, args: &[&str]| -> String {
+            let (rc, out, err) = rio::run_git(&dir.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} in {:?} failed: {} {}", args, dir, out, err);
+            out.trim().to_string()
+        };
+
+        // Main repo (`wa-tg-tun-new`) with gitignored `codex-worktrees/`, a HIGH file `backend/src/api/routes/auth.ts`, `.gitlab-ci.yml`, and a STANDARD file `backend/src/worker.ts`.
+        run_g(&repo, &["init", "-b", "wa-tg-tun"]);
+        run_g(&repo, &["config", "core.autocrlf", "false"]);
+        run_g(&repo, &["config", "user.email", "dev@example.com"]);
+        run_g(&repo, &["config", "user.name", "Dev"]);
+        fs::write(repo.join(".gitignore"), "codex-worktrees/\n").unwrap();
+        fs::write(repo.join("backend/src/api/routes/auth.ts"), "export const auth = 1;\n").unwrap();
+        fs::write(repo.join("backend/src/worker.ts"), "export const worker = 1;\n").unwrap();
+        fs::write(repo.join(".gitlab-ci.yml"), "variables:\n  CI_NODE_IMAGE: old\n").unwrap();
+        run_g(&repo, &["add", "-A"]);
+        run_g(&repo, &["commit", "-m", "initial"]);
+
+        // Create nested linked worktrees inside `wa-tg-tun-new/codex-worktrees/`.
+        for (wt, br) in [
+            (&wt_537, "in/daily-537"),
+            (&wt_sched, "in/daily-537-scheduling"),
+            (&wt_ci, "ci/pin-node-677"),
+            (&wt_sync, "ci/sync-rm"),
+            (&wt_dirty, "ci/dirty-rm"),
+            (&wt_denied, "ci/denied-rm"),
+        ] {
+            run_g(&repo, &["worktree", "add", "-b", br, &wt.to_string_lossy()]);
+        }
+
+        let sess = "sess-anom-82399eef";
+        let repo_s = rio::normalize_path(&repo.to_string_lossy());
+        let wt_537_s = rio::normalize_path(&wt_537.to_string_lossy());
+        let wt_sched_s = rio::normalize_path(&wt_sched.to_string_lossy());
+        let wt_ci_s = rio::normalize_path(&wt_ci.to_string_lossy());
+        let wt_sync_s = rio::normalize_path(&wt_sync.to_string_lossy());
+        let wt_dirty_s = rio::normalize_path(&wt_dirty.to_string_lossy());
+        let wt_denied_s = rio::normalize_path(&wt_denied.to_string_lossy());
+
+        // 1. Open candidate in `daily-gitlab-537` (`marker.git_root = daily-gitlab-537`), then touch HIGH `auth.ts` in `wa-tg-tun-new`, HIGH `.gitlab-ci.yml` in `ci-pin-node-image-677`, and STANDARD `worker.ts` in `daily-gitlab-537-scheduling`.
+        let edit_tool = |cwd: &str, abs_path: &str, call_id: &str| {
+            let p = json!({
+                "conversationId": sess,
+                "cwd": cwd,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": abs_path, "Target": "a", "Replacement": "b" },
+                    "id": call_id
+                },
+                "response": "OK"
+            });
+            assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&p), 0);
+        };
+        let p_537_worker = rio::normalize_path(&wt_537.join("backend/src/worker.ts").to_string_lossy());
+        fs::write(&p_537_worker, "export const worker = 2;\n").unwrap();
+        edit_tool(&wt_537_s, &p_537_worker, "call-e1");
+
+        let p_main_auth = rio::normalize_path(&repo.join("backend/src/api/routes/auth.ts").to_string_lossy());
+        fs::write(&p_main_auth, "export const auth = 2;\n").unwrap();
+        edit_tool(&repo_s, &p_main_auth, "call-e2");
+
+        let p_ci_yml = rio::normalize_path(&wt_ci.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_ci_yml, "variables:\n  CI_NODE_IMAGE: pinned\n").unwrap();
+        edit_tool(&wt_ci_s, &p_ci_yml, "call-e3");
+        run_g(&wt_ci, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_ci, &["commit", "-m", "pin ci node image"]);
+
+        let p_sched_worker = rio::normalize_path(&wt_sched.join("backend/src/worker.ts").to_string_lossy());
+        fs::write(&p_sched_worker, "export const worker = 3;\n").unwrap();
+        edit_tool(&wt_sched_s, &p_sched_worker, "call-e4");
+        run_g(&wt_sched, &["add", "backend/src/worker.ts"]);
+        run_g(&wt_sched, &["commit", "-m", "final scheduling fix"]);
+
+        let m_before = cwg_common::read_marker_with_pending(sess).unwrap();
+        let edit_ts = val_to_f64(m_before.get("last_durable_ts"));
+        let cctx_before = cwg_common::resolve_candidate_context(&m_before, false);
+        assert_eq!(
+            val_to_str(cctx_before.get("review_git_root")),
+            wt_537_s,
+            "multi-HIGH-root candidate must bind review_git_root to marker.git_root (daily-gitlab-537)"
+        );
+        let rev_after_edit = json!({ "launch_ts": edit_ts + 5.0 });
+        assert!(is_review_fresh(&rev_after_edit, &m_before));
+
+        // 2. Positive (exact anom-82399eef + Finding #4 >10m late Stop): backgrounded `carbon-stack worktree-guard remove --worktree .../ci-pin-node-image-677` (`PreToolUse` -> `PostToolUse` with `bg_tid` -> actual removal -> `SYSTEM_MESSAGE` completion -> `Stop`).
+        let fmt_sync_resp = |res: &Value| -> String {
+            let code = if res["ok"] == json!(true) { 0 } else { 1 };
+            format!(
+                "Command exited with code {}.\n\nCommand output:\n{}",
+                code,
+                serde_json::to_string_pretty(res).unwrap()
+            )
+        };
+        let bg_sys_step = |tid: &str, res: &Value| -> Value {
+            let code = if res["ok"] == json!(true) { 0 } else { 1 };
+            json!({
+                "step_index": 8034,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!(
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T01:16:22Z sender={} priority=MESSAGE_PRIORITY_HIGH content=Task id \"{}\" finished with result:\nCommand exited with code {}.\n\nCommand output:\n{}\n\nLog: file:///tmp/{}.log\n</SYSTEM_MESSAGE>",
+                    tid,
+                    tid,
+                    code,
+                    serde_json::to_string_pretty(res).unwrap(),
+                    tid.replace('/', "_")
+                )
+            })
+        };
+
+        let bg_rm_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_ci_s);
+        let tid_8030 = format!("{}/task-8030", sess);
+        let pre_bg = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": bg_rm_cmd }, "id": "call-bg-rm" }
+        });
+        crate::cwg_mark::record_pre_tool_use(&pre_bg);
+        let post_bg = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": bg_rm_cmd }, "id": "call-bg-rm" },
+            "response": format!("Tool is running as a background task with task id: {}", tid_8030)
+        });
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&post_bg), 0);
+
+        // Simulate background task deleting the worktree directory (including exact anom-82399eef partial-delete metadata failure with `clean_worktree: true`).
+        let rm_res = crate::worktree_guard::safe_remove_worktree(&wt_ci_s, &repo_s, true);
+        assert_eq!(rm_res["ok"], json!(true), "{}", rm_res);
+        assert_eq!(rm_res["clean_worktree"], json!(true), "{}", rm_res);
+        assert!(!wt_ci.exists());
+
+        let m_pre_stop = cwg_common::read_marker_with_pending(sess).unwrap();
+        // Without `SYSTEM_MESSAGE` completion proof, Stop MUST fail closed (never trust mere directory absence).
+        let caught_no_sys = catch_up_unmeasured_changes_with_ctx(&m_pre_stop, Some(edit_ts + 85.0), Some(&[]), None);
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_no_sys),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "backgrounded worktree removal without SYSTEM_MESSAGE completion proof must fail closed"
+        );
+
+        // With `SYSTEM_MESSAGE` completion proof — even 30 minutes (> 600s) later (Finding #4) and with `git_worktree_remove_failed:` partial delete — Stop reconciles cleanly!
+        let mut rm_partial_res = rm_res.clone();
+        rm_partial_res["ok"] = json!(false);
+        rm_partial_res["error"] = json!("git_worktree_remove_failed:error: failed to delete '.git/worktrees/ci-pin-node-image-677': Invalid argument");
+        let bg_steps = vec![bg_sys_step(&tid_8030, &rm_partial_res)];
+        let caught_bg = catch_up_unmeasured_changes_with_ctx(
+            &m_pre_stop,
+            Some(edit_ts + 1800.0),
+            Some(&bg_steps),
+            None,
+        );
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_bg),
+            Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE),
+            "backgrounded clean worktree-guard remove must reconcile cleanly even >10 min later once SYSTEM_MESSAGE proves clean removal"
+        );
+        assert!(
+            (val_to_f64(caught_bg.get("last_durable_ts")) - edit_ts).abs() <= TS_EPS,
+            "clean worktree removal must NOT bump last_durable_ts ({} vs {})",
+            val_to_f64(caught_bg.get("last_durable_ts")),
+            edit_ts
+        );
+        assert!(
+            is_review_fresh(&rev_after_edit, &caught_bg),
+            "post-edit Codex APPROVED must stay fresh after clean worktree removal"
+        );
+        // Critical Bug 1 check: `review_git_root` MUST remain `daily-gitlab-537` and NEVER collapse into `wa-tg-tun-new`.
+        let cctx_after = cwg_common::resolve_candidate_context(&caught_bg, false);
+        assert_eq!(
+            val_to_str(cctx_after.get("review_git_root")),
+            wt_537_s,
+            "deleting nested HIGH worktree must NOT flip review_git_root to enclosing parent repo"
+        );
+        // Also verify `candidate_restored_to_clean_head` still fails closed for a deleted nested worktree (cannot falsely claim undo-clean via parent repo).
+        let (restored_ok, _) = candidate_restored_to_clean_head(&caught_bg);
+        assert!(!restored_ok, "deleted nested worktree path must NOT be misattributed to parent repo as restored");
+
+        // 2b. Historical fingerprint collision check: review launched BEFORE `edit_ts` must STILL be rejected by `clean_worktree_remove` lower bound even if post-removal `fp` collided with an older mark!
+        let post_rm_fp = cwg_common::last_mark_fp(&caught_bg).unwrap().to_string();
+        let mut m_hist_coll = caught_bg.clone();
+        m_hist_coll["content_marks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "ts": edit_ts - 40.0, "fp": post_rm_fp, "cause": "edit_file" }));
+        let rev_stale = json!({ "launch_ts": edit_ts - 10.0 });
+        assert!(
+            !is_review_fresh(&rev_stale, &m_hist_coll),
+            "historical fp collision before edit_ts must NOT bypass clean_worktree_remove lower bound"
+        );
+        // Transient mid-deletion `stop_catchup_unmeasured_edit` also recovers cleanly on next Stop once `SYSTEM_MESSAGE` arrives.
+        let mut m_transient = m_pre_stop.clone();
+        m_transient["content_marks"].as_array_mut().unwrap().push(json!({
+            "ts": edit_ts + 70.0,
+            "fp": "transient-mid-delete",
+            "cause": cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT,
+        }));
+        m_transient["last_durable_ts"] = json!(edit_ts + 70.0);
+        let caught_rec = catch_up_unmeasured_changes_with_ctx(
+            &m_transient,
+            Some(edit_ts + 1850.0),
+            Some(&bg_steps),
+            None,
+        );
+        assert_eq!(cwg_common::last_mark_cause(&caught_rec), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        assert!((val_to_f64(caught_rec.get("last_durable_ts")) - edit_ts).abs() <= TS_EPS);
+
+        // Persist reconciled marker to test synchronous removal next.
+        rio::write_json(&cwg_common::marker_path(sess), &caught_bg).unwrap();
+
+        // 3. Positive: synchronous `carbon-stack worktree-guard remove` reconciles immediately inside `PostToolUse` when CLI JSON proves `clean_worktree: true` + `head == wt_head`.
+        let p_sync_yml = rio::normalize_path(&wt_sync.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_sync_yml, "variables:\n  CI_NODE_IMAGE: sync\n").unwrap();
+        edit_tool(&wt_sync_s, &p_sync_yml, "call-e-sync");
+        run_g(&wt_sync, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_sync, &["commit", "-m", "sync commit"]);
+        let m_before_sync = cwg_common::read_marker_with_pending(sess).unwrap();
+        let sync_edit_ts = val_to_f64(m_before_sync.get("last_durable_ts"));
+        let sync_cmd = format!("$null | & \"C:\\bin\\carbon-stack.exe\" worktree-guard remove --worktree \"{}\"", wt_sync_s);
+        let pre_sync = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": sync_cmd }, "id": "call-sync-rm" }
+        });
+        crate::cwg_mark::record_pre_tool_use(&pre_sync);
+        let rm_sync = crate::worktree_guard::safe_remove_worktree(&wt_sync_s, &repo_s, true);
+        assert_eq!(rm_sync["ok"], json!(true), "{}", rm_sync);
+        let post_sync = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": sync_cmd }, "id": "call-sync-rm" },
+            "response": fmt_sync_resp(&rm_sync)
+        });
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&post_sync), 0);
+        let m_after_sync = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(cwg_common::last_mark_cause(&m_after_sync), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        assert!((val_to_f64(m_after_sync.get("last_durable_ts")) - sync_edit_ts).abs() <= TS_EPS);
+        assert!(m_after_sync.get("pending_clean_wt_removals").is_none());
+
+        // 3b. Finding #3 (Two parallel synchronous removals `wt_par1` & `wt_par2`): both deleted before Call 1's PostToolUse -> Call 1 persists `confirmed`, Call 2 reconciles BOTH atomically!
+        let wt_par1 = repo.join("codex-worktrees").join("par-sync-1");
+        let wt_par2 = repo.join("codex-worktrees").join("par-sync-2");
+        run_g(&repo, &["worktree", "add", "-b", "ci/par-1", &wt_par1.to_string_lossy()]);
+        run_g(&repo, &["worktree", "add", "-b", "ci/par-2", &wt_par2.to_string_lossy()]);
+        let wt_par1_s = rio::normalize_path(&wt_par1.to_string_lossy());
+        let wt_par2_s = rio::normalize_path(&wt_par2.to_string_lossy());
+        let p_par1 = rio::normalize_path(&wt_par1.join(".gitlab-ci.yml").to_string_lossy());
+        let p_par2 = rio::normalize_path(&wt_par2.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_par1, "variables:\n  CI_NODE_IMAGE: par1\n").unwrap();
+        edit_tool(&wt_par1_s, &p_par1, "call-e-par1");
+        run_g(&wt_par1, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_par1, &["commit", "-m", "par1 commit"]);
+        fs::write(&p_par2, "variables:\n  CI_NODE_IMAGE: par2\n").unwrap();
+        edit_tool(&wt_par2_s, &p_par2, "call-e-par2");
+        run_g(&wt_par2, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_par2, &["commit", "-m", "par2 commit"]);
+        let m_before_par = cwg_common::read_marker_with_pending(sess).unwrap();
+        let par_edit_ts = val_to_f64(m_before_par.get("last_durable_ts"));
+        let par1_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_par1_s);
+        let par2_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_par2_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": par1_cmd }, "id": "call-par1-rm" }
+        }));
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": par2_cmd }, "id": "call-par2-rm" }
+        }));
+        let rm_par1 = crate::worktree_guard::safe_remove_worktree(&wt_par1_s, &repo_s, true);
+        let rm_par2 = crate::worktree_guard::safe_remove_worktree(&wt_par2_s, &repo_s, true);
+        assert_eq!(rm_par1["ok"], json!(true));
+        assert_eq!(rm_par2["ok"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": par1_cmd }, "id": "call-par1-rm" },
+            "response": fmt_sync_resp(&rm_par1)
+        })), 0);
+        let m_mid_par = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_mid_par
+                .get("pending_clean_wt_removals")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|e| {
+                    e.get("call_id").and_then(Value::as_str) == Some("id_call-par1-rm")
+                        && e.get("state").and_then(Value::as_str) == Some(cwg_common::PENDING_WT_STATE_CONFIRMED)
+                })),
+            "Call 1 PostToolUse must persist confirmed state while parallel Call 2 PostToolUse is still pending"
+        );
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": par2_cmd }, "id": "call-par2-rm" },
+            "response": fmt_sync_resp(&rm_par2)
+        })), 0);
+        let m_after_par = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(cwg_common::last_mark_cause(&m_after_par), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        assert!((val_to_f64(m_after_par.get("last_durable_ts")) - par_edit_ts).abs() <= TS_EPS);
+        assert!(m_after_par.get("pending_clean_wt_removals").is_none());
+
+        // 3c. Finding #1 (Dirty TOCTOU & HEAD-move TOCTOU between PreToolUse and worktree-guard remove): MUST fail closed!
+        let wt_toctou = repo.join("codex-worktrees").join("toctou-dirty-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/toctou-dirty", &wt_toctou.to_string_lossy()]);
+        let wt_toctou_s = rio::normalize_path(&wt_toctou.to_string_lossy());
+        let p_toctou = rio::normalize_path(&wt_toctou.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_toctou, "variables:\n  CI_NODE_IMAGE: toctou-clean\n").unwrap();
+        edit_tool(&wt_toctou_s, &p_toctou, "call-e-toctou");
+        run_g(&wt_toctou, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_toctou, &["commit", "-m", "clean before pre"]);
+        let m_before_toctou = cwg_common::read_marker_with_pending(sess).unwrap();
+        let toctou_edit_ts = val_to_f64(m_before_toctou.get("last_durable_ts"));
+        let toctou_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_toctou_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": toctou_cmd }, "id": "call-toctou-rm" }
+        }));
+        // Dirty TOCTOU mutation AFTER clean PreToolUse and BEFORE worktree-guard remove executes!
+        fs::write(&p_toctou, "variables:\n  CI_NODE_IMAGE: dirty-after-pre\n").unwrap();
+        let rm_toctou = crate::worktree_guard::safe_remove_worktree(&wt_toctou_s, &repo_s, true);
+        assert_eq!(rm_toctou["ok"], json!(true), "{}", rm_toctou);
+        assert_eq!(rm_toctou["clean_worktree"], json!(false), "{}", rm_toctou);
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": toctou_cmd }, "id": "call-toctou-rm" },
+            "response": fmt_sync_resp(&rm_toctou)
+        })), 0);
+        let m_after_toctou = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_after_toctou.get("pending_clean_wt_removals").is_none(),
+            "dirty TOCTOU removal must immediately drop pending entry"
+        );
+        let caught_toctou = catch_up_unmeasured_changes_at(&m_after_toctou, Some(toctou_edit_ts + 30.0));
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_toctou),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "dirty TOCTOU worktree removal must NOT reconcile as clean"
+        );
+        assert!(val_to_f64(caught_toctou.get("last_durable_ts")) >= toctou_edit_ts + 30.0 - TS_EPS);
+
+        // HEAD-move TOCTOU: clean commit made AFTER PreToolUse and BEFORE worktree-guard remove -> CLI `head` != `wt_head` -> MUST fail closed!
+        let wt_hdrift = repo.join("codex-worktrees").join("toctou-head-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/toctou-head", &wt_hdrift.to_string_lossy()]);
+        let wt_hdrift_s = rio::normalize_path(&wt_hdrift.to_string_lossy());
+        let p_hdrift = rio::normalize_path(&wt_hdrift.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_hdrift, "variables:\n  CI_NODE_IMAGE: hdrift-1\n").unwrap();
+        edit_tool(&wt_hdrift_s, &p_hdrift, "call-e-hdrift");
+        run_g(&wt_hdrift, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_hdrift, &["commit", "-m", "hdrift v1"]);
+        let hdrift_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_hdrift_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": hdrift_cmd }, "id": "call-hdrift-rm" }
+        }));
+        fs::write(&p_hdrift, "variables:\n  CI_NODE_IMAGE: hdrift-2-after-pre\n").unwrap();
+        run_g(&wt_hdrift, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_hdrift, &["commit", "-m", "hdrift v2 after pre"]);
+        let rm_hdrift = crate::worktree_guard::safe_remove_worktree(&wt_hdrift_s, &repo_s, true);
+        assert_eq!(rm_hdrift["clean_worktree"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": hdrift_cmd }, "id": "call-hdrift-rm" },
+            "response": fmt_sync_resp(&rm_hdrift)
+        })), 0);
+        let m_after_hdrift = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(m_after_hdrift.get("pending_clean_wt_removals").is_none());
+        let hdrift_ts = val_to_f64(m_after_hdrift.get("last_durable_ts"));
+        let caught_hdrift = catch_up_unmeasured_changes_at(&m_after_hdrift, Some(hdrift_ts + 30.0));
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_hdrift),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "HEAD-move TOCTOU between PreToolUse and removal must fail closed"
+        );
+
+        // 4. Negative 1: DIRTY worktree (uncommitted edit) MUST NOT record a clean removal -> removal bumps `last_durable_ts`.
+        let p_dirty_yml = rio::normalize_path(&wt_dirty.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_dirty_yml, "variables:\n  CI_NODE_IMAGE: dirty-uncommitted\n").unwrap();
+        edit_tool(&wt_dirty_s, &p_dirty_yml, "call-e-dirty");
+        let m_before_dirty = cwg_common::read_marker_with_pending(sess).unwrap();
+        let dirty_edit_ts = val_to_f64(m_before_dirty.get("last_durable_ts"));
+        let dirty_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_dirty_s);
+        let pre_dirty = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": dirty_cmd }, "id": "call-dirty-rm" }
+        });
+        crate::cwg_mark::record_pre_tool_use(&pre_dirty);
+        let m_after_pre_dirty = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_after_pre_dirty.get("pending_clean_wt_removals").is_none(),
+            "dirty worktree must NOT be recorded as clean removal"
+        );
+        assert_eq!(crate::worktree_guard::safe_remove_worktree(&wt_dirty_s, &repo_s, true)["ok"], json!(true));
+        let caught_dirty = catch_up_unmeasured_changes_at(&m_after_pre_dirty, Some(dirty_edit_ts + 50.0));
+        assert_eq!(cwg_common::last_mark_cause(&caught_dirty), Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT));
+        assert!(val_to_f64(caught_dirty.get("last_durable_ts")) >= dirty_edit_ts + 50.0 - TS_EPS);
+
+        // 5. Negative 2: Denied `PreToolUse` (never confirmed by `PostToolUse`) + external deletion MUST fail closed; AND sync failure leaving worktree intact clears `"pre"`.
+        let p_den_yml = rio::normalize_path(&wt_denied.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_den_yml, "variables:\n  CI_NODE_IMAGE: denied-test\n").unwrap();
+        edit_tool(&wt_denied_s, &p_den_yml, "call-e-denied");
+        run_g(&wt_denied, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_denied, &["commit", "-m", "clean denied wt"]);
+        let m_before_den = cwg_common::read_marker_with_pending(sess).unwrap();
+        let den_edit_ts = val_to_f64(m_before_den.get("last_durable_ts"));
+        let den_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_denied_s);
+        let pre_den = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": den_cmd }, "id": "call-den-rm" }
+        });
+        crate::cwg_mark::record_pre_tool_use(&pre_den);
+        let m_pre_only = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_pre_only
+                .get("pending_clean_wt_removals")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|e| {
+                    e.get("call_id").and_then(Value::as_str) == Some("id_call-den-rm")
+                        && e.get("state").and_then(Value::as_str) == Some(cwg_common::PENDING_WT_STATE_PRE)
+                })),
+            "PreToolUse must record id_call-den-rm in state=pre"
+        );
+        // Simulate sync failure leaving worktree on disk -> PostToolUse clears `"pre"` immediately.
+        let post_sync_fail = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": den_cmd }, "id": "call-den-rm" },
+            "error": "failed"
+        });
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&post_sync_fail), 0);
+        let m_cleared = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(m_cleared.get("pending_clean_wt_removals").is_none(), "sync failure leaving worktree intact must clear pending entry");
+
+        // Re-record `"pre"` without PostToolUse, verify `"pre"` is persisted, then delete worktree externally -> Stop MUST NOT honor unconfirmed `"pre"` entry.
+        crate::cwg_mark::record_pre_tool_use(&pre_den);
+        let m_unconfirmed = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_unconfirmed
+                .get("pending_clean_wt_removals")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|e| {
+                    e.get("call_id").and_then(Value::as_str) == Some("id_call-den-rm")
+                        && e.get("state").and_then(Value::as_str) == Some(cwg_common::PENDING_WT_STATE_PRE)
+                })),
+            "unconfirmed PreToolUse must actually persist state=pre before exercising Stop guard"
+        );
+        assert_eq!(crate::worktree_guard::safe_remove_worktree(&wt_denied_s, &repo_s, true)["ok"], json!(true));
+        let caught_unconf = catch_up_unmeasured_changes_at(&m_unconfirmed, Some(den_edit_ts + 40.0));
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_unconf),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "unconfirmed PreToolUse entry without PostToolUse must fail closed"
+        );
+
+        // 6. Negative 3: Tampering with another worktree's file during `bg_launched` removal MUST fail closed (`root_fps` mismatch) even with valid `SYSTEM_MESSAGE` completion!
+        let wt_tamper = repo.join("codex-worktrees").join("tamper-rm-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/tamper-rm", &wt_tamper.to_string_lossy()]);
+        let wt_tamper_s = rio::normalize_path(&wt_tamper.to_string_lossy());
+        let p_tamp_yml = rio::normalize_path(&wt_tamper.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_tamp_yml, "variables:\n  CI_NODE_IMAGE: tamper-base\n").unwrap();
+        edit_tool(&wt_tamper_s, &p_tamp_yml, "call-e-tamp");
+        run_g(&wt_tamper, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_tamper, &["commit", "-m", "clean tamper wt"]);
+        let m_before_tamp = cwg_common::read_marker_with_pending(sess).unwrap();
+        let tamp_edit_ts = val_to_f64(m_before_tamp.get("last_durable_ts"));
+        let tamp_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_tamper_s);
+        let tid_9001 = format!("{}/task-9001", sess);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": tamp_cmd }, "id": "call-tamp-rm" }
+        }));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": tamp_cmd }, "id": "call-tamp-rm" },
+            "response": format!("Tool is running as a background task with task id: {}", tid_9001)
+        })), 0);
+        // Tamper with `daily-gitlab-537-scheduling/backend/src/worker.ts` OUTSIDE `wt_tamper` before removing `wt_tamper`.
+        fs::write(&p_sched_worker, "export const worker = 999;\n").unwrap();
+        let rm_tamp = crate::worktree_guard::safe_remove_worktree(&wt_tamper_s, &repo_s, true);
+        assert_eq!(rm_tamp["ok"], json!(true));
+        let m_tamp_pre_stop = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert!(
+            m_tamp_pre_stop
+                .get("pending_clean_wt_removals")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|e| {
+                    e.get("call_id").and_then(Value::as_str) == Some("id_call-tamp-rm")
+                        && e.get("state").and_then(Value::as_str) == Some(cwg_common::PENDING_WT_STATE_BG_LAUNCHED)
+                })),
+            "id_call-tamp-rm must be promoted to state=bg_launched so root_fps mismatch guard is genuinely exercised"
+        );
+        let tamp_steps = vec![bg_sys_step(&tid_9001, &rm_tamp)];
+        let caught_tamp = catch_up_unmeasured_changes_with_ctx(
+            &m_tamp_pre_stop,
+            Some(tamp_edit_ts + 45.0),
+            Some(&tamp_steps),
+            None,
+        );
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_tamp),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "tampering with a remaining worktree during bg worktree removal must fail closed"
+        );
+        assert!(val_to_f64(caught_tamp.get("last_durable_ts")) >= tamp_edit_ts + 45.0 - TS_EPS);
+
+        // 7. Finding #2 (Deleted nested worktree `.agents/carbon-gate.json` preserved via `known_root_policies`) + Finding #5 (Pre-upgrade marker removing DIRTY worktree still persists `known_git_roots` + `known_root_policies`):
+        let wt_pol = repo.join("codex-worktrees").join("pol-high-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/pol-high", &wt_pol.to_string_lossy()]);
+        let wt_pol_s = rio::normalize_path(&wt_pol.to_string_lossy());
+        fs::create_dir_all(wt_pol.join(".agents")).unwrap();
+        fs::write(
+            wt_pol.join(".agents/carbon-gate.json"),
+            r#"{"high_risk_globs":["backend/src/worker.ts"]}"#,
+        )
+        .unwrap();
+        run_g(&wt_pol, &["add", ".agents/carbon-gate.json"]);
+        run_g(&wt_pol, &["commit", "-m", "add local worktree gate policy"]);
+
+        let sess_pol = "sess-anom-82399eef-policy";
+        let edit_pol = |cwd: &str, abs_path: &str, call_id: &str| {
+            let p = json!({
+                "conversationId": sess_pol,
+                "cwd": cwd,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": abs_path, "Target": "a", "Replacement": "b" },
+                    "id": call_id
+                },
+                "response": "OK"
+            });
+            assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&p), 0);
+        };
+        edit_pol(&wt_537_s, &p_537_worker, "call-p1");
+        edit_pol(&repo_s, &p_main_auth, "call-p2");
+        let p_pol_worker = rio::normalize_path(&wt_pol.join("backend/src/worker.ts").to_string_lossy());
+        fs::write(&p_pol_worker, "export const worker = 42;\n").unwrap();
+        edit_pol(&wt_pol_s, &p_pol_worker, "call-p3");
+        run_g(&wt_pol, &["add", "backend/src/worker.ts"]);
+        run_g(&wt_pol, &["commit", "-m", "edit policy-HIGH worker.ts"]);
+
+        let m_pol_before = cwg_common::read_marker_with_pending(sess_pol).unwrap();
+        let cctx_pol_before = cwg_common::resolve_candidate_context(&m_pol_before, false);
+        assert_eq!(
+            val_to_str(cctx_pol_before.get("review_git_root")),
+            wt_537_s,
+            "wt_pol/backend/src/worker.ts is HIGH via local .agents/carbon-gate.json -> 2 HIGH roots -> review_git_root == wt_537"
+        );
+        let pol_rm_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_pol_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess_pol, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": pol_rm_cmd }, "id": "call-pol-rm" }
+        }));
+        let rm_pol = crate::worktree_guard::safe_remove_worktree(&wt_pol_s, &repo_s, true);
+        assert_eq!(rm_pol["ok"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess_pol, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": pol_rm_cmd }, "id": "call-pol-rm" },
+            "response": fmt_sync_resp(&rm_pol)
+        })), 0);
+        let m_pol_after = cwg_common::read_marker_with_pending(sess_pol).unwrap();
+        assert_eq!(cwg_common::last_mark_cause(&m_pol_after), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        let cctx_pol_after = cwg_common::resolve_candidate_context(&m_pol_after, false);
+        assert_eq!(
+            val_to_str(cctx_pol_after.get("review_git_root")),
+            wt_537_s,
+            "deleting nested worktree with local .agents/carbon-gate.json must keep its HIGH classification via known_root_policies and NOT flip review_git_root to parent repo"
+        );
+
+        // Finding #5: Pre-upgrade marker WITHOUT `known_git_roots` or `known_root_policies` removing a DIRTY nested worktree with local `.agents/carbon-gate.json` MUST still persist both metadata fields in `PreToolUse`!
+        let wt_leg = repo.join("codex-worktrees").join("legacy-dirty-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/legacy-dirty", &wt_leg.to_string_lossy()]);
+        let wt_leg_s = rio::normalize_path(&wt_leg.to_string_lossy());
+        fs::create_dir_all(wt_leg.join(".agents")).unwrap();
+        fs::write(
+            wt_leg.join(".agents/carbon-gate.json"),
+            r#"{"high_risk_globs":["backend/src/worker.ts"]}"#,
+        )
+        .unwrap();
+        let p_leg_worker = rio::normalize_path(&wt_leg.join("backend/src/worker.ts").to_string_lossy());
+        fs::write(&p_leg_worker, "export const worker = 777;\n").unwrap(); // dirty uncommitted!
+        let sess_leg = "sess-anom-82399eef-legacy";
+        let leg_paths = vec![p_537_worker.clone(), p_main_auth.clone(), p_leg_worker.clone()];
+        let leg_fp = cwg_common::content_fingerprint(&leg_paths, cwg_common::MAX_FINGERPRINT_FILE_BYTES);
+        let legacy_marker = json!({
+            "session": sess_leg,
+            "cwd": wt_537_s,
+            "git_root": wt_537_s,
+            "work_class": cwg_common::WORK_PERSISTENT,
+            "paths": leg_paths,
+            "first_ts": 5000.0,
+            "last_ts": 5010.0,
+            "last_durable_ts": 5010.0,
+            "current_diff_hash": leg_fp,
+            "content_marks": [{ "ts": 5010.0, "fp": leg_fp, "cause": "edit_file:worker.ts" }]
+        });
+        rio::write_json(&cwg_common::marker_path(sess_leg), &legacy_marker).unwrap();
+        let leg_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_leg_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess_leg, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": leg_cmd }, "id": "call-leg-rm" }
+        }));
+        let m_leg_pre = cwg_common::read_marker_with_pending(sess_leg).unwrap();
+        assert!(
+            m_leg_pre.get("pending_clean_wt_removals").is_none(),
+            "dirty legacy worktree must NOT be queued as clean removal"
+        );
+        assert!(
+            cwg_common::known_git_roots_from_marker(&m_leg_pre)
+                .iter()
+                .any(|r| rio::fold_path(r) == rio::fold_path(&wt_leg_s)),
+            "dirty pre-upgrade worktree PreToolUse must still persist known_git_roots"
+        );
+        assert!(
+            m_leg_pre
+                .get("known_root_policies")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key(&rio::fold_path(&wt_leg_s))),
+            "dirty pre-upgrade worktree PreToolUse must still persist known_root_policies"
+        );
+        assert_eq!(crate::worktree_guard::safe_remove_worktree(&wt_leg_s, &repo_s, true)["ok"], json!(true));
+        let cctx_leg_after = cwg_common::resolve_candidate_context(&m_leg_pre, false);
+        assert_eq!(
+            val_to_str(cctx_leg_after.get("review_git_root")),
+            wt_537_s,
+            "pre-upgrade marker must preserve review_git_root after dirty nested worktree deletion"
+        );
+
+        // Finding #3 (Round 2 staggered parallel sync removals): Pre A, Pre B -> A deletes & Post A reconciles while B is still on disk in `pre` -> B stays queued with updated `pre_fp`/`root_fps` -> B deletes & Post B reconciles cleanly!
+        let wt_stag_a = repo.join("codex-worktrees").join("stag-sync-a");
+        let wt_stag_b = repo.join("codex-worktrees").join("stag-sync-b");
+        run_g(&repo, &["worktree", "add", "-b", "ci/stag-a", &wt_stag_a.to_string_lossy()]);
+        run_g(&repo, &["worktree", "add", "-b", "ci/stag-b", &wt_stag_b.to_string_lossy()]);
+        let wt_stag_a_s = rio::normalize_path(&wt_stag_a.to_string_lossy());
+        let wt_stag_b_s = rio::normalize_path(&wt_stag_b.to_string_lossy());
+        let p_stag_a = rio::normalize_path(&wt_stag_a.join(".gitlab-ci.yml").to_string_lossy());
+        let p_stag_b = rio::normalize_path(&wt_stag_b.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_stag_a, "variables:\n  CI_NODE_IMAGE: stag-a\n").unwrap();
+        edit_tool(&wt_stag_a_s, &p_stag_a, "call-e-staga");
+        run_g(&wt_stag_a, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_stag_a, &["commit", "-m", "stag a commit"]);
+        fs::write(&p_stag_b, "variables:\n  CI_NODE_IMAGE: stag-b\n").unwrap();
+        edit_tool(&wt_stag_b_s, &p_stag_b, "call-e-stagb");
+        run_g(&wt_stag_b, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_stag_b, &["commit", "-m", "stag b commit"]);
+        let stag_edit_ts = val_to_f64(cwg_common::read_marker_with_pending(sess).unwrap().get("last_durable_ts"));
+        let stag_a_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_stag_a_s);
+        let stag_b_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_stag_b_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": stag_a_cmd }, "id": "call-staga-rm" }
+        }));
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": stag_b_cmd }, "id": "call-stagb-rm" }
+        }));
+        // Delete ONLY A while B is still present on disk; Post A reconciles A and preserves B in `state=pre`!
+        let rm_stag_a = crate::worktree_guard::safe_remove_worktree(&wt_stag_a_s, &repo_s, true);
+        assert_eq!(rm_stag_a["ok"], json!(true));
+        assert_eq!(rm_stag_a["worktree_removed"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": stag_a_cmd }, "id": "call-staga-rm" },
+            "response": fmt_sync_resp(&rm_stag_a)
+        })), 0);
+        let m_after_staga = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(cwg_common::last_mark_cause(&m_after_staga), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        assert!(
+            m_after_staga
+                .get("pending_clean_wt_removals")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 1
+                    && a[0].get("call_id").and_then(Value::as_str) == Some("id_call-stagb-rm")
+                    && a[0].get("state").and_then(Value::as_str) == Some(cwg_common::PENDING_WT_STATE_PRE)),
+            "reconciling A while parallel B is still on disk must preserve B in state=pre with advanced pre_fp"
+        );
+        // Now delete B and complete Post B -> reconciles cleanly preserving stag_edit_ts!
+        let rm_stag_b = crate::worktree_guard::safe_remove_worktree(&wt_stag_b_s, &repo_s, true);
+        assert_eq!(rm_stag_b["ok"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": stag_b_cmd }, "id": "call-stagb-rm" },
+            "response": fmt_sync_resp(&rm_stag_b)
+        })), 0);
+        let m_after_stagb = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(cwg_common::last_mark_cause(&m_after_stagb), Some(cwg_common::CAUSE_CLEAN_WORKTREE_REMOVE));
+        assert!((val_to_f64(m_after_stagb.get("last_durable_ts")) - stag_edit_ts).abs() <= TS_EPS);
+        assert!(m_after_stagb.get("pending_clean_wt_removals").is_none());
+
+        // Finding #6 (Round 2 locked/failed bg removal with `worktree_removed: false` followed by later dirty unlock+delete): MUST fail closed on Stop!
+        let wt_lock = repo.join("codex-worktrees").join("locked-bg-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/locked-bg", &wt_lock.to_string_lossy()]);
+        let wt_lock_s = rio::normalize_path(&wt_lock.to_string_lossy());
+        let p_lock_yml = rio::normalize_path(&wt_lock.join(".gitlab-ci.yml").to_string_lossy());
+        fs::write(&p_lock_yml, "variables:\n  CI_NODE_IMAGE: lock-v1\n").unwrap();
+        edit_tool(&wt_lock_s, &p_lock_yml, "call-e-lock");
+        run_g(&wt_lock, &["add", ".gitlab-ci.yml"]);
+        run_g(&wt_lock, &["commit", "-m", "lock v1"]);
+        run_g(&repo, &["worktree", "lock", &wt_lock_s]);
+        let lock_edit_ts = val_to_f64(cwg_common::read_marker_with_pending(sess).unwrap().get("last_durable_ts"));
+        let lock_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_lock_s);
+        let tid_lock = format!("{}/task-lock-1", sess);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": lock_cmd }, "id": "call-lock-rm" }
+        }));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": lock_cmd }, "id": "call-lock-rm" },
+            "response": format!("Tool is running as a background task with task id: {}", tid_lock)
+        })), 0);
+        // Real locked `safe_remove_worktree` fails with `git_worktree_remove_failed:...`, `clean_worktree: true`, `worktree_removed: false`!
+        let rm_lock_fail = crate::worktree_guard::safe_remove_worktree(&wt_lock_s, &repo_s, true);
+        assert_eq!(rm_lock_fail["ok"], json!(false), "{}", rm_lock_fail);
+        assert_eq!(rm_lock_fail["clean_worktree"], json!(true), "{}", rm_lock_fail);
+        assert_eq!(rm_lock_fail["worktree_removed"], json!(false), "{}", rm_lock_fail);
+        assert!(wt_lock.exists());
+        // Later external session edits file, unlocks, and deletes with dirty snapshot!
+        fs::write(&p_lock_yml, "variables:\n  CI_NODE_IMAGE: lock-dirty-after-fail\n").unwrap();
+        run_g(&repo, &["worktree", "unlock", &wt_lock_s]);
+        assert_eq!(crate::worktree_guard::safe_remove_worktree(&wt_lock_s, &repo_s, true)["ok"], json!(true));
+        let m_lock_pre_stop = cwg_common::read_marker_with_pending(sess).unwrap();
+        let lock_steps = vec![bg_sys_step(&tid_lock, &rm_lock_fail)];
+        let caught_lock = catch_up_unmeasured_changes_with_ctx(
+            &m_lock_pre_stop,
+            Some(lock_edit_ts + 40.0),
+            Some(&lock_steps),
+            None,
+        );
+        assert_eq!(
+            cwg_common::last_mark_cause(&caught_lock),
+            Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT),
+            "failed bg removal with worktree_removed=false must NEVER authorize a subsequent external deletion"
+        );
+
+        // Finding #7 (Round 2 deleted local `.agents/carbon-gate.json` before worktree removal): stale policy must be evicted and NEVER resurrect after deletion!
+        let wt_evict = repo.join("codex-worktrees").join("pol-evict-wt");
+        run_g(&repo, &["worktree", "add", "-b", "ci/pol-evict", &wt_evict.to_string_lossy()]);
+        let wt_evict_s = rio::normalize_path(&wt_evict.to_string_lossy());
+        fs::create_dir_all(wt_evict.join(".agents")).unwrap();
+        fs::write(
+            wt_evict.join(".agents/carbon-gate.json"),
+            r#"{"high_risk_globs":["backend/src/worker.ts"]}"#,
+        )
+        .unwrap();
+        run_g(&wt_evict, &["add", ".agents/carbon-gate.json"]);
+        run_g(&wt_evict, &["commit", "-m", "add temporary local policy"]);
+        let sess_evict = "sess-anom-82399eef-evict-pol";
+        let edit_evict = |cwd: &str, abs_path: &str, call_id: &str| {
+            let p = json!({
+                "conversationId": sess_evict, "cwd": cwd,
+                "toolCall": { "name": "edit_file", "args": { "Path": abs_path, "Target": "a", "Replacement": "b" }, "id": call_id },
+                "response": "OK"
+            });
+            assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&p), 0);
+        };
+        edit_evict(&wt_537_s, &p_537_worker, "call-ev1");
+        edit_evict(&repo_s, &p_main_auth, "call-ev2");
+        let p_evict_worker = rio::normalize_path(&wt_evict.join("backend/src/worker.ts").to_string_lossy());
+        fs::write(&p_evict_worker, "export const worker = 55;\n").unwrap();
+        edit_evict(&wt_evict_s, &p_evict_worker, "call-ev3");
+        run_g(&wt_evict, &["add", "backend/src/worker.ts"]);
+        run_g(&wt_evict, &["commit", "-m", "edit worker under local HIGH policy"]);
+        // Verify local policy is snapshotted while it exists (2 HIGH roots -> review_git_root == wt_537).
+        assert_eq!(
+            val_to_str(cwg_common::resolve_candidate_context(&cwg_common::read_marker_with_pending(sess_evict).unwrap(), false).get("review_git_root")),
+            wt_537_s
+        );
+        // Remove local `.agents/carbon-gate.json` in a separate commit BEFORE cleaning up the worktree -> live worktree falls back to default (STANDARD), so only `repo` is HIGH (`review_git_root == repo_s`).
+        run_g(&wt_evict, &["rm", ".agents/carbon-gate.json"]);
+        run_g(&wt_evict, &["commit", "-m", "remove local gate policy"]);
+        assert_eq!(
+            val_to_str(cwg_common::resolve_candidate_context(&cwg_common::read_marker_with_pending(sess_evict).unwrap(), false).get("review_git_root")),
+            repo_s,
+            "live worktree after deleting .agents/carbon-gate.json must drop back to STANDARD (review_git_root == repo)"
+        );
+        let evict_cmd = format!("carbon-stack worktree-guard remove --worktree {}", wt_evict_s);
+        crate::cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess_evict, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": evict_cmd }, "id": "call-evict-rm" }
+        }));
+        let rm_evict = crate::worktree_guard::safe_remove_worktree(&wt_evict_s, &repo_s, true);
+        assert_eq!(rm_evict["ok"], json!(true));
+        assert_eq!(crate::cwg_mark::evaluate_post_tool_use(&json!({
+            "conversationId": sess_evict, "cwd": repo_s,
+            "toolCall": { "name": "run_command", "args": { "CommandLine": evict_cmd }, "id": "call-evict-rm" },
+            "response": fmt_sync_resp(&rm_evict)
+        })), 0);
+        let m_evict_after = cwg_common::read_marker_with_pending(sess_evict).unwrap();
+        assert!(
+            m_evict_after.get("known_root_policies").is_none(),
+            "stale deleted local policy must be evicted from known_root_policies before worktree deletion"
+        );
+        assert_eq!(
+            val_to_str(cwg_common::resolve_candidate_context(&m_evict_after, false).get("review_git_root")),
+            repo_s,
+            "deleted local policy must NOT resurrect after worktree deletion"
+        );
+    }
+
+    #[test]
+    fn test_anom_82399eef_standalone_remove_parser_and_ttl_pruning() {
+        let base = "C:/repo";
+        assert_eq!(
+            crate::cwg_mark::parse_standalone_worktree_guard_remove_target(
+                "carbon-stack worktree-guard remove --worktree codex-worktrees/wt-1",
+                base
+            ),
+            Some("c:/repo/codex-worktrees/wt-1".to_string())
+        );
+        assert_eq!(
+            crate::cwg_mark::parse_standalone_worktree_guard_remove_target(
+                "$null | & \"C:\\bin\\carbon-stack.exe\" worktree-guard remove --repo \"C:\\repo\" --worktree=\"C:\\repo\\wt & 2\" --no-snapshot",
+                base
+            ),
+            Some("c:/repo/wt & 2".to_string())
+        );
+        for bad in [
+            "echo x > a.txt; carbon-stack worktree-guard remove --worktree C:/repo/wt",
+            "carbon-stack worktree-guard remove --worktree C:/repo/wt;",
+            "carbon-stack worktree-guard remove --worktree C:/repo/wt > out.txt",
+            "carbon-stack worktree-guard remove --worktree \"$env:WT\"",
+            "carbon-stack worktree-guard remove --worktree C:/repo/wt --unknown",
+            "carbon-stack worktree-guard remove --worktree",
+        ] {
+            assert!(
+                crate::cwg_mark::parse_standalone_worktree_guard_remove_target(bad, base).is_none(),
+                "expected standalone parser to reject: {}",
+                bad
+            );
+        }
+
+        // Verify `cli_output_proves_clean_wt_removal` positive & negative matrix.
+        let wt_ex = "c:/repo/codex-worktrees/wt-1";
+        let head_ok = "0123456789abcdef0123456789abcdef01234567";
+        let head_other = "fedcba9876543210fedcba9876543210fedcba98";
+        let ok_clean = json!({
+            "ok": true, "worktree": wt_ex, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null
+        }).to_string();
+        let ok_ref_snap = json!({
+            "ok": true, "worktree": wt_ex, "clean_worktree": true, "head": head_ok,
+            "snapshot": { "branch": "wip/wt-1", "mode": "ref", "files": 0, "ahead": 1, "head": head_ok }
+        }).to_string();
+        let ok_partial = json!({
+            "ok": false, "error": "git_worktree_remove_failed:Invalid argument",
+            "worktree": wt_ex, "worktree_removed": true, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null
+        }).to_string();
+        assert!(cwg_common::cli_output_proves_clean_wt_removal(&ok_clean, wt_ex, head_ok));
+        assert!(cwg_common::cli_output_proves_clean_wt_removal(&ok_ref_snap, wt_ex, head_ok));
+        assert!(cwg_common::cli_output_proves_clean_wt_removal(&ok_partial, wt_ex, head_ok));
+        for bad_json in [
+            json!({ "ok": true, "worktree": wt_ex, "clean_worktree": false, "head": head_ok, "snapshot": Value::Null }),
+            json!({ "ok": true, "worktree": wt_ex, "worktree_removed": false, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null }),
+            json!({ "ok": false, "error": "git_worktree_remove_failed:locked", "worktree": wt_ex, "worktree_removed": false, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null }),
+            json!({ "ok": false, "error": "git_worktree_remove_failed:locked", "worktree": wt_ex, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null }),
+            json!({ "ok": true, "worktree": wt_ex, "clean_worktree": true, "head": head_other, "snapshot": Value::Null }),
+            json!({ "ok": true, "worktree": wt_ex, "clean_worktree": true, "head": head_ok, "already_absent": true }),
+            json!({ "ok": true, "worktree": "c:/repo/other", "clean_worktree": true, "head": head_ok, "snapshot": Value::Null }),
+            json!({ "ok": true, "worktree": wt_ex, "clean_worktree": true, "head": head_ok, "snapshot": { "ok": true, "clean": false, "commit": head_other } }),
+            json!({ "ok": false, "error": "worktree_dirty_refused", "worktree": wt_ex, "clean_worktree": true, "head": head_ok }),
+            json!({ "ok": true }),
+        ] {
+            assert!(
+                !cwg_common::cli_output_proves_clean_wt_removal(&bad_json.to_string(), wt_ex, head_ok),
+                "cli_output_proves_clean_wt_removal must reject: {}",
+                bad_json
+            );
+        }
+
+        // Verify TTL pruning & promotion for `confirmed`, `bg_launched` (clean completed / dirty completed / cancelled / still running), and `pre`.
+        let td = TempEnvDir::new("anom-82399eef-ttl");
+        let existing_wt = td.path.join("still-here");
+        fs::create_dir_all(&existing_wt).unwrap();
+        let absent_clean_wt = td.path.join("gone-clean");
+        let absent_dirty_wt = td.path.join("gone-dirty");
+        let absent_cancel_wt = td.path.join("gone-cancel");
+        let absent_clean_s = rio::normalize_path(&absent_clean_wt.to_string_lossy());
+        let absent_dirty_s = rio::normalize_path(&absent_dirty_wt.to_string_lossy());
+        let absent_cancel_s = rio::normalize_path(&absent_cancel_wt.to_string_lossy());
+        let t0 = 10_000.0;
+        let mk_sys = |tid: &str, body: &str| -> Value {
+            json!({
+                "type": "SYSTEM_MESSAGE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T01:16:22Z sender={} content=Task id \"{}\" {}\n</SYSTEM_MESSAGE>", tid, tid, body)
+            })
+        };
+        let clean_body = format!(
+            "finished with result:\nCommand exited with code 0.\n\nCommand output:\n{}",
+            json!({ "ok": true, "worktree": absent_clean_s, "clean_worktree": true, "head": head_ok, "snapshot": Value::Null })
+        );
+        let dirty_body = format!(
+            "finished with result:\nCommand exited with code 0.\n\nCommand output:\n{}",
+            json!({ "ok": true, "worktree": absent_dirty_s, "clean_worktree": false, "head": head_ok, "snapshot": { "clean": false } })
+        );
+        let steps = vec![
+            mk_sys("s/task-clean", &clean_body),
+            mk_sys("s/task-dirty", &dirty_body),
+            mk_sys("s/task-cancel", "was cancelled"),
+        ];
+        let marker = json!({
+            "session": "s",
+            "pending_clean_wt_removals": [
+                { "call_id": "pre-old", "worktree": existing_wt.to_string_lossy(), "state": cwg_common::PENDING_WT_STATE_PRE, "ts": t0 },
+                { "call_id": "conf-old", "worktree": absent_clean_s, "wt_head": head_ok, "state": cwg_common::PENDING_WT_STATE_CONFIRMED, "ts": t0 },
+                { "call_id": "bg-running", "worktree": existing_wt.to_string_lossy(), "wt_head": head_ok, "task_id": "s/task-run", "state": cwg_common::PENDING_WT_STATE_BG_LAUNCHED, "ts": t0 },
+                { "call_id": "bg-clean", "worktree": absent_clean_s, "wt_head": head_ok, "task_id": "s/task-clean", "state": cwg_common::PENDING_WT_STATE_BG_LAUNCHED, "ts": t0 },
+                { "call_id": "bg-dirty", "worktree": absent_dirty_s, "wt_head": head_ok, "task_id": "s/task-dirty", "state": cwg_common::PENDING_WT_STATE_BG_LAUNCHED, "ts": t0 },
+                { "call_id": "bg-cancel", "worktree": absent_cancel_s, "wt_head": head_ok, "task_id": "s/task-cancel", "state": cwg_common::PENDING_WT_STATE_BG_LAUNCHED, "ts": t0 },
+            ]
+        });
+        // At t0 + 10.0: dirty & cancelled bg tasks pruned immediately, clean bg promoted to confirmed, running & pre retained.
+        let p_early = cwg_common::prune_stale_pending_clean_wt_removals_with_ctx(&marker, t0 + 10.0, Some(&steps), None).unwrap();
+        let early_pairs: Vec<(&str, &str)> = p_early["pending_clean_wt_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (
+                v.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                v.get("state").and_then(Value::as_str).unwrap_or(""),
+            ))
+            .collect();
+        assert_eq!(
+            early_pairs,
+            vec![
+                ("pre-old", cwg_common::PENDING_WT_STATE_PRE),
+                ("conf-old", cwg_common::PENDING_WT_STATE_CONFIRMED),
+                ("bg-running", cwg_common::PENDING_WT_STATE_BG_LAUNCHED),
+                ("bg-clean", cwg_common::PENDING_WT_STATE_CONFIRMED),
+            ]
+        );
+        // At t0 + 3600.0 (1 hour later!): `pre-old` and `bg-running` pruned by 120s TTL, while `conf-old` AND promoted `bg-clean` stay retained indefinitely!
+        let p_late = cwg_common::prune_stale_pending_clean_wt_removals_with_ctx(&p_early, t0 + 3600.0, Some(&steps), None).unwrap();
+        let late_ids: Vec<&str> = p_late["pending_clean_wt_removals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("call_id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(late_ids, vec!["conf-old", "bg-clean"]);
     }
 }

@@ -3026,12 +3026,771 @@ pub fn last_mark_fp(marker: &Value) -> Option<&str> {
 }
 
 pub const CAUSE_CLEAN_REMOTE_MERGE_SYNC: &str = "clean_remote_merge_sync";
+pub const CAUSE_CLEAN_WORKTREE_REMOVE: &str = "clean_worktree_remove";
 pub const CAUSE_STOP_CATCHUP_UNMEASURED_EDIT: &str = "stop_catchup_unmeasured_edit";
+pub const PENDING_WT_STATE_PRE: &str = "pre";
+pub const PENDING_WT_STATE_BG_LAUNCHED: &str = "bg_launched";
+pub const PENDING_WT_STATE_CONFIRMED: &str = "confirmed";
+pub const CLEAN_WT_REMOVE_TTL_SECS: f64 = 120.0;
+
+pub fn is_clean_reconcile_cause(cause: Option<&str>) -> bool {
+    matches!(
+        cause,
+        Some(CAUSE_CLEAN_REMOTE_MERGE_SYNC | CAUSE_CLEAN_WORKTREE_REMOVE)
+    )
+}
 
 pub fn clear_clean_head_fields(obj: &mut Map<String, Value>) {
     obj.remove("clean_head");
     obj.remove("clean_head_fp");
     obj.remove("clean_head_ts");
+}
+
+pub fn clear_pending_clean_wt_removals(obj: &mut Map<String, Value>) {
+    obj.remove("pending_clean_wt_removals");
+}
+
+fn push_normalized_root(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let norm = rio::normalize_path(s);
+    if seen.insert(rio::fold_path(&norm)) {
+        out.push(norm);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn known_git_roots_from_val(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_normalized_root(s, &mut seen, &mut out);
+            }
+        }
+    }
+    out
+}
+
+pub fn known_git_roots_from_marker(marker: &Value) -> Vec<String> {
+    known_git_roots_from_val(marker.get("known_git_roots"))
+}
+
+pub fn merge_known_git_roots(marker: &mut Value, extra_roots: &[String]) -> bool {
+    if extra_roots.is_empty() {
+        return false;
+    }
+    let mut roots = known_git_roots_from_marker(marker);
+    let mut seen: HashSet<String> = roots.iter().map(|r| rio::fold_path(r)).collect();
+    let mut added = false;
+    for raw in extra_roots {
+        if push_normalized_root(raw, &mut seen, &mut roots) {
+            added = true;
+        }
+    }
+    if added || (marker.get("known_git_roots").is_none() && !roots.is_empty()) {
+        roots.sort();
+        if let Some(obj) = marker.as_object_mut() {
+            obj.insert(
+                "known_git_roots".to_string(),
+                Value::Array(roots.into_iter().map(Value::String).collect()),
+            );
+            return true;
+        }
+    }
+    false
+}
+
+pub fn collect_known_root_policies_for_paths(paths: &[String], cwd: &str) -> Map<String, Value> {
+    let mut dir_cache = HashMap::new();
+    let mut parent_seen: HashSet<String> = HashSet::new();
+    let mut out = Map::new();
+    for p in paths {
+        let abs_p = resolve_against_cwd(p, cwd);
+        let parent = Path::new(&abs_p)
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pkey = rio::fold_path(&parent);
+        if !parent_seen.insert(pkey) {
+            continue;
+        }
+        let pol = load_project_gate_policy_cached(&[abs_p], cwd, &mut dir_cache);
+        let pr = val_to_str(pol.get("policy_root")).trim().to_string();
+        if !pr.is_empty() {
+            out.insert(rio::fold_path(&pr), pol);
+        }
+    }
+    out
+}
+
+fn live_gate_policy_exists(policy_root: &str) -> bool {
+    let cfg = Path::new(policy_root)
+        .join(".agents")
+        .join("carbon-gate.json");
+    cfg.is_file() && rio::read_json(&cfg).is_some_and(|v| v.is_object())
+}
+
+pub fn merge_known_root_policies(marker: &mut Value, extra: &Map<String, Value>) -> bool {
+    // INVARIANT: Evict snapshotted policies whose owning worktree/directory is still alive on disk but no longer has a valid `.agents/carbon-gate.json`, while preserving snapshots for already-deleted worktrees so removed policies never resurrect after deletion.
+    let known_roots = known_git_roots_from_marker(marker);
+    let Some(obj) = marker.as_object_mut() else {
+        return false;
+    };
+    let had_map = obj
+        .get("known_root_policies")
+        .and_then(|v| v.as_object())
+        .is_some();
+    if extra.is_empty() && !had_map {
+        return false;
+    }
+    let mut cur = obj
+        .get("known_root_policies")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    let stale_keys: Vec<String> = cur
+        .iter()
+        .filter_map(|(k, pol)| {
+            if extra.contains_key(k) {
+                return None;
+            }
+            let pr = val_to_str(pol.get("policy_root"));
+            let cand = if pr.trim().is_empty() { k.as_str() } else { pr.as_str() };
+            let still_live = Path::new(cand).is_dir()
+                || resolve_enclosing_git_root(cand, &known_roots)
+                    .is_some_and(|gr| Path::new(&gr).is_dir());
+            (still_live && !live_gate_policy_exists(cand)).then(|| k.clone())
+        })
+        .collect();
+    for k in stale_keys {
+        cur.remove(&k);
+        changed = true;
+    }
+    for (k, v) in extra {
+        if cur.get(k) != Some(v) {
+            cur.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        if cur.is_empty() {
+            obj.remove("known_root_policies");
+        } else {
+            obj.insert("known_root_policies".to_string(), Value::Object(cur));
+        }
+    }
+    changed
+}
+
+pub fn collect_known_git_roots_for_paths(paths: &[String], cwd: &str) -> Vec<String> {
+    let mut parent_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        let abs_p = resolve_against_cwd(p, cwd);
+        if let Some(gr) = resolve_enclosing_git_root_cached(&abs_p, &[], &mut parent_cache) {
+            push_normalized_root(&gr, &mut seen, &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn merge_known_git_roots_for_paths(
+    marker: &mut Value,
+    paths: &[String],
+    cwd: &str,
+    extra_roots: &[&str],
+) -> bool {
+    let mut roots = collect_known_git_roots_for_paths(paths, cwd);
+    for &extra in extra_roots {
+        if !extra.trim().is_empty() {
+            roots.push(extra.to_string());
+        }
+    }
+    if let Some(mgr) = marker
+        .get("git_root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        roots.push(mgr.to_string());
+    }
+    let pols = collect_known_root_policies_for_paths(paths, cwd);
+    let r_changed = merge_known_git_roots(marker, &roots);
+    let p_changed = merge_known_root_policies(marker, &pols);
+    r_changed || p_changed
+}
+
+pub fn resolve_enclosing_git_root(path: &str, known_git_roots: &[String]) -> Option<String> {
+    // INVARIANT: Prefer the most specific (longest) enclosing git root across live disk `.git` markers and recorded `known_git_roots` so deleting a nested linked worktree never misattributes its tracked paths to the enclosing parent repository.
+    let mut best = find_enclosing_git_root(path);
+    if known_git_roots.is_empty() {
+        return best;
+    }
+    let mut best_len = best.as_ref().map_or(0, |s| s.trim_end_matches('/').len());
+    let low_path = rio::normalize_path(path).to_lowercase();
+    for raw_r in known_git_roots {
+        let norm_r = rio::normalize_path(raw_r.trim());
+        let r_trim = norm_r.trim_end_matches('/');
+        let r_len = r_trim.len();
+        if r_len <= best_len {
+            continue;
+        }
+        let rn = r_trim.to_lowercase();
+        let under = low_path == rn
+            || (low_path.starts_with(&rn) && low_path.as_bytes().get(rn.len()) == Some(&b'/'));
+        if under {
+            best_len = r_len;
+            best = Some(norm_r);
+        }
+    }
+    best
+}
+
+pub fn resolve_enclosing_git_root_cached(
+    abs_p: &str,
+    known_git_roots: &[String],
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    let pdir = Path::new(abs_p)
+        .parent()
+        .map(|d| rio::fold_path(&d.to_string_lossy()))
+        .unwrap_or_default();
+    cache
+        .entry(pdir)
+        .or_insert_with(|| resolve_enclosing_git_root(abs_p, known_git_roots))
+        .clone()
+}
+
+pub fn is_linked_git_worktree(dir: &str) -> bool {
+    let p = Path::new(dir);
+    if !p.is_dir() || !p.join(".git").is_file() {
+        return false;
+    }
+    rio::git_toplevel(dir, false).is_some_and(|top| rio::fold_path(&top) == rio::fold_path(dir))
+}
+
+pub fn group_paths_by_git_root(
+    dpaths: &[String],
+    cwd: &str,
+    known_roots: &[String],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
+    for p in dpaths {
+        let abs_p = resolve_against_cwd(p, cwd);
+        let root_fold = resolve_enclosing_git_root_cached(&abs_p, known_roots, &mut root_cache)
+            .map(|gr| rio::fold_path(&gr))
+            .unwrap_or_default();
+        groups.entry(root_fold).or_default().push(p.clone());
+    }
+    groups
+}
+
+pub fn compute_fingerprint_and_per_root(
+    dpaths: &[String],
+    groups: &std::collections::BTreeMap<String, Vec<String>>,
+) -> (String, std::collections::BTreeMap<String, String>) {
+    // INVARIANT: Hash each file in `dpaths` once and derive both aggregate and per-root SHA-256 digests from the same snapshot, eliminating double reads and TOCTOU drift between aggregate and per-root fingerprints.
+    let mut sorted_all = durable_paths(dpaths);
+    sorted_all.sort_by_key(|p| rio::fold_path(p));
+    let mut entries: HashMap<String, Option<String>> = HashMap::with_capacity(sorted_all.len());
+    for p in &sorted_all {
+        let key = rio::fold_path(p);
+        if !entries.contains_key(&key) {
+            entries.insert(key, fingerprint_path_entry(p, MAX_FINGERPRINT_FILE_BYTES));
+        }
+    }
+    let agg_fp = digest_from_entries(&sorted_all, &entries);
+    let mut per_root = std::collections::BTreeMap::new();
+    for (rk, gpaths) in groups {
+        let mut sorted_g = durable_paths(gpaths);
+        sorted_g.sort_by_key(|p| rio::fold_path(p));
+        let fp = digest_from_entries(&sorted_g, &entries);
+        per_root.insert(rk.clone(), fp);
+    }
+    (agg_fp, per_root)
+}
+
+fn base_non_catchup_mark_len(marks: &[Value]) -> usize {
+    let mut keep_len = marks.len();
+    while keep_len > 0 {
+        let is_catchup = marks[keep_len - 1]
+            .get("cause")
+            .and_then(|v| v.as_str())
+            == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT);
+        if is_catchup {
+            keep_len -= 1;
+        } else {
+            break;
+        }
+    }
+    keep_len
+}
+
+fn consistent_ref_root_fps<'a>(
+    eligible: &[&'a Map<String, Value>],
+) -> Option<&'a Map<String, Value>> {
+    let first = eligible.first()?.get("root_fps")?.as_object()?;
+    if eligible[1..]
+        .iter()
+        .any(|o| o.get("root_fps").and_then(|v| v.as_object()) != Some(first))
+    {
+        return None;
+    }
+    Some(first)
+}
+
+fn remaining_roots_match_fingerprints(
+    cur_root_fps: &std::collections::BTreeMap<String, String>,
+    ref_root_fps: &Map<String, Value>,
+    removed_folds: &HashSet<String>,
+) -> bool {
+    for (rk, live_s) in cur_root_fps {
+        if removed_folds.contains(rk) {
+            continue;
+        }
+        if live_s.is_empty() || ref_root_fps.get(rk).and_then(|v| v.as_str()) != Some(live_s.as_str()) {
+            return false;
+        }
+    }
+    for (rk, exp_val) in ref_root_fps {
+        if removed_folds.contains(rk) {
+            continue;
+        }
+        let exp_s = exp_val.as_str().unwrap_or("");
+        if exp_s.is_empty() || cur_root_fps.get(rk).map(String::as_str) != Some(exp_s) {
+            return false;
+        }
+    }
+    true
+}
+
+fn advance_remaining_pending_removals(
+    remaining_pending: &mut [Value],
+    now_fp: &str,
+    removed_folds: &HashSet<String>,
+    cur_root_fps: &std::collections::BTreeMap<String, String>,
+) {
+    // INVARIANT: Advance still-in-flight sibling `bg_launched` removals to the newly reconciled `now_fp` and post-removal hashes of `removed_folds` so parallel clean worktree removals reconcile sequentially without breaking `pre_fp` continuity.
+    for rem in remaining_pending {
+        if let Some(robj) = rem.as_object_mut() {
+            robj.insert("pre_fp".to_string(), Value::String(now_fp.to_string()));
+            if let Some(rfps) = robj.get_mut("root_fps").and_then(|v| v.as_object_mut()) {
+                for rf in removed_folds {
+                    if let Some(live_s) = cur_root_fps.get(rf) {
+                        rfps.insert(rf.clone(), Value::String(live_s.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgTaskLookup {
+    Completed(String),
+    Cancelled,
+    StillRunning,
+}
+
+fn match_bg_task_sys_step(step: &Value, task_id: &str) -> Option<BgTaskLookup> {
+    if step.get("type").and_then(|v| v.as_str()) != Some("SYSTEM_MESSAGE") {
+        return None;
+    }
+    let sc = step.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let caps = research_bg_task_sys_re().captures(sc)?;
+    let whole = caps.get(0)?;
+    if caps.name("tid").map(|m| m.as_str()) != Some(task_id)
+        || !caps
+            .name("sender")
+            .map_or(true, |m| m.as_str() == task_id)
+    {
+        return None;
+    }
+    if caps
+        .name("kind")
+        .is_some_and(|m| m.as_str().starts_with("was cancel"))
+    {
+        return Some(BgTaskLookup::Cancelled);
+    }
+    let after = &sc[whole.end()..];
+    let end_sys = after.find("</SYSTEM_MESSAGE>").unwrap_or(after.len());
+    Some(BgTaskLookup::Completed(after[..end_sys].to_string()))
+}
+
+pub fn find_bg_task_completion_output(
+    session: &str,
+    task_id: &str,
+    steps: Option<&[Value]>,
+    transcript_path: Option<&str>,
+) -> BgTaskLookup {
+    if task_id.trim().is_empty() {
+        return BgTaskLookup::StillRunning;
+    }
+    if let Some(st) = steps {
+        for s in st.iter().rev() {
+            if let Some(res) = match_bg_task_sys_step(s, task_id) {
+                return res;
+            }
+        }
+    }
+    let tp_owned: PathBuf = match transcript_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            if session.trim().is_empty() {
+                return BgTaskLookup::StillRunning;
+            }
+            let skey = rio::safe_key(session, "");
+            if skey.is_empty() {
+                return BgTaskLookup::StillRunning;
+            }
+            rio::resolve_brain_root("")
+                .join(skey)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl")
+        }
+    };
+    let Ok(fh) = fs::File::open(&tp_owned) else {
+        return BgTaskLookup::StillRunning;
+    };
+    use std::io::BufRead;
+    let mut latest: Option<BgTaskLookup> = None;
+    for line in std::io::BufReader::new(fh).lines().map_while(Result::ok) {
+        if !line.contains(task_id) || !line.contains("SYSTEM_MESSAGE") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if let Some(res) = match_bg_task_sys_step(&val, task_id) {
+                latest = Some(res);
+            }
+        }
+    }
+    latest.unwrap_or(BgTaskLookup::StillRunning)
+}
+
+pub fn parse_worktree_guard_remove_json(output_text: &str) -> Option<Value> {
+    let body = output_text
+        .find("Command output:")
+        .map(|i| &output_text[i + "Command output:".len()..])
+        .unwrap_or(output_text);
+    let trimmed = body
+        .rfind("\nLog:")
+        .map(|i| &body[..i])
+        .unwrap_or(body);
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+}
+
+pub fn cli_output_proves_clean_wt_removal(
+    output_text: &str,
+    expected_wt: &str,
+    expected_head: &str,
+) -> bool {
+    // SAFETY: Require explicit CLI proof from `worktree-guard remove` that the target worktree was clean (`clean_worktree: true`), stayed at the pre-verified `HEAD` (`head == expected_head`), was not `already_absent`, and produced no dirty WIP snapshot commit.
+    if expected_wt.trim().is_empty() || !is_git_oid(expected_head) {
+        return false;
+    }
+    let Some(doc) = parse_worktree_guard_remove_json(output_text) else {
+        return false;
+    };
+    if doc.get("clean_worktree").and_then(Value::as_bool) != Some(true)
+        || json_truthy(doc.get("already_absent"))
+    {
+        return false;
+    }
+    let got_wt = doc.get("worktree").and_then(Value::as_str).unwrap_or("");
+    if got_wt.trim().is_empty() || rio::fold_path(got_wt) != rio::fold_path(expected_wt) {
+        return false;
+    }
+    let got_head = doc.get("head").and_then(Value::as_str).unwrap_or("");
+    if got_head != expected_head {
+        return false;
+    }
+    let snap_is_clean = match doc.get("snapshot") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => {
+            m.get("mode").and_then(Value::as_str) == Some("ref")
+                && m.get("files").and_then(Value::as_u64).unwrap_or(1) == 0
+        }
+        _ => false,
+    };
+    if !snap_is_clean {
+        return false;
+    }
+    let ok_removed = doc.get("ok").and_then(Value::as_bool) == Some(true)
+        && doc.get("worktree_removed").and_then(Value::as_bool) != Some(false);
+    let partial_removed = doc
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.starts_with("git_worktree_remove_failed:"))
+        && doc.get("worktree_removed").and_then(Value::as_bool) == Some(true);
+    ok_removed || partial_removed
+}
+
+pub fn reconcile_clean_worktree_removals_with_ctx(
+    marker: &Value,
+    now_ts: f64,
+    steps: Option<&[Value]>,
+    transcript_path: Option<&str>,
+) -> Option<Value> {
+    // INVARIANT: Removing a clean linked worktree via standalone `carbon-stack worktree-guard remove` changes zero code bytes in remaining repos; reconcile ONLY entries whose own CLI result proved `clean_worktree: true` + `head == wt_head` (`confirmed` sync `PostToolUse` or completed `bg_launched` `SYSTEM_MESSAGE` for `task_id`) and every non-removed root still matches its pre-removal SHA-256.
+    let pending = marker.get("pending_clean_wt_removals")?.as_array()?;
+    if pending.is_empty() {
+        return None;
+    }
+    let dpaths = durable_paths_from_val(marker.get("paths"));
+    if dpaths.is_empty() {
+        return None;
+    }
+    let mut marks = marker
+        .get("content_marks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let base_keep_len = base_non_catchup_mark_len(&marks);
+    if base_keep_len == 0 {
+        return None;
+    }
+    let base_mark = marks[base_keep_len - 1].as_object()?;
+    let base_fp = base_mark
+        .get("fp")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let base_ts = val_to_f64(base_mark.get("ts"));
+    if base_ts <= 0.0 {
+        return None;
+    }
+    let session = val_to_str(marker.get("session"));
+
+    let mut eligible_absent: Vec<&Map<String, Value>> = Vec::new();
+    let mut candidate_present: Vec<(String, &Value)> = Vec::new();
+    for item in pending {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let wt = val_to_str(obj.get("worktree")).trim().to_string();
+        if wt.is_empty() {
+            continue;
+        }
+        let state = val_to_str(obj.get("state"));
+        let entry_pre_fp = val_to_str(obj.get("pre_fp"));
+        let entry_anchor_ts = val_to_f64(obj.get("anchor_ts"));
+        let entry_ts = val_to_f64(obj.get("ts"));
+        let wt_head = val_to_str(obj.get("wt_head"));
+        let task_id = val_to_str(obj.get("task_id"));
+        if !Path::new(&wt).exists() {
+            let verified_clean = if state == PENDING_WT_STATE_CONFIRMED {
+                true
+            } else if state == PENDING_WT_STATE_BG_LAUNCHED && !task_id.is_empty() {
+                matches!(
+                    find_bg_task_completion_output(&session, &task_id, steps, transcript_path),
+                    BgTaskLookup::Completed(ref out)
+                        if cli_output_proves_clean_wt_removal(out, &wt, &wt_head)
+                )
+            } else {
+                false
+            };
+            if verified_clean
+                && entry_pre_fp == base_fp
+                && entry_anchor_ts > 0.0
+                && entry_anchor_ts >= base_ts - TS_EPS
+            {
+                eligible_absent.push(obj);
+            }
+        } else if (state == PENDING_WT_STATE_PRE
+            || (state == PENDING_WT_STATE_BG_LAUNCHED
+                && matches!(
+                    find_bg_task_completion_output(&session, &task_id, steps, transcript_path),
+                    BgTaskLookup::StillRunning
+                )))
+            && entry_pre_fp == base_fp
+            && entry_ts > 0.0
+            && (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS
+        {
+            candidate_present.push((rio::fold_path(&wt), item));
+        }
+    }
+    if eligible_absent.is_empty() {
+        return None;
+    }
+    let ref_root_fps = consistent_ref_root_fps(&eligible_absent)?;
+    let removed_folds: HashSet<String> = eligible_absent
+        .iter()
+        .map(|o| rio::fold_path(&val_to_str(o.get("worktree"))))
+        .collect();
+
+    let cwd = val_to_str(marker.get("cwd"));
+    let known_roots = known_git_roots_from_marker(marker);
+    let groups = group_paths_by_git_root(&dpaths, &cwd, &known_roots);
+
+    for rf in &removed_folds {
+        if let Some(gpaths) = groups.get(rf) {
+            for p in gpaths {
+                let abs_p = resolve_against_cwd(p, &cwd);
+                if Path::new(&abs_p).exists() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let (now_fp, cur_root_fps) = compute_fingerprint_and_per_root(&dpaths, &groups);
+    if now_fp.is_empty()
+        || !remaining_roots_match_fingerprints(&cur_root_fps, ref_root_fps, &removed_folds)
+    {
+        return None;
+    }
+
+    let mut remaining_pending: Vec<Value> = candidate_present
+        .into_iter()
+        .filter_map(|(wt_fold, item)| {
+            let exp_wt_fp = item
+                .get("root_fps")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get(&wt_fold))
+                .and_then(|v| v.as_str());
+            let live_wt_fp = cur_root_fps.get(&wt_fold).map(String::as_str);
+            (exp_wt_fp.is_some() && exp_wt_fp == live_wt_fp).then(|| item.clone())
+        })
+        .collect();
+
+    let anchor_ts = eligible_absent
+        .iter()
+        .map(|o| val_to_f64(o.get("anchor_ts")))
+        .fold(base_ts, f64::max);
+    marks.truncate(base_keep_len);
+    marks.push(json!({
+        "ts": anchor_ts,
+        "fp": now_fp,
+        "cause": CAUSE_CLEAN_WORKTREE_REMOVE,
+    }));
+    let mut updated = marker.clone();
+    trim_content_marks(&mut updated, marks);
+    if let Some(obj) = updated.as_object_mut() {
+        obj.insert("last_durable_ts".to_string(), json!(anchor_ts));
+        obj.insert(
+            "current_diff_hash".to_string(),
+            Value::String(now_fp.clone()),
+        );
+        if remaining_pending.is_empty() {
+            obj.remove("pending_clean_wt_removals");
+        } else {
+            advance_remaining_pending_removals(
+                &mut remaining_pending,
+                &now_fp,
+                &removed_folds,
+                &cur_root_fps,
+            );
+            obj.insert(
+                "pending_clean_wt_removals".to_string(),
+                Value::Array(remaining_pending),
+            );
+        }
+        let m_root_fold = rio::fold_path(&val_to_str(obj.get("git_root")));
+        if !m_root_fold.is_empty() && removed_folds.contains(&m_root_fold) {
+            clear_clean_head_fields(obj);
+        } else if obj.get("clean_head_fp").and_then(|v| v.as_str()) == Some(base_fp.as_str()) {
+            obj.insert("clean_head_fp".to_string(), Value::String(now_fp));
+        }
+    }
+    Some(updated)
+}
+
+pub fn prune_stale_pending_clean_wt_removals_with_ctx(
+    marker: &Value,
+    now_ts: f64,
+    steps: Option<&[Value]>,
+    transcript_path: Option<&str>,
+) -> Option<Value> {
+    let pending = marker.get("pending_clean_wt_removals")?.as_array()?;
+    if pending.is_empty() {
+        return None;
+    }
+    let session = val_to_str(marker.get("session"));
+    let mut changed = false;
+    let mut kept: Vec<Value> = Vec::with_capacity(pending.len());
+    for item in pending {
+        let Some(obj) = item.as_object() else {
+            changed = true;
+            continue;
+        };
+        let wt = obj.get("worktree").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let state = obj.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        let entry_ts = val_to_f64(obj.get("ts"));
+        if wt.is_empty() || entry_ts <= 0.0 {
+            changed = true;
+            continue;
+        }
+        if state == PENDING_WT_STATE_CONFIRMED {
+            kept.push(item.clone());
+            continue;
+        }
+        if state == PENDING_WT_STATE_BG_LAUNCHED {
+            let task_id = obj.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            let wt_head = obj.get("wt_head").and_then(|v| v.as_str()).unwrap_or("");
+            match find_bg_task_completion_output(&session, task_id, steps, transcript_path) {
+                BgTaskLookup::Completed(out) => {
+                    if !Path::new(wt).exists()
+                        && cli_output_proves_clean_wt_removal(&out, wt, wt_head)
+                    {
+                        let mut promoted = obj.clone();
+                        promoted.insert(
+                            "state".to_string(),
+                            Value::String(PENDING_WT_STATE_CONFIRMED.to_string()),
+                        );
+                        kept.push(Value::Object(promoted));
+                        changed = true;
+                    } else {
+                        changed = true;
+                    }
+                }
+                BgTaskLookup::Cancelled => {
+                    changed = true;
+                }
+                BgTaskLookup::StillRunning => {
+                    if (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS {
+                        kept.push(item.clone());
+                    } else {
+                        changed = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS {
+            kept.push(item.clone());
+        } else {
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut updated = marker.clone();
+    if let Some(obj) = updated.as_object_mut() {
+        if kept.is_empty() {
+            obj.remove("pending_clean_wt_removals");
+        } else {
+            obj.insert("pending_clean_wt_removals".to_string(), Value::Array(kept));
+        }
+    }
+    Some(updated)
 }
 
 pub fn last_mark_cause(marker: &Value) -> Option<&str> {
@@ -3117,11 +3876,12 @@ pub fn verify_worktree_clean(git_root: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn verify_paths_clean_in_git_root(
+pub fn verify_paths_clean_in_git_root_with_known(
     git_root: &str,
     dpaths: &[String],
     base_dir: &str,
     include_ignored: bool,
+    known_git_roots: &[String],
 ) -> Result<(), String> {
     if dpaths.is_empty() {
         return Ok(());
@@ -3132,7 +3892,7 @@ pub fn verify_paths_clean_in_git_root(
     let eff_base = if base_dir.is_empty() { git_root } else { base_dir };
     let norm_root = rio::normalize_path(git_root);
     let fold_root = rio::fold_path(&norm_root);
-    // SAFETY: Fail closed if any edited path belongs to a different enclosing git root (e.g. a nested worktree inside a parent repo whose `git status` ignores nested `.git` entries).
+    // SAFETY: Fail closed if any edited path belongs to a different enclosing git root (e.g. a nested worktree inside a parent repo whose `git status` ignores nested `.git` entries, including a deleted nested worktree recorded in `known_git_roots`).
     let mut verified_dirs: HashSet<String> = HashSet::new();
     let mut query_paths: Vec<String> = Vec::with_capacity(dpaths.len());
     for p in dpaths {
@@ -3142,7 +3902,7 @@ pub fn verify_paths_clean_in_git_root(
             .map(|d| rio::fold_path(&d.to_string_lossy()))
             .unwrap_or_default();
         if !verified_dirs.contains(&pdir) {
-            let Some(enclosing) = find_enclosing_git_root(&abs_p) else {
+            let Some(enclosing) = resolve_enclosing_git_root(&abs_p, known_git_roots) else {
                 return Err(
                     "candidate edit path has no enclosing git repository; cannot prove restored"
                         .to_string(),
@@ -3234,7 +3994,7 @@ pub fn maybe_stamp_clean_head_with_paths(
     }
     let cur_ch = val_to_str(marker.get("clean_head"));
     let cur_fp = val_to_str(marker.get("clean_head_fp"));
-    if last_cause == Some(CAUSE_CLEAN_REMOTE_MERGE_SYNC) && is_git_oid(&cur_ch) && cur_fp == last_fp {
+    if is_clean_reconcile_cause(last_cause) && is_git_oid(&cur_ch) && cur_fp == last_fp {
         return false;
     }
     let head = rio::git_head_oid(&git_root);
@@ -3264,7 +4024,8 @@ pub fn maybe_stamp_clean_head_with_paths(
     if verify_worktree_clean(&git_root).is_err() {
         return false;
     }
-    if verify_paths_clean_in_git_root(&git_root, dpaths, &cwd, true).is_err() {
+    let known_roots = known_git_roots_from_marker(marker);
+    if verify_paths_clean_in_git_root_with_known(&git_root, dpaths, &cwd, true, &known_roots).is_err() {
         return false;
     }
     if !same_tree_update {
@@ -3319,7 +4080,7 @@ pub fn maybe_stamp_clean_head(
     if !from_pre_review_sync && last_cause == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT) {
         return false;
     }
-    if last_cause == Some(CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+    if is_clean_reconcile_cause(last_cause)
         && is_git_oid(&val_to_str(marker.get("clean_head")))
         && val_to_str(marker.get("clean_head_fp")) == last_fp
     {
@@ -3445,12 +4206,20 @@ pub fn append_pending_marker_delta(delta: PendingMarkerDelta<'_>) -> Option<Stri
         Some(fp) => Value::String(fp.to_string()),
         None => Value::Null,
     };
+    let mut known_roots = collect_known_git_roots_for_paths(durable_new_paths, cwd);
+    let mut seen_roots: HashSet<String> = known_roots.iter().map(|r| rio::fold_path(r)).collect();
+    if push_normalized_root(git_root, &mut seen_roots, &mut known_roots) {
+        known_roots.sort();
+    }
+    let known_root_policies = collect_known_root_policies_for_paths(durable_new_paths, cwd);
     let mut entry = json!({
         "id": delta_id,
         "ts": ts,
         "cwd": if cwd.is_empty() { String::new() } else { rio::normalize_path(cwd) },
         "git_root": if git_root.is_empty() { String::new() } else { rio::normalize_path(git_root) },
         "durable_new_paths": durable_new_paths,
+        "known_git_roots": known_roots,
+        "known_root_policies": Value::Object(known_root_policies),
         "operational_mutation": operational_mutation,
         "changed_lines_delta": changed_lines_delta,
         "shell_durable_edit": shell_durable_edit,
@@ -3702,6 +4471,11 @@ pub fn apply_pending_marker_deltas(
             }
             m_entry.insert("cause".to_string(), Value::String(cause));
             marks.push(Value::Object(m_entry));
+            let delta_roots = known_git_roots_from_val(robj.get("known_git_roots"));
+            let _ = merge_known_git_roots(&mut out, &delta_roots);
+            if let Some(dpols) = robj.get("known_root_policies").and_then(|v| v.as_object()) {
+                let _ = merge_known_root_policies(&mut out, dpols);
+            }
             if let Some(m) = out.as_object_mut() {
                 m.insert(
                     "paths".to_string(),
@@ -3712,6 +4486,7 @@ pub fn apply_pending_marker_deltas(
                     Value::String(exact_fp.unwrap_or("").to_string()),
                 );
                 clear_clean_head_fields(m);
+                clear_pending_clean_wt_removals(m);
                 let prev_dur = m.get("last_durable_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 m.insert("last_durable_ts".to_string(), json!(prev_dur.max(rts)));
                 let edits = m.get("edits").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
@@ -4056,7 +4831,7 @@ fn parse_gate_policy(root: Option<&Path>, raw: &Map<String, Value>) -> Value {
     Value::Object(policy)
 }
 
-fn is_under_root(norm_path: &str, root: &str) -> (bool, String) {
+pub(crate) fn is_under_root(norm_path: &str, root: &str) -> (bool, String) {
     let rn = rio::normalize_path(root).trim_end_matches('/').to_lowercase();
     let low = norm_path.to_lowercase();
     if rn.is_empty() {
@@ -4889,10 +5664,50 @@ fn standard_requires_tests_opt(
     workspace_has_test_harness_opt(cwd, paths, git_root_opt)
 }
 
+fn lookup_saved_policy_for_deleted_root(
+    abs_p: &str,
+    known_root_policies: Option<&Map<String, Value>>,
+) -> Value {
+    let Some(pol_map) = known_root_policies.filter(|m| !m.is_empty()) else {
+        return default_gate_policy();
+    };
+    let low_path = rio::normalize_path(abs_p).to_lowercase();
+    let mut best: Option<&Value> = None;
+    let mut best_len = 0usize;
+    for (k, pol) in pol_map {
+        let pr = val_to_str(pol.get("policy_root"));
+        let cand_raw = if pr.trim().is_empty() { k.as_str() } else { pr.as_str() };
+        let norm_r = rio::normalize_path(cand_raw.trim());
+        let r_trim = norm_r.trim_end_matches('/');
+        let r_len = r_trim.len();
+        if r_len <= best_len {
+            continue;
+        }
+        let rn = r_trim.to_lowercase();
+        if low_path == rn
+            || (low_path.starts_with(&rn) && low_path.as_bytes().get(rn.len()) == Some(&b'/'))
+        {
+            best_len = r_len;
+            best = Some(pol);
+        }
+    }
+    best.cloned().unwrap_or_else(default_gate_policy)
+}
+
 fn resolve_path_policies(
     dpaths: &[String],
     cwd: &str,
     policy: Option<&Value>,
+) -> (Value, Vec<(String, Value, String)>) {
+    resolve_path_policies_with_known(dpaths, cwd, policy, &[], None)
+}
+
+fn resolve_path_policies_with_known(
+    dpaths: &[String],
+    cwd: &str,
+    policy: Option<&Value>,
+    known_roots: &[String],
+    known_root_policies: Option<&Map<String, Value>>,
 ) -> (Value, Vec<(String, Value, String)>) {
     let mut dir_cache = HashMap::new();
     if dpaths.is_empty() {
@@ -4917,6 +5732,7 @@ fn resolve_path_policies(
     }
 
     let mut parent_cache: HashMap<String, Value> = HashMap::new();
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut items = Vec::new();
     for p in dpaths {
         let abs_p = resolve_against_cwd(p, cwd);
@@ -4928,8 +5744,14 @@ fn resolve_path_policies(
         let p_pol = if let Some(cached) = parent_cache.get(&parent_key) {
             cached.clone()
         } else {
-            let loaded =
-                load_project_gate_policy_cached(&[abs_p.clone()], cwd, &mut dir_cache);
+            // INVARIANT: When a path's enclosing `known_git_root` has been removed from disk, reuse its snapshotted `known_root_policies` entry (or `default_gate_policy()`) instead of walking up into an enclosing parent repo's `.agents/carbon-gate.json` and flipping `review_git_root`.
+            let deleted_root = resolve_enclosing_git_root_cached(&abs_p, known_roots, &mut root_cache)
+                .is_some_and(|gr| !Path::new(&gr).is_dir());
+            let loaded = if deleted_root {
+                lookup_saved_policy_for_deleted_root(&abs_p, known_root_policies)
+            } else {
+                load_project_gate_policy_cached(&[abs_p.clone()], cwd, &mut dir_cache)
+            };
             parent_cache.insert(parent_key, loaded.clone());
             loaded
         };
@@ -5102,7 +5924,10 @@ pub fn find_enclosing_git_root(path: &str) -> Option<String> {
 pub fn resolve_candidate_context(marker: &Value, include_tests: bool) -> Value {
     let cwd = val_to_str(marker.get("cwd"));
     let dpaths = durable_paths_from_val(marker.get("paths"));
-    let (mut policy, items) = resolve_path_policies(&dpaths, &cwd, None);
+    let known_roots = known_git_roots_from_marker(marker);
+    let known_root_policies = marker.get("known_root_policies").and_then(|v| v.as_object());
+    let (mut policy, items) =
+        resolve_path_policies_with_known(&dpaths, &cwd, None, &known_roots, known_root_policies);
     let mut floors: Vec<String> = items.iter().map(|(_, _, r)| r.clone()).collect();
     if let Some(uf) = marker.get("unattributed_floor") {
         let ufs = val_to_str(Some(uf));
@@ -5161,14 +5986,7 @@ pub fn resolve_candidate_context(marker: &Value, include_tests: bool) -> Value {
     let mut all_edited_roots: HashMap<String, String> = HashMap::new();
     let mut root_max_risk: HashMap<String, String> = HashMap::new();
     for (abs_p, p_pol, p_risk) in &items {
-        let pdir = Path::new(abs_p)
-            .parent()
-            .map(|p| rio::fold_path(&p.to_string_lossy()))
-            .unwrap_or_default();
-        let gr_opt = root_cache
-            .entry(pdir)
-            .or_insert_with(|| find_enclosing_git_root(abs_p))
-            .clone();
+        let gr_opt = resolve_enclosing_git_root_cached(abs_p, &known_roots, &mut root_cache);
         if let Some(gr) = gr_opt {
             let fgr = rio::fold_path(&gr);
             all_edited_roots.entry(fgr.clone()).or_insert_with(|| gr.clone());

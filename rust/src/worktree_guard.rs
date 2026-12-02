@@ -106,7 +106,7 @@ fn git_out(p: &str, a: &[&str]) -> Result<String, String> {
     let (rc, o, e) = rio::run_git(p, a, SNAPSHOT_PROBE_TIMEOUT);
     if rc == 0 { Ok(o) } else { Err(if e.trim().is_empty() { format!("exit_{}", rc) } else { e.trim().into() }) }
 }
-fn pending_files(p: &str) -> Result<Vec<String>, String> { Ok(git_out(p, &["status", "--porcelain"])?.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()) }
+fn pending_files(p: &str) -> Result<Vec<String>, String> { Ok(git_out(p, &["status", "--porcelain=v1", "--untracked-files=normal"])?.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()) }
 fn commit_tree_obj(top: &str, tree: &str, parents: &[&str], msg: &str) -> Result<String, String> {
     let mut args: Vec<&str> = vec!["commit-tree", tree];
     for p in parents {
@@ -489,6 +489,7 @@ pub fn safe_remove_worktree(worktree_dir: &str, repo_dir: &str, snapshot_dirty: 
         return json!({"ok": false, "error": "cannot_resolve_parent_repo"});
     }
 
+    let wt_head_before = rio::git_head_oid(&wt);
     let mut rm_args: Vec<&str> = vec!["worktree", "remove"];
     if is_dirty && snap_info.is_some() {
         rm_args.push("--force");
@@ -496,11 +497,16 @@ pub fn safe_remove_worktree(worktree_dir: &str, repo_dir: &str, snapshot_dirty: 
     rm_args.push(&wt);
 
     let (rc_rm, _, err_rm) = rio::run_git(&anchor, &rm_args, 15.0);
+    let wt_removed = !wt_path.exists();
     let snap_val = snap_info.unwrap_or(Value::Null);
     if rc_rm != 0 {
         return json!({
             "ok": false,
             "error": format!("git_worktree_remove_failed:{}", truncate_chars(err_rm.trim(), 200)),
+            "worktree": wt_norm,
+            "worktree_removed": wt_removed,
+            "clean_worktree": !is_dirty,
+            "head": wt_head_before,
             "snapshot": snap_val,
             "unlinked_links": unlinked,
         });
@@ -509,6 +515,9 @@ pub fn safe_remove_worktree(worktree_dir: &str, repo_dir: &str, snapshot_dirty: 
     json!({
         "ok": true,
         "worktree": wt_norm,
+        "worktree_removed": wt_removed,
+        "clean_worktree": !is_dirty,
+        "head": wt_head_before,
         "unlinked_links": unlinked,
         "snapshot": snap_val,
     })

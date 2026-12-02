@@ -2508,21 +2508,15 @@ pub(crate) fn collect_other_roots_candidate_diff(session: &str, review_root: &st
         return (String::new(), String::new(), Vec::new());
     }
     let cwd = val_to_str(m.get("cwd"));
+    let known_roots = cwg_common::known_git_roots_from_marker(&m);
     let fold_rev = rio::fold_path(review_root);
     let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut by_root: std::collections::BTreeMap<String, Vec<(String, String)>> = std::collections::BTreeMap::new();
     for p in &dpaths {
         let abs_p = cwg_common::resolve_against_cwd(p, &cwd);
-        let pdir = Path::new(&abs_p)
-            .parent()
-            .map(|d| rio::fold_path(&d.to_string_lossy()))
-            .unwrap_or_default();
-        let gr_opt = root_cache
-            .entry(pdir)
-            .or_insert_with(|| cwg_common::find_enclosing_git_root(&abs_p))
-            .clone();
+        let gr_opt = cwg_common::resolve_enclosing_git_root_cached(&abs_p, &known_roots, &mut root_cache);
         let Some(gr) = gr_opt else { continue; };
-        if rio::fold_path(&gr) == fold_rev {
+        if rio::fold_path(&gr) == fold_rev || !Path::new(&gr).is_dir() {
             continue;
         }
         let norm_abs = rio::normalize_path(&abs_p);

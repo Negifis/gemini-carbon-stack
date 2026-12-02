@@ -734,6 +734,10 @@ fn is_ps_typographic_syntax_char(ch: char) -> bool {
 }
 
 fn tokenize_validation_segment(seg: &str) -> Option<Vec<String>> {
+    tokenize_ps_segment(seg, false)
+}
+
+fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<String>> {
     let body = rio::leading_null_pipe_re().replace(seg.trim_start(), "");
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -768,6 +772,11 @@ fn tokenize_validation_segment(seg: &str) -> Option<Vec<String>> {
         }
         if ch == '$' {
             // SAFETY: Unquoted `$` performs runtime PowerShell variable expansion (e.g. `$env:F` -> `--listTests`); fail closed.
+            return None;
+        }
+        if reject_unquoted_meta
+            && matches!(ch, ';' | '|' | '&' | '<' | '>' | '`' | '(' | ')' | '{' | '}' | '\r' | '\n')
+        {
             return None;
         }
         if ch == '\'' || ch == '"' {
@@ -3858,6 +3867,8 @@ fn update_candidate_marker_unlocked(
             marks.push(Value::Object(mark_obj));
         }
 
+        cwg_common::merge_known_git_roots_for_paths(&mut marker, durable_new_paths, &eff_cwd, &[]);
+
         if let Value::Object(ref mut m) = marker {
             m.insert(
                 "paths".to_string(),
@@ -3880,6 +3891,7 @@ fn update_candidate_marker_unlocked(
             }
             if changed_fp || added_new_path {
                 cwg_common::clear_clean_head_fields(m);
+                cwg_common::clear_pending_clean_wt_removals(m);
             }
         }
         cwg_common::trim_content_marks(&mut marker, marks);
@@ -5110,6 +5122,11 @@ pub fn record_pre_tool_use(payload: &Value) {
     }
     if policy != "READ_ONLY" && policy != "BOOKKEEPING" {
         let cmd_cwd = resolve_command_cwd(cmd, &cwd, &session);
+        let base_wt_cwd = if cmd_cwd.is_empty() { cwd.as_str() } else { cmd_cwd.as_str() };
+        if let Some(wt_target) = parse_standalone_worktree_guard_remove_target(&core_cmd, base_wt_cwd) {
+            let tp_opt = (!tp.trim().is_empty()).then_some(tp);
+            record_pending_clean_wt_removal(&session, &call_key, &wt_target, tp_opt);
+        }
         // INVARIANT: Stamp `pre_ts` before snapshot subprocesses run so `PostToolUse` records the true pre-spawn `start_ts` on the same wall clock as `last_durable_ts`.
         let pre_ts = now_sec();
         let snap_file = cwg_common::snapshot_path(&session, &call_key);
@@ -5496,8 +5513,36 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
         _ => String::new(),
     };
 
+    let base_wt_cwd = if cmd_cwd.is_empty() { cwd.as_str() } else { cmd_cwd.as_str() };
+    let wt_remove_target = parse_standalone_worktree_guard_remove_target(&core_cmd, base_wt_cwd);
+    let wt_only_changed = wt_remove_target.as_ref().is_some_and(|wt| {
+        let wt_fold = rio::fold_path(wt);
+        !changed_paths.is_empty()
+            && !Path::new(wt).exists()
+            && changed_paths.iter().all(|p| {
+                let norm_p = rio::normalize_path(p);
+                rio::fold_path(&norm_p) == wt_fold || cwg_common::is_under_root(&norm_p, wt).0
+            })
+    });
+    let mut reconciled_clean_wt = false;
+    if let Some(ref wt_target) = wt_remove_target {
+        if !unmeasured && (changed_paths.is_empty() || wt_only_changed) {
+            let wt_out_txt = extract_tool_response_text(payload);
+            let wt_bg_tid = rio::extract_bg_task_id(wt_out_txt);
+            let tp_opt = (!tp.trim().is_empty()).then_some(tp);
+            reconciled_clean_wt = finalize_pending_clean_wt_removal(
+                &session,
+                &call_key,
+                wt_target,
+                wt_out_txt,
+                wt_bg_tid.as_deref(),
+                tp_opt,
+            );
+        }
+    }
+
     let cmd60: String = cmd.chars().take(60).collect();
-    if !changed_paths.is_empty() {
+    if !changed_paths.is_empty() && !(wt_only_changed && reconciled_clean_wt) {
         rio::bump_mutation_stamp(&session);
         let cause_lbl = format!("run_command:{}", cmd60);
         let (before, after, persisted) = update_candidate_marker(CandidateMarkerUpdate {
@@ -5538,6 +5583,41 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn with_open_marker_locked(
+    session: &str,
+    mutate: impl FnOnce(&mut Value) -> Option<bool>,
+) -> bool {
+    let mp = cwg_common::marker_path(session);
+    if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
+        return false;
+    }
+    rio::with_file_lock(&cwg_common::marker_lock_path(session), 5.0, 30.0, |locked| {
+        if !locked {
+            return false;
+        }
+        let raw = rio::read_json(&mp);
+        let (merged_opt, consumed_ids) =
+            cwg_common::apply_pending_marker_deltas(session, raw.as_ref());
+        let Some(mut marker) = merged_opt else {
+            return false;
+        };
+        if !marker.is_object() || json_truthy(marker.get("closed")) {
+            return false;
+        }
+        let Some(ret) = mutate(&mut marker) else {
+            return false;
+        };
+        if rio::write_json(&mp, &marker).is_ok() {
+            if !consumed_ids.is_empty() {
+                cwg_common::ack_pending_marker_deltas(session, &consumed_ids);
+            }
+            ret
+        } else {
+            false
+        }
+    })
+}
+
 fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>, after_snap: &Value) {
     let a_head = after_snap
         .get("head")
@@ -5550,10 +5630,6 @@ fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>,
         .unwrap_or("")
         .trim();
     if !cwg_common::is_git_oid(a_head) || a_root.is_empty() {
-        return;
-    }
-    let mp = cwg_common::marker_path(session);
-    if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
         return;
     }
     let empty_entries = Map::new();
@@ -5571,50 +5647,319 @@ fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>,
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let fold_a_root = rio::fold_path(a_root);
-    rio::with_file_lock(&cwg_common::marker_lock_path(session), 5.0, 30.0, |locked| {
-        if !locked {
-            return;
-        }
-        let raw = rio::read_json(&mp);
-        let (merged_opt, consumed_ids) =
-            cwg_common::apply_pending_marker_deltas(session, raw.as_ref());
-        let Some(mut marker) = merged_opt else {
-            return;
-        };
-        if !marker.is_object() || json_truthy(marker.get("closed")) {
-            return;
-        }
+    let _ = with_open_marker_locked(session, |marker| {
         let m_root = marker.get("git_root").and_then(|v| v.as_str()).unwrap_or("");
         if m_root.is_empty() || rio::fold_path(m_root) != fold_a_root {
-            return;
+            return None;
         }
-        let Some(last_fp) = cwg_common::last_mark_fp(&marker).map(str::to_string) else {
-            return;
-        };
-        let last_cause = cwg_common::last_mark_cause(&marker);
+        let last_fp = cwg_common::last_mark_fp(marker)?.to_string();
+        let last_cause = cwg_common::last_mark_cause(marker);
         if last_cause == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT) {
-            return;
+            return None;
         }
         let cur_ch = marker.get("clean_head").and_then(|v| v.as_str()).unwrap_or("");
         let cur_fp = marker.get("clean_head_fp").and_then(|v| v.as_str()).unwrap_or("");
         if (cur_ch == a_head && cur_fp == last_fp)
-            || (last_cause == Some(cwg_common::CAUSE_CLEAN_REMOTE_MERGE_SYNC)
+            || (cwg_common::is_clean_reconcile_cause(last_cause)
                 && cwg_common::is_git_oid(cur_ch)
                 && cur_fp == last_fp)
         {
-            return;
+            return None;
         }
         let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
         if dpaths.is_empty() {
-            return;
+            return None;
         }
-        if cwg_common::maybe_stamp_clean_head_with_paths(&mut marker, &dpaths, &last_fp, false, b_head)
-            && rio::write_json(&mp, &marker).is_ok()
-            && !consumed_ids.is_empty()
-        {
-            cwg_common::ack_pending_marker_deltas(session, &consumed_ids);
-        }
+        cwg_common::maybe_stamp_clean_head_with_paths(marker, &dpaths, &last_fp, false, b_head)
+            .then_some(true)
     });
+}
+
+pub(crate) fn parse_standalone_worktree_guard_remove_target(
+    core_cmd: &str,
+    base_cwd: &str,
+) -> Option<String> {
+    // SAFETY: Accept strictly a standalone `carbon-stack worktree-guard remove --worktree <path>` command (optional leading `$null |` and PowerShell `&` call operator, optional `--repo` / `--no-snapshot`), rejecting chained commands, trailing separators, redirections, variable expansion, or unknown flags.
+    let stripped_null = rio::leading_null_pipe_re().replace(core_cmd.trim_start(), "");
+    let trimmed = stripped_null.trim_start();
+    let body = trimmed
+        .strip_prefix('&')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        .unwrap_or(trimmed)
+        .trim();
+    if body.is_empty() {
+        return None;
+    }
+    let tokens = tokenize_ps_segment(body, true)?;
+    let bin = tokens.first()?;
+    let bin_base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin.as_str())
+        .to_ascii_lowercase();
+    if bin_base != "carbon-stack" && bin_base != "carbon-stack.exe" {
+        return None;
+    }
+    let sub1 = tokens.get(1)?.to_ascii_lowercase();
+    if sub1 != "worktree-guard" && sub1 != "worktree_guard" {
+        return None;
+    }
+    if !tokens.get(2)?.eq_ignore_ascii_case("remove") {
+        return None;
+    }
+    let mut i = 3usize;
+    let mut wt_raw = String::new();
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--no-snapshot" {
+            i += 1;
+        } else if tok == "--worktree" {
+            wt_raw = tokens.get(i + 1)?.trim().to_string();
+            i += 2;
+        } else if let Some(val) = tok.strip_prefix("--worktree=") {
+            wt_raw = val.trim().to_string();
+            i += 1;
+        } else if tok == "--repo" {
+            let _ = tokens.get(i + 1)?;
+            i += 2;
+        } else if tok.starts_with("--repo=") {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    if wt_raw.is_empty() {
+        return None;
+    }
+    let resolved = cwg_common::resolve_against_cwd(&wt_raw, base_cwd);
+    Some(rio::normalize_path(&resolved))
+}
+
+fn record_pending_clean_wt_removal(
+    session: &str,
+    call_key: &str,
+    wt_target: &str,
+    transcript_path: Option<&str>,
+) {
+    if session.trim().is_empty() || call_key.trim().is_empty() || wt_target.trim().is_empty() {
+        return;
+    }
+    let mp = cwg_common::marker_path(session);
+    if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
+        return;
+    }
+    if !cwg_common::is_linked_git_worktree(wt_target) {
+        return;
+    }
+    let wt_norm = rio::normalize_path(wt_target);
+    let wt_fold = rio::fold_path(&wt_norm);
+    let _ = with_open_marker_locked(session, |marker| {
+        if cwg_common::candidate_class(marker) != cwg_common::WORK_PERSISTENT {
+            return None;
+        }
+        let now = now_sec();
+        let mut persisted_meta = false;
+        if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
+            marker,
+            now,
+            None,
+            transcript_path,
+        ) {
+            *marker = reconciled;
+            persisted_meta = true;
+        }
+        let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
+        if dpaths.is_empty() {
+            return persisted_meta.then_some(false);
+        }
+        let cwd = marker.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // INVARIANT: Persist `known_git_roots` and `known_root_policies` BEFORE clean-removal eligibility guards so even pre-upgrade markers removing a dirty worktree retain their original worktree attribution and policy snapshots after deletion.
+        if cwg_common::merge_known_git_roots_for_paths(marker, &dpaths, &cwd, &[&wt_norm]) {
+            persisted_meta = true;
+        }
+        if cwg_common::last_mark_cause(marker) == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT)
+        {
+            return persisted_meta.then_some(false);
+        }
+        let Some(last_fp) = cwg_common::last_mark_fp(marker).map(str::to_string) else {
+            return persisted_meta.then_some(false);
+        };
+        let base_mark_ts = marker
+            .get("content_marks")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.last())
+            .map(|m| rio::val_to_f64(m.get("ts")))
+            .unwrap_or(0.0);
+        let anchor_ts = base_mark_ts.max(rio::val_to_f64(marker.get("last_durable_ts")));
+        if anchor_ts <= 0.0 {
+            return persisted_meta.then_some(false);
+        }
+        let known_roots = cwg_common::known_git_roots_from_marker(marker);
+        let groups = cwg_common::group_paths_by_git_root(&dpaths, &cwd, &known_roots);
+        if !groups.contains_key(&wt_fold) {
+            return persisted_meta.then_some(false);
+        }
+        let wt_head = rio::git_head_oid(&wt_norm);
+        if !cwg_common::is_git_oid(&wt_head) || cwg_common::verify_worktree_clean(&wt_norm).is_err()
+        {
+            return persisted_meta.then_some(false);
+        }
+        let (disk_fp, per_root_fps) = cwg_common::compute_fingerprint_and_per_root(&dpaths, &groups);
+        if disk_fp != last_fp || per_root_fps.values().any(String::is_empty) {
+            return persisted_meta.then_some(false);
+        }
+        let root_fps_obj: Map<String, Value> = per_root_fps
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        let mut entries: Vec<Value> = marker
+            .get("pending_clean_wt_removals")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                let ecid = e.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                let ewt = e.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
+                let est = e.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                let ets = rio::val_to_f64(e.get("ts"));
+                ecid != call_key
+                    && rio::fold_path(ewt) != wt_fold
+                    && (est == cwg_common::PENDING_WT_STATE_CONFIRMED
+                        || est == cwg_common::PENDING_WT_STATE_BG_LAUNCHED
+                        || (now - ets) <= cwg_common::CLEAN_WT_REMOVE_TTL_SECS)
+            })
+            .collect();
+        entries.push(json!({
+            "call_id": call_key,
+            "worktree": wt_norm,
+            "wt_head": wt_head,
+            "pre_fp": last_fp,
+            "anchor_ts": anchor_ts,
+            "root_fps": Value::Object(root_fps_obj),
+            "state": cwg_common::PENDING_WT_STATE_PRE,
+            "ts": now,
+        }));
+        if let Some(obj) = marker.as_object_mut() {
+            obj.insert("pending_clean_wt_removals".to_string(), Value::Array(entries));
+        }
+        Some(true)
+    });
+}
+
+fn finalize_pending_clean_wt_removal(
+    session: &str,
+    call_key: &str,
+    wt_target: &str,
+    out_txt: &str,
+    bg_tid: Option<&str>,
+    transcript_path: Option<&str>,
+) -> bool {
+    if session.trim().is_empty() || call_key.trim().is_empty() || wt_target.trim().is_empty() {
+        return false;
+    }
+    with_open_marker_locked(session, |marker| {
+        let now = now_sec();
+        let wt_absent = !Path::new(wt_target).exists();
+        if let Some(tid) = bg_tid {
+            let mut promoted = false;
+            if let Some(arr) = marker
+                .get_mut("pending_clean_wt_removals")
+                .and_then(|v| v.as_array_mut())
+            {
+                for item in arr.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        if obj.get("call_id").and_then(|v| v.as_str()) == Some(call_key)
+                            && obj.get("state").and_then(|v| v.as_str())
+                                == Some(cwg_common::PENDING_WT_STATE_PRE)
+                        {
+                            obj.insert(
+                                "state".to_string(),
+                                Value::String(cwg_common::PENDING_WT_STATE_BG_LAUNCHED.to_string()),
+                            );
+                            obj.insert("task_id".to_string(), Value::String(tid.to_string()));
+                            obj.insert("ts".to_string(), json!(now));
+                            promoted = true;
+                        }
+                    }
+                }
+            }
+            if wt_absent {
+                if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
+                    marker,
+                    now,
+                    None,
+                    transcript_path,
+                ) {
+                    *marker = reconciled;
+                    return Some(true);
+                }
+            }
+            return promoted.then_some(wt_absent);
+        }
+
+        // Synchronous `worktree-guard remove` completed: verify its CLI JSON proof (`clean_worktree: true` + `head == wt_head`) before promoting `"pre"` -> `"confirmed"`, otherwise drop the `"pre"` entry immediately.
+        let mut confirmed_here = false;
+        let mut removed_pre = false;
+        if let Some(arr) = marker
+            .get_mut("pending_clean_wt_removals")
+            .and_then(|v| v.as_array_mut())
+        {
+            let mut idx_match = None;
+            for (idx, item) in arr.iter().enumerate() {
+                if item.get("call_id").and_then(|v| v.as_str()) == Some(call_key)
+                    && item.get("state").and_then(|v| v.as_str())
+                        == Some(cwg_common::PENDING_WT_STATE_PRE)
+                {
+                    idx_match = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = idx_match {
+                let exp_head = arr[idx]
+                    .get("wt_head")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if wt_absent
+                    && cwg_common::cli_output_proves_clean_wt_removal(out_txt, wt_target, &exp_head)
+                {
+                    if let Some(obj) = arr[idx].as_object_mut() {
+                        obj.insert(
+                            "state".to_string(),
+                            Value::String(cwg_common::PENDING_WT_STATE_CONFIRMED.to_string()),
+                        );
+                        obj.insert("ts".to_string(), json!(now));
+                        confirmed_here = true;
+                    }
+                } else {
+                    arr.remove(idx);
+                    removed_pre = true;
+                    if arr.is_empty() {
+                        if let Some(obj) = marker.as_object_mut() {
+                            obj.remove("pending_clean_wt_removals");
+                        }
+                    }
+                }
+            }
+        }
+        if wt_absent {
+            if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
+                marker,
+                now,
+                None,
+                transcript_path,
+            ) {
+                *marker = reconciled;
+                return Some(true);
+            }
+        }
+        if confirmed_here {
+            // INVARIANT: Keep `"confirmed"` persisted even if a parallel sibling `PostToolUse` has not yet run so the sibling's `PostToolUse` reconciles both together.
+            return Some(true);
+        }
+        removed_pre.then_some(false)
+    })
 }
 
 pub fn evaluate_post_tool_use(payload: &Value) -> i32 {
