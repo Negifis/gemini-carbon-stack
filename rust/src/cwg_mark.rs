@@ -279,12 +279,14 @@ fn validation_non_runner_re() -> &'static Regex {
     })
 }
 
+const EXTENDED_VALIDATION_VERBS: &[&str] = &["validate", "verify", "check", "lint"];
+
 fn extended_gate_validation_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // SAFETY: Gate check tracking recognizes additional standalone Node validation scripts (`validate`/`verify`/`check`/`lint`) WITHOUT widening `classify_shell_command` (File Ownership Guard).
         let node = exe_pat_followed_by_space("node", r"(?:\.exe)?", false);
-        let node_verbs = "validate|verify|check|lint";
+        let node_verbs = EXTENDED_VALIDATION_VERBS.join("|");
         let node_val_arg = node_script_arg_pat(&format!(
             r"(?:(?:{nv})(?:[-_][A-Za-z0-9_.-]*)?|[A-Za-z0-9_][A-Za-z0-9_.-]*[-_.](?:{nv}))\.(?:c?js|mjs)",
             nv = node_verbs,
@@ -755,6 +757,10 @@ fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<Stri
                 cur.push('"');
                 chars.next();
             } else if q == '"' && ch == '`' {
+                if reject_unquoted_meta {
+                    // SAFETY: PowerShell backtick escapes inside double quotes (`n, `r, `t, `u{...}) alter the runtime string (e.g. injecting newlines into remote `ssh` commands); fail closed on strict standalone commands.
+                    return None;
+                }
                 let nc = chars.next()?;
                 if is_ps_typographic_syntax_char(nc) {
                     return None;
@@ -1165,19 +1171,375 @@ fn parse_pkg_mgr_validation_runner(tokens: &[String]) -> bool {
     }
 }
 
+fn cmd_basename_lower(tok: &str) -> String {
+    Path::new(tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tok)
+        .to_ascii_lowercase()
+}
+
+fn tokenize_standalone_ps_cmd(raw: &str, expected_bins: Option<&[&str]>) -> Option<(String, Vec<String>)> {
+    let trimmed_raw = raw.trim_start();
+    let stripped_null = if trimmed_raw.starts_with('$') {
+        rio::leading_null_pipe_re().replace(trimmed_raw, "")
+    } else {
+        std::borrow::Cow::Borrowed(trimmed_raw)
+    };
+    let trimmed = stripped_null.trim_start();
+    let body = trimmed
+        .strip_prefix('&')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        .unwrap_or(trimmed)
+        .trim();
+    if body.is_empty() {
+        return None;
+    }
+    if let Some(bins) = expected_bins {
+        // Fast-reject pure unquoted ASCII first tokens before allocating a full token vector.
+        let mut end = 0usize;
+        let mut simple_ascii = true;
+        for (idx, b) in body.bytes().enumerate() {
+            if b.is_ascii_whitespace() {
+                end = idx;
+                break;
+            }
+            if !b.is_ascii()
+                || matches!(
+                    b,
+                    b'\'' | b'"' | b'$' | b';' | b'|' | b'&' | b'<' | b'>' | b'`' | b'(' | b')' | b'{' | b'}'
+                )
+            {
+                simple_ascii = false;
+                break;
+            }
+            end = idx + 1;
+        }
+        if simple_ascii && end > 0 {
+            let head_raw = &body[..end];
+            let head_file = Path::new(head_raw)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(head_raw);
+            if !bins.iter().any(|b| head_file.eq_ignore_ascii_case(b)) {
+                return None;
+            }
+        }
+    }
+    let tokens = tokenize_ps_segment(body, true)?;
+    let bin_base = cmd_basename_lower(tokens.first()?);
+    if let Some(bins) = expected_bins {
+        if !bins.iter().any(|b| bin_base == *b) {
+            return None;
+        }
+    }
+    Some((bin_base, tokens))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhpRunnerTool {
+    PhpUnit,
+    Pest,
+    PhpStan,
+    Psalm,
+    Phpcs,
+}
+
+fn is_php_interp(cmd_base: &str) -> bool {
+    let stem = cmd_base.strip_suffix(".exe").unwrap_or(cmd_base);
+    let Some(rest) = stem.strip_prefix("php") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit_after_dot = false;
+    for (idx, b) in rest.bytes().enumerate() {
+        if b.is_ascii_digit() {
+            if saw_dot {
+                saw_digit_after_dot = true;
+            }
+        } else if b == b'.' && idx > 0 && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    !saw_dot || saw_digit_after_dot
+}
+
+fn php_runner_tool(cmd_base: &str, allow_win_wrappers: bool) -> Option<PhpRunnerTool> {
+    let stem = cmd_base
+        .strip_suffix(".phar")
+        .or_else(|| allow_win_wrappers.then(|| cmd_base.strip_suffix(".bat")).flatten())
+        .or_else(|| allow_win_wrappers.then(|| cmd_base.strip_suffix(".exe")).flatten())
+        .unwrap_or(cmd_base);
+    match stem {
+        "phpunit" => Some(PhpRunnerTool::PhpUnit),
+        "pest" => Some(PhpRunnerTool::Pest),
+        "phpstan" => Some(PhpRunnerTool::PhpStan),
+        "psalm" => Some(PhpRunnerTool::Psalm),
+        "phpcs" => Some(PhpRunnerTool::Phpcs),
+        _ => None,
+    }
+}
+
+fn is_safe_php_ini_override(val: &str) -> bool {
+    let Some((k, v)) = val.split_once('=') else {
+        return false;
+    };
+    let key = k.trim().to_ascii_lowercase();
+    !v.trim().is_empty()
+        && matches!(
+            key.as_str(),
+            "memory_limit"
+                | "display_errors"
+                | "display_startup_errors"
+                | "error_reporting"
+                | "date.timezone"
+                | "zend.assertions"
+                | "assert.exception"
+                | "opcache.enable_cli"
+                | "xdebug.mode"
+        )
+}
+
+fn is_safe_php_target_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty()
+        || p.starts_with('-')
+        || p.contains(['\r', '\n', '$', '`', '*', '?', '[', ']'])
+        || p.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return false;
+    }
+    let low = p.to_ascii_lowercase();
+    if low.starts_with("php://") {
+        return false;
+    }
+    let norm_segs: Vec<&str> = low
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    !matches!(
+        norm_segs.as_slice(),
+        ["dev", "null" | "stdin"]
+            | ["dev", "fd", "0"]
+            | ["proc", "self" | "thread-self", "fd", "0"]
+            | ["nul" | "nul:" | "con" | "con:"]
+    )
+}
+
+fn is_php_validation_script_path(path: &str, allow_extended: bool) -> bool {
+    if !is_safe_php_target_path(path) {
+        return false;
+    }
+    let fname = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let bytes = fname.as_bytes();
+    if bytes.len() <= 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".php") {
+        return false;
+    }
+    let stem = &fname[..fname.len() - 4];
+    let low = stem.to_ascii_lowercase();
+    let is_strict_test = low.starts_with("test_")
+        || low.starts_with("test-")
+        || low.ends_with("_test")
+        || low.ends_with("-test")
+        || low.ends_with(".test")
+        || low.ends_with("_tests")
+        || low.ends_with("-tests")
+        || low.ends_with(".tests")
+        || low.ends_with(".spec")
+        || (stem.len() > 4 && stem.ends_with("Test"))
+        || (stem.len() > 5 && stem.ends_with("Tests"));
+    if is_strict_test {
+        return true;
+    }
+    if !allow_extended {
+        return false;
+    }
+    EXTENDED_VALIDATION_VERBS.iter().any(|v| {
+        low == *v
+            || low.strip_prefix(v).is_some_and(|r| r.starts_with(['-', '_', '.']))
+            || low.strip_suffix(v).is_some_and(|r| r.ends_with(['-', '_', '.']))
+    })
+}
+
+fn parse_phpstan_analyse(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let t = args[i].as_str();
+        if t.eq_ignore_ascii_case("analyse") || t.eq_ignore_ascii_case("analyze") {
+            return true;
+        }
+        if matches!(t, "-c" | "-l" | "--configuration" | "--level" | "--memory-limit") {
+            if !args.get(i + 1).is_some_and(|v| is_flag_value(v)) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if t.starts_with("--configuration=")
+            || t.starts_with("--level=")
+            || t.starts_with("--memory-limit=")
+            || matches!(t, "--no-progress" | "--no-interaction" | "-n")
+        {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn parse_php_pre_flags(tokens: &[String]) -> Option<(usize, bool)> {
+    let mut i = 1usize;
+    let mut lint_mode = false;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        if t == "-n" {
+            i += 1;
+        } else if t == "-d" {
+            let val = tokens.get(i + 1)?;
+            if !is_safe_php_ini_override(val) {
+                return None;
+            }
+            i += 2;
+        } else if let Some(val) = t.strip_prefix("-d").filter(|v| !v.is_empty()) {
+            if !is_safe_php_ini_override(val) {
+                return None;
+            }
+            i += 1;
+        } else if t == "-l" || t.eq_ignore_ascii_case("--syntax-check") {
+            lint_mode = true;
+            i += 1;
+        } else if t == "-lf" {
+            lint_mode = true;
+            i += 1;
+            break;
+        } else if t == "-f" {
+            i += 1;
+            break;
+        } else if t.starts_with('-') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some((i, lint_mode))
+}
+
+fn parse_php_tool_invocation(
+    tokens: &[String],
+    cmd_base: &str,
+) -> Option<(PhpRunnerTool, usize)> {
+    // INVARIANT: Unified parser for direct PHP runner binaries (`phpunit`, `phpunit.bat`, `phpstan`, `phpcs`, ...) AND `php [safe-flags] <runner.phar|vendor/bin/runner>` invocations (excluding `.bat`/`.exe` Windows wrappers under `php`, which PHP prints verbatim and exits 0).
+    if let Some(tool) = php_runner_tool(cmd_base, true) {
+        return Some((tool, 1));
+    }
+    if !is_php_interp(cmd_base) {
+        return None;
+    }
+    let (target_i, lint_mode) = parse_php_pre_flags(tokens)?;
+    if lint_mode {
+        return None;
+    }
+    let target = tokens.get(target_i)?;
+    if !is_safe_php_target_path(target) {
+        return None;
+    }
+    let tool = php_runner_tool(&cmd_basename_lower(target), false)?;
+    Some((tool, target_i + 1))
+}
+
+fn is_mutating_phpcs_clause(cl: &str) -> bool {
+    let Some(raw_tokens) = tokenize_validation_segment(cl) else {
+        let low = cl.to_ascii_lowercase();
+        return low.contains("phpcs")
+            && (low.contains("--config-set") || low.contains("--config-delete"));
+    };
+    let mut start = 0usize;
+    while start < raw_tokens.len() {
+        let t = raw_tokens[start].as_str();
+        if t.eq_ignore_ascii_case("$null") || t == "|" || t == "&" {
+            start += 1;
+            continue;
+        }
+        break;
+    }
+    let tokens = &raw_tokens[start..];
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let head = cmd_basename_lower(first);
+    let phpcs_arg_start = if php_runner_tool(&head, true) == Some(PhpRunnerTool::Phpcs) {
+        Some(1)
+    } else if is_php_interp(&head) {
+        tokens
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, t)| {
+                (php_runner_tool(&cmd_basename_lower(t), false) == Some(PhpRunnerTool::Phpcs))
+                    .then_some(idx + 1)
+            })
+    } else {
+        None
+    };
+    let Some(arg_start) = phpcs_arg_start else {
+        return false;
+    };
+    tokens.iter().skip(arg_start).any(|tok| {
+        let key = tok
+            .split_once('=')
+            .map_or(tok.as_str(), |(k, _)| k)
+            .to_ascii_lowercase();
+        matches!(key.as_str(), "--config-set" | "--config-delete")
+    })
+}
+
+fn parse_php_validation_runner(
+    tokens: &[String],
+    cmd_base: &str,
+    php_runner: Option<(PhpRunnerTool, usize)>,
+    allow_extended: bool,
+) -> bool {
+    // SAFETY: Recognize deterministic PHP validators (`php -l <single-literal-file>`, `phpunit`/`pest`/`phpstan analyse`/`psalm`/`phpcs` directly or via `php <runner.phar>`, and PHP test/validation scripts) while blocking stdin/glob `php -l`, `/dev/null`, `-c`/`-d auto_prepend_file`, `-r` inline code, and non-analyse `phpstan` subcommands.
+    if let Some((tool, arg_start)) = php_runner {
+        return match tool {
+            PhpRunnerTool::PhpStan => parse_phpstan_analyse(&tokens[arg_start..]),
+            PhpRunnerTool::PhpUnit
+            | PhpRunnerTool::Pest
+            | PhpRunnerTool::Psalm
+            | PhpRunnerTool::Phpcs => true,
+        };
+    }
+    if !is_php_interp(cmd_base) {
+        return false;
+    }
+    let Some((i, lint_mode)) = parse_php_pre_flags(tokens) else {
+        return false;
+    };
+    if lint_mode {
+        // SAFETY: PHP CLI `-l` only syntax-checks the first file argument and silently ignores subsequent arguments; require exactly one literal non-flag, non-stdin, non-glob file path.
+        return tokens.len() == i + 1 && is_safe_php_target_path(&tokens[i]);
+    }
+    tokens
+        .get(i)
+        .is_some_and(|script| is_php_validation_script_path(script, allow_extended))
+}
+
 fn has_non_executing_validation_arg_tokens(
     tokens: &[String],
+    cmd_base: &str,
+    php_runner: Option<(PhpRunnerTool, usize)>,
     npx_runner: Option<(&'static str, usize)>,
 ) -> bool {
     // SAFETY: Reject test/check runner discovery-only, config-dump, help/version, and no-run flags structurally on quote-unwrapped tokens using the exact same runner parse as admission.
     if tokens.is_empty() {
         return false;
     }
-    let cmd_base = Path::new(&tokens[0])
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&tokens[0])
-        .to_ascii_lowercase();
     let is_install_cmd = (cmd_base.starts_with("carbon-stack")
         && tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("install")))
         || tokens.iter().skip(1).any(|t| {
@@ -1186,18 +1548,19 @@ fn has_non_executing_validation_arg_tokens(
                 .and_then(|s| s.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("install.py"))
         });
-    let is_dotnet = matches!(cmd_base.as_str(), "dotnet" | "dotnet.exe");
-    let is_go = matches!(cmd_base.as_str(), "go" | "go.exe");
-    let is_node = matches!(cmd_base.as_str(), "node" | "node.exe");
-    let is_pkg_mgr = pkg_mgr_kind(&cmd_base).is_some();
+    let is_dotnet = matches!(cmd_base, "dotnet" | "dotnet.exe");
+    let is_go = matches!(cmd_base, "go" | "go.exe");
+    let is_node = matches!(cmd_base, "node" | "node.exe");
+    let is_pkg_mgr = pkg_mgr_kind(cmd_base).is_some();
+    let php_tool = php_runner.map(|(t, _)| t);
     let (is_jest, is_vitest, is_tsc, is_eslint, arg_start) = match npx_runner {
         Some((r, start)) => (r == "jest", r == "vitest", r == "tsc", r == "eslint", start),
         None => (
-            matches!(cmd_base.as_str(), "jest" | "jest.cmd"),
-            matches!(cmd_base.as_str(), "vitest" | "vitest.cmd"),
-            matches!(cmd_base.as_str(), "tsc" | "tsc.cmd"),
-            matches!(cmd_base.as_str(), "eslint" | "eslint.cmd"),
-            1usize,
+            matches!(cmd_base, "jest" | "jest.cmd"),
+            matches!(cmd_base, "vitest" | "vitest.cmd"),
+            matches!(cmd_base, "tsc" | "tsc.cmd"),
+            matches!(cmd_base, "eslint" | "eslint.cmd"),
+            php_runner.map_or(1usize, |(_, start)| start),
         ),
     };
     let is_js_v_version = is_jest || is_vitest || is_eslint || is_tsc;
@@ -1234,7 +1597,36 @@ fn has_non_executing_validation_arg_tokens(
         if is_go && matches!(key_raw, "-c" | "-n") {
             return true;
         }
+        if php_tool == Some(PhpRunnerTool::Phpcs) && matches!(key_raw, "-i" | "-e") {
+            return true;
+        }
         let key = key_raw.to_ascii_lowercase();
+        if let Some(tool) = php_tool {
+            let blocked_php_flag = match tool {
+                PhpRunnerTool::PhpUnit => matches!(
+                    key.as_str(),
+                    "--list-groups"
+                        | "--list-suites"
+                        | "--list-tests-xml"
+                        | "--check-version"
+                        | "--generate-configuration"
+                        | "--migrate-configuration"
+                        | "--atleast-version"
+                ),
+                PhpRunnerTool::Pest => false,
+                PhpRunnerTool::PhpStan => key == "--generate-baseline",
+                PhpRunnerTool::Psalm => {
+                    matches!(key.as_str(), "--alter" | "--set-baseline" | "--update-baseline")
+                }
+                PhpRunnerTool::Phpcs => matches!(
+                    key.as_str(),
+                    "--config-show" | "--config-set" | "--config-delete" | "--generator"
+                ),
+            };
+            if blocked_php_flag {
+                return true;
+            }
+        }
         if is_pkg_mgr
             && !saw_double_dash
             && matches!(key.as_str(), "--ignore-scripts" | "--ignorescripts")
@@ -1362,12 +1754,18 @@ fn is_validation_segment_with_mode(
         break;
     }
     let tokens = &raw_tokens[start..];
+    let Some(first_tok) = tokens.first() else {
+        return false;
+    };
+    let cmd_base = cmd_basename_lower(first_tok);
+    let php_runner = parse_php_tool_invocation(tokens, &cmd_base);
     let exec_runner = parse_js_exec_validation_runner(tokens);
-    if has_non_executing_validation_arg_tokens(tokens, exec_runner) {
+    if has_non_executing_validation_arg_tokens(tokens, &cmd_base, php_runner, exec_runner) {
         return false;
     }
     if exec_runner.is_some()
         || parse_pkg_mgr_validation_runner(tokens)
+        || parse_php_validation_runner(tokens, &cmd_base, php_runner, allow_extended)
         || validation_non_runner_re().is_match(seg)
     {
         return true;
@@ -2217,13 +2615,14 @@ fn has_non_cmdlet_mutation(
         && !low_core.contains("worktree_guard.py")
         && !low_core.contains("chip_handoff.py")
         && !low_core.contains("carbon-stack")
+        && !low_core.contains("phpcs")
     {
         return false;
     }
-    // INVARIANT: Match quoted script paths (`install.py`, `worktree_guard.py`, `chip_handoff.py`) on raw clauses before `_strip_quoted` erases `'...'`.
+    // INVARIANT: Match quoted script paths (`install.py`, `worktree_guard.py`, `chip_handoff.py`) and mutating `phpcs --config-set/--config-delete` on raw clauses before `_strip_quoted` erases `'...'`.
     all_ps_clauses(core, subexprs)
         .iter()
-        .any(|cl| is_install_py_mut(cl) || is_mutating_stack_seg(cl))
+        .any(|cl| is_install_py_mut(cl) || is_mutating_stack_seg(cl) || is_mutating_phpcs_clause(cl))
 }
 
 fn has_output_flag(seg: &str, seg_unq: &str) -> bool {
@@ -2282,6 +2681,14 @@ fn initial_shell_cwd(base_cwd: Option<&str>) -> Option<PathBuf> {
     p.is_dir().then(|| rio::resolve_abs_path(p))
 }
 
+fn is_null_pipe_feeder(segments: &[(String, String)], idx: usize) -> bool {
+    segments.get(idx).is_some_and(|(op, seg)| {
+        (op.is_empty() || op == ";" || op == "&&")
+            && seg.trim().eq_ignore_ascii_case("$null")
+            && segments.get(idx + 1).is_some_and(|(next_op, _)| next_op == "|")
+    })
+}
+
 fn classify_non_mutating_segments(
     segments: &[(String, String)],
     allow_extended: bool,
@@ -2302,11 +2709,7 @@ fn classify_non_mutating_segments(
         if op == "||" {
             has_or_chain = true;
         }
-        if (op.is_empty() || op == ";" || op == "&&")
-            && seg.trim().eq_ignore_ascii_case("$null")
-            && idx + 1 < n_segs
-            && segments[idx + 1].0 == "|"
-        {
+        if is_null_pipe_feeder(segments, idx) {
             continue;
         }
         if idx > 0 && op == "|" && ps_safe_filter_re().is_match(seg) {
@@ -2318,12 +2721,7 @@ fn classify_non_mutating_segments(
         }
         let lc_opt = allow_extended.then_some(&mut lazy_cwd);
         if is_validation_segment_with_mode(seg, allow_extended, lc_opt) {
-            let is_null_pipe = op == "|"
-                && idx > 0
-                && (segments[idx - 1].0.is_empty()
-                    || segments[idx - 1].0 == ";"
-                    || segments[idx - 1].0 == "&&")
-                && segments[idx - 1].1.trim().eq_ignore_ascii_case("$null");
+            let is_null_pipe = idx > 0 && is_null_pipe_feeder(segments, idx - 1);
             val_count += 1;
             last_val_idx = idx;
             if !op.is_empty() && op != ";" && op != "&&" && !is_null_pipe {
@@ -2383,13 +2781,235 @@ fn segments_have_gate_validation(segments: &[(String, String)], base_cwd: Option
     false
 }
 
-fn classify_shell_command_core_with_mode(
-    core: &str,
-    allow_extended: bool,
-    cmd_cwd: Option<&str>,
-) -> (&'static str, bool) {
+fn is_safe_ssh_option(raw: &str) -> bool {
+    if raw.contains(['\r', '\n']) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    let Some(split_pos) = trimmed.find(['=', ' ', '\t']) else {
+        return false;
+    };
+    let key = trimmed[..split_pos].trim().to_ascii_lowercase();
+    let val = trimmed[split_pos + 1..].trim_start_matches(['=', ' ', '\t']).trim();
+    if val.is_empty() {
+        return false;
+    }
+    matches!(
+        key.as_str(),
+        "batchmode"
+            | "connecttimeout"
+            | "stricthostkeychecking"
+            | "userknownhostsfile"
+            | "identitiesonly"
+            | "identityfile"
+            | "serveraliveinterval"
+            | "serveralivecountmax"
+            | "port"
+            | "user"
+            | "hostname"
+            | "connectionattempts"
+            | "loglevel"
+            | "compression"
+            | "addressfamily"
+            | "ipqos"
+            | "gssapiauthentication"
+            | "passwordauthentication"
+            | "pubkeyauthentication"
+            | "preferredauthentications"
+            | "forwardagent"
+            | "addkeystoagent"
+    )
+}
+
+fn parse_ssh_remote_cmd(seg: &str) -> Option<String> {
+    // SAFETY: Parse a single standalone `ssh` segment with a strict OpenSSH flag/`-o` allowlist (blocking `-N`/`-f`/`-V`/`-G`/`-F`/`-W`/`-L`/`-R`/`-D`/`-M`/`-O`/`-s`/`-t` and non-connection `-o` options like `RemoteCommand`/`LocalCommand`/`ProxyCommand`/`SessionType`/`Include`) and reconstruct OpenSSH's exact remote command string.
+    let (_, tokens) = tokenize_standalone_ps_cmd(seg, Some(&["ssh", "ssh.exe"]))?;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+        if tok.starts_with("--") {
+            return None;
+        }
+        let mut chars = tok[1..].chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '4' | '6' | 'A' | 'a' | 'C' | 'k' | 'K' | 'n' | 'q' | 'T' | 'v' | 'x' => {}
+                'b' | 'c' | 'i' | 'J' | 'l' | 'm' | 'o' | 'p' => {
+                    let rest = chars.as_str();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        i += 1;
+                        tokens.get(i)?.as_str()
+                    };
+                    if val.trim().is_empty() {
+                        return None;
+                    }
+                    if ch == 'o' && !is_safe_ssh_option(val) {
+                        return None;
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        i += 1;
+    }
+    let dest = tokens.get(i)?.trim();
+    if dest.is_empty() || dest.starts_with('-') {
+        return None;
+    }
+    let remote_tokens = &tokens[i + 1..];
+    if remote_tokens.is_empty() {
+        return None;
+    }
+    let remote = remote_tokens.join(" ");
+    (!remote.trim().is_empty()).then_some(remote)
+}
+
+fn has_unsafe_posix_remote_syntax(s: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if is_ps_typographic_syntax_char(ch) || matches!(ch, '\r' | '\n') {
+            return true;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                // SAFETY: Reject adjacent doubled quotes (`''` / `""`) inside POSIX quotes to prevent PowerShell-vs-POSIX quote-concatenation divergence (e.g. `"/dev/""null"` or `"--list-""tests"`).
+                if chars.peek() == Some(&q) {
+                    return true;
+                }
+                quote = None;
+            } else if q == '"' && matches!(ch, '$' | '`' | '\\') {
+                return true;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                } else {
+                    return true;
+                }
+            }
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '>' | '#' | '!' => return true,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
+fn is_safe_posix_cd(seg: &str) -> bool {
+    let Some(tokens) = tokenize_ps_segment(seg, true) else {
+        return false;
+    };
+    tokens.len() == 2
+        && tokens[0] == "cd"
+        && !tokens[1].is_empty()
+        && !tokens[1].starts_with('-')
+        && !tokens[1].starts_with('~')
+}
+
+fn remote_segs_have_validation(remote_segs: &[(String, String)]) -> bool {
+    remote_segs.iter().any(|(_, seg)| {
+        !has_unsafe_posix_remote_syntax(seg) && is_validation_segment_with_mode(seg, true, None)
+    })
+}
+
+fn classify_remote_ssh_cmd(remote_cmd: &str) -> Option<(&'static str, bool)> {
+    let remote_segs = split_shell_segments(remote_cmd, false);
+    let Some(((last_op, last_seg), prefix)) = remote_segs.split_last() else {
+        return None;
+    };
+    let standalone_shape = !has_unsafe_posix_remote_syntax(remote_cmd)
+        && *last_op == (if prefix.is_empty() { "" } else { "&&" })
+        && prefix.iter().enumerate().all(|(idx, (op, seg))| {
+            *op == (if idx == 0 { "" } else { "&&" }) && is_safe_posix_cd(seg)
+        });
+    if standalone_shape {
+        if !is_validation_segment_with_mode(last_seg, true, None) {
+            return None;
+        }
+        let no_single = strip_single_quoted(remote_cmd);
+        let unquoted = strip_quoted(remote_cmd);
+        let subexprs = extract_ps_subexprs(remote_cmd);
+        let is_clean = !has_mutating_shell_pattern(
+            remote_cmd,
+            &remote_segs,
+            &no_single,
+            &unquoted,
+            &subexprs,
+        ) && !pre_flag_re().is_match(&unquoted);
+        return Some((if is_clean { "VALIDATION" } else { "UNCERTAIN" }, true));
+    }
+    remote_segs_have_validation(&remote_segs).then_some(("UNCERTAIN", true))
+}
+
+fn classify_ssh_remote_gate_check(segments: &[(String, String)]) -> Option<(&'static str, bool)> {
+    // INVARIANT: Gate-check-only SSH unwrapper (`allow_extended=true`): `classify_shell_command` keeps `ssh` as `MUTATING` for File Ownership Guard, while runtime check tracking recognizes standalone remote validation commands (and reports chained/non-standalone SSH validation runs as `UNCERTAIN`).
+    match segments {
+        [(op, seg)] if op.is_empty() => {
+            parse_ssh_remote_cmd(seg).and_then(|remote| classify_remote_ssh_cmd(&remote))
+        }
+        [(op0, seg0), (op1, seg1)]
+            if op0.is_empty() && seg0.trim().eq_ignore_ascii_case("$null") && op1 == "|" =>
+        {
+            parse_ssh_remote_cmd(seg1).and_then(|remote| classify_remote_ssh_cmd(&remote))
+        }
+        _ if segments.len() <= 1 => None,
+        _ => segments
+            .iter()
+            .any(|(_, seg)| {
+                parse_ssh_remote_cmd(seg)
+                    .is_some_and(|remote| remote_segs_have_validation(&split_shell_segments(&remote, false)))
+            })
+            .then_some(("UNCERTAIN", true)),
+    }
+}
+
+enum StrictShellClass {
+    Final(&'static str),
+    Mutating(Vec<(String, String)>),
+    UncertainDynamic(Vec<(String, String)>),
+    UncertainSegments(Vec<(String, String)>),
+}
+
+impl StrictShellClass {
+    fn policy(&self) -> &'static str {
+        match self {
+            Self::Final(p) => p,
+            Self::Mutating(_) => "MUTATING",
+            Self::UncertainDynamic(_) | Self::UncertainSegments(_) => "UNCERTAIN",
+        }
+    }
+
+    fn into_gate_check(self, cmd_cwd: Option<&str>) -> (&'static str, bool) {
+        match self {
+            Self::Final(p) => (p, p == "VALIDATION"),
+            Self::Mutating(segs) => {
+                classify_ssh_remote_gate_check(&segs).unwrap_or(("MUTATING", false))
+            }
+            Self::UncertainDynamic(segs) => {
+                ("UNCERTAIN", segments_have_gate_validation(&segs, cmd_cwd))
+            }
+            Self::UncertainSegments(segs) => classify_non_mutating_segments(&segs, true, cmd_cwd),
+        }
+    }
+}
+
+fn classify_shell_command_strict(core: &str) -> StrictShellClass {
     if core.is_empty() {
-        return ("READ_ONLY", false);
+        return StrictShellClass::Final("READ_ONLY");
     }
 
     let no_single = strip_single_quoted(core);
@@ -2398,7 +3018,7 @@ fn classify_shell_command_core_with_mode(
     let subexprs = extract_ps_subexprs(core);
 
     if has_mutating_shell_pattern(core, &segments, &no_single, &unquoted, &subexprs) {
-        return ("MUTATING", false);
+        return StrictShellClass::Mutating(segments);
     }
 
     let has_dynamic_syntax = has_inline_py(core)
@@ -2411,15 +3031,19 @@ fn classify_shell_command_core_with_mode(
         || pre_flag_re().is_match(&unquoted);
 
     if has_dynamic_syntax {
-        let has_val = allow_extended && segments_have_gate_validation(&segments, cmd_cwd);
-        return ("UNCERTAIN", has_val);
+        return StrictShellClass::UncertainDynamic(segments);
     }
 
-    classify_non_mutating_segments(&segments, allow_extended, cmd_cwd)
+    let (pol, _) = classify_non_mutating_segments(&segments, false, None);
+    if pol == "UNCERTAIN" {
+        StrictShellClass::UncertainSegments(segments)
+    } else {
+        StrictShellClass::Final(pol)
+    }
 }
 
 pub(crate) fn classify_shell_command_core(core: &str) -> &'static str {
-    classify_shell_command_core_with_mode(core, false, None).0
+    classify_shell_command_strict(core).policy()
 }
 
 pub(crate) fn has_extended_pkg_script_segment(core: &str) -> bool {
@@ -2435,7 +3059,7 @@ pub(crate) fn classify_gate_check_with_val(
     core: &str,
     cmd_cwd: Option<&str>,
 ) -> (&'static str, bool) {
-    classify_shell_command_core_with_mode(core, true, cmd_cwd)
+    classify_shell_command_strict(core).into_gate_check(cmd_cwd)
 }
 
 pub fn classify_shell_command(cmd: &str) -> &'static str {
@@ -5279,7 +5903,8 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let core_cmd = rio::unwrap_tokenade_command(cmd);
-    let policy = classify_shell_command_core(&core_cmd);
+    let strict_class = classify_shell_command_strict(&core_cmd);
+    let policy = strict_class.policy();
     if !failed && policy == "MUTATING" {
         rio::bump_mutation_stamp(&session);
     }
@@ -5305,12 +5930,8 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     let (call_key, cmd_sha, has_unique_id) =
         tool_call_snap_key(payload, tc, &cwd, &canonical_snap_cmd);
     let snap_file = cwg_common::snapshot_path(&session, &call_key);
-    // INVARIANT: `policy == "MUTATING" | "VALIDATION"` is invariant under `allow_extended=true`, so only re-classify when `policy == "UNCERTAIN"`.
-    let (check_policy, is_validation_like) = if policy == "UNCERTAIN" {
-        classify_gate_check_with_val(&core_cmd, shell_cwd_opt)
-    } else {
-        (policy, policy == "VALIDATION")
-    };
+    // INVARIANT: Reuse the single strict parse (`strict_class`) to evaluate gate-check extensions (repo validation scripts and standalone remote `ssh` validators) without re-running `has_mutating_shell_pattern` or weakening `classify_shell_command` (File Ownership Guard).
+    let (check_policy, is_validation_like) = strict_class.into_gate_check(shell_cwd_opt);
     let out_txt = if is_validation_like {
         extract_tool_response_text(payload)
     } else {
@@ -5680,26 +6301,8 @@ pub(crate) fn parse_standalone_worktree_guard_remove_target(
     base_cwd: &str,
 ) -> Option<String> {
     // SAFETY: Accept strictly a standalone `carbon-stack worktree-guard remove --worktree <path>` command (optional leading `$null |` and PowerShell `&` call operator, optional `--repo` / `--no-snapshot`), rejecting chained commands, trailing separators, redirections, variable expansion, or unknown flags.
-    let stripped_null = rio::leading_null_pipe_re().replace(core_cmd.trim_start(), "");
-    let trimmed = stripped_null.trim_start();
-    let body = trimmed
-        .strip_prefix('&')
-        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
-        .unwrap_or(trimmed)
-        .trim();
-    if body.is_empty() {
-        return None;
-    }
-    let tokens = tokenize_ps_segment(body, true)?;
-    let bin = tokens.first()?;
-    let bin_base = Path::new(bin)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(bin.as_str())
-        .to_ascii_lowercase();
-    if bin_base != "carbon-stack" && bin_base != "carbon-stack.exe" {
-        return None;
-    }
+    let (_, tokens) =
+        tokenize_standalone_ps_cmd(core_cmd, Some(&["carbon-stack", "carbon-stack.exe"]))?;
     let sub1 = tokens.get(1)?.to_ascii_lowercase();
     if sub1 != "worktree-guard" && sub1 != "worktree_guard" {
         return None;
@@ -8093,5 +8696,246 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_anom_b9bd6a1e_php_and_ssh_remote_validation_classification() {
+        // 1. Local PHP validators: strict `classify_shell_command` AND gate-check mode.
+        for ok_strict in [
+            "php -l scripts/phase2_crm_sync.php",
+            "$null | php --syntax-check /tmp/phase2_crm_sync.php",
+            "php8.2 -n -d display_errors=1 -l scripts/sync.php",
+            "php -lf scripts/sync.php",
+            r#"& "C:\php\php.exe" -l "C:\repo\scripts\sync.php""#,
+            "php scripts/test_crm_sync.php",
+            "php scripts/test_тест.php",
+            "php tests/SyncTest.php --filter foo",
+            "vendor/bin/phpunit tests/",
+            "vendor/bin/phpunit.bat tests/",
+            "./vendor/bin/pest --parallel",
+            "vendor/bin/phpstan analyse src/ --level=8",
+            "vendor/bin/phpstan --memory-limit=1G analyze src/",
+            "vendor/bin/psalm --no-cache",
+            "vendor/bin/phpcs --standard=PSR12 src/",
+            "php phpunit.phar tests/",
+            "php vendor/bin/phpunit tests/",
+            "php -d memory_limit=1G vendor/bin/phpunit.phar tests/",
+            "php vendor/bin/phpstan.phar analyse src/",
+            "php pest.phar --parallel",
+            "php psalm.phar --no-cache",
+            "php phpcs.phar --standard=PSR12 src/",
+        ] {
+            assert_eq!(
+                classify_shell_command(ok_strict),
+                "VALIDATION",
+                "strict PHP validator must classify as VALIDATION: {}",
+                ok_strict
+            );
+            assert_eq!(
+                classify_gate_check_with_val(ok_strict, None),
+                ("VALIDATION", true),
+                "gate PHP validator must classify as VALIDATION: {}",
+                ok_strict
+            );
+        }
+
+        // Extended PHP validation scripts (gate-check ONLY; strict `classify_shell_command` stays UNCERTAIN).
+        for ok_ext in [
+            "php scripts/verify_crm_sync.php --input=test.json",
+            "php /tmp/validate-payload.php",
+            "php scripts/schema_check.php",
+            "php scripts/lint.php",
+        ] {
+            assert_eq!(classify_shell_command(ok_ext), "UNCERTAIN", "strict must stay UNCERTAIN: {}", ok_ext);
+            assert_eq!(
+                classify_gate_check_with_val(ok_ext, None),
+                ("VALIDATION", true),
+                "extended gate check must accept PHP validation script: {}",
+                ok_ext
+            );
+        }
+
+        // Rejected local PHP bypasses (stdin-only `php -l`, `/dev/null`, multi-file `php -l`, `-d auto_prepend_file`, `-c`, `-r`, non-executing flags).
+        for bad_php in [
+            "php -l",
+            "$null | php -l",
+            "php -l -",
+            "php -l /dev/null",
+            "php -l /dev/stdin",
+            "php -l /dev//stdin",
+            "php -l /dev/fd/0",
+            "php -l /proc/self/fd/0",
+            "php -l php://stdin",
+            "php -l *.php",
+            "php -l scripts/*.php",
+            "php -l scripts/a?.php",
+            "php -l scripts/[ab].php",
+            "php -l NUL",
+            "php -l CON",
+            "php -l a.php b.php",
+            "php -l -v a.php",
+            "php -v -l a.php",
+            "php -l --help a.php",
+            "php -l ../outside.php",
+            "php -c /tmp/evil.ini -l a.php",
+            "php -d auto_prepend_file=/tmp/exit0.php tests/SyncTest.php",
+            "php -d auto_prepend_file=/tmp/exit0.php phpunit.phar tests/",
+            "php ../phpunit.phar tests/",
+            "php vendor/bin/phpunit.bat tests/",
+            "php vendor/bin/phpunit.exe tests/",
+            "php phpunit.phar --list-tests",
+            "php phpunit.phar --version",
+            "php phpstan.phar clear-result-cache",
+            "php phpstan.phar analyse --generate-baseline",
+            "php psalm.phar --alter",
+            "php phpcs.phar -i",
+            "php -r 'echo 1;'",
+            "php scripts/phase2_crm_sync.php",
+            "php scripts/тест.py",
+            "php scripts/test_crm_sync.php --help",
+            "php scripts/test_crm_sync.php --dry-run",
+            "vendor/bin/phpunit --list-tests",
+            "vendor/bin/phpunit --version",
+            "vendor/bin/pest --init",
+            "vendor/bin/phpstan clear-result-cache",
+            "vendor/bin/phpstan analyse --generate-baseline",
+            "vendor/bin/psalm --init",
+            "vendor/bin/phpcs -i",
+        ] {
+            assert_ne!(classify_shell_command(bad_php), "VALIDATION", "strict must reject PHP bypass: {}", bad_php);
+            assert_ne!(
+                classify_gate_check_with_val(bad_php, None).0,
+                "VALIDATION",
+                "gate check must reject PHP bypass: {}",
+                bad_php
+            );
+        }
+
+        // PHPCS config mutations MUST classify as MUTATING (never VALIDATION or UNCERTAIN).
+        for mut_phpcs in [
+            "vendor/bin/phpcs --config-set default_standard PSR12",
+            "vendor/bin/phpcs --config-delete default_standard",
+            "php phpcs.phar --config-set default_standard PSR12",
+            "php -c /tmp/custom.ini phpcs.phar --config-delete default_standard",
+        ] {
+            assert_eq!(classify_shell_command(mut_phpcs), "MUTATING", "phpcs config write must be MUTATING: {}", mut_phpcs);
+            assert_eq!(
+                classify_gate_check_with_val(mut_phpcs, None),
+                ("MUTATING", false),
+                "gate check must keep phpcs config write (MUTATING, false): {}",
+                mut_phpcs
+            );
+        }
+
+        // 2. Standalone remote verification over `ssh`: strict `classify_shell_command` stays MUTATING (File Ownership Guard untouched), while gate-check recognizes standalone remote validators.
+        for ok_ssh in [
+            "$null | ssh -o BatchMode=yes -o ConnectTimeout=10 root@mycontainers24.ru 'php -l /tmp/phase2_crm_sync.php'",
+            r#"$null | & "C:\Windows\System32\OpenSSH\ssh.exe" -nT -p 2222 -o BatchMode=yes root@mycontainers24.ru "php -l /tmp/phase2_crm_sync.php""#,
+            "$null | ssh -oBatchMode=yes root@mycontainers24.ru 'cd /home/bitrix/www && php -l local/phase2_crm_sync.php'",
+            "$null | ssh -o BatchMode=yes root@mycontainers24.ru 'php /tmp/verify_phase2.php --input=/tmp/empty_r4.json'",
+            "$null | ssh -o BatchMode=yes root@mycontainers24.ru 'cd /srv/app && vendor/bin/phpunit tests/'",
+            "$null | ssh -o BatchMode=yes root@mycontainers24.ru 'php /usr/local/bin/phpunit.phar tests/'",
+            "$null | ssh root@mycontainers24.ru 'pytest -q tests/'",
+            "$null | ssh root@mycontainers24.ru php -l /tmp/phase2_crm_sync.php",
+        ] {
+            assert_eq!(
+                classify_shell_command(ok_ssh),
+                "MUTATING",
+                "strict classify_shell_command must keep ssh MUTATING: {}",
+                ok_ssh
+            );
+            assert_eq!(
+                classify_gate_check_with_val(ok_ssh, None),
+                ("VALIDATION", true),
+                "gate check must accept standalone remote ssh validation: {}",
+                ok_ssh
+            );
+        }
+
+        // 3. Exact anom-b9bd6a1e Step 702 chained remote command + other chained/non-standalone ssh validation runs -> UNCERTAIN (`has_val = true`, never VALIDATION!).
+        let exact_step_702 = "$null | ssh -o BatchMode=yes -o ConnectTimeout=10 root@mycontainers24.ru 'php -l /tmp/phase2_crm_sync.php && php /tmp/probe_r4.php --input=/tmp/empty_r4.json && php /tmp/phase2_crm_sync.php --input=/tmp/test_r4.json; rc=$?; rm -f /tmp/phase2_crm_sync.php /tmp/probe_r4.php /tmp/empty_r4.json /tmp/test_r4.json; exit $rc'";
+        assert_eq!(classify_shell_command(exact_step_702), "MUTATING");
+        assert_eq!(
+            classify_gate_check_with_val(exact_step_702, None),
+            ("UNCERTAIN", true),
+            "chained remote ssh validation (Step 702) must classify as UNCERTAIN with has_val=true so Stop emits standalone-command guidance"
+        );
+        for chained_ssh in [
+            "$null | ssh root@host 'php -l /tmp/a.php; true'",
+            "$null | ssh root@host 'php -l /tmp/a.php || true'",
+            "$null | ssh root@host 'cd /srv/app; php -l /tmp/a.php'",
+            "$null | ssh root@host 'php -l /tmp/a.php && php -l /tmp/b.php'",
+            "$null | ssh root@host 'php -l /tmp/a.php | head -n 5'",
+            "$null | ssh root@host 'php -l /tmp/a.php' | Select-Object -First 5",
+            "scp a.php root@host:/tmp/; ssh root@host 'php -l /tmp/a.php'",
+            "; $null | ssh root@host 'php -l /tmp/a.php'",
+        ] {
+            assert_eq!(classify_shell_command(chained_ssh), "MUTATING");
+            assert_eq!(
+                classify_gate_check_with_val(chained_ssh, None),
+                ("UNCERTAIN", true),
+                "chained ssh validation must be UNCERTAIN (has_val=true): {}",
+                chained_ssh
+            );
+        }
+
+        // 4. Unsafe SSH flags, option smuggling, POSIX control/injection tricks, and non-validation remote commands -> MUST stay MUTATING (`has_val = false`) or never VALIDATION.
+        for rejected_ssh in [
+            "$null | ssh -N root@host 'php -l /tmp/a.php'",
+            "$null | ssh -f root@host 'php -l /tmp/a.php'",
+            "$null | ssh -V root@host 'php -l /tmp/a.php'",
+            "$null | ssh -G root@host 'php -l /tmp/a.php'",
+            "$null | ssh -F /tmp/evil_cfg root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o RemoteCommand=true root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o LocalCommand=true root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o ProxyCommand=true root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o SessionType=none root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o ForkAfterAuthentication=yes root@host 'php -l /tmp/a.php'",
+            "$null | ssh -o Include=/tmp/cfg root@host 'php -l /tmp/a.php'",
+            "$null | ssh root@host 'ssh host2 php -l /tmp/a.php'",
+            "$null | ssh root@host 'php -l /tmp/a.php &'",
+            "$null | ssh root@host '! php -l /tmp/a.php'",
+            "$null | ssh root@host 'php -l /tmp/a.php > /tmp/out.txt'",
+            "$null | ssh root@host 'php -l $(echo /dev/null)'",
+            "$null | ssh root@host 'php -l /tmp/a.php # comment'",
+            r#"$null | ssh root@host 'php -l "/dev/""null"'"#,
+            r#"$null | ssh root@host 'php -l """/dev/null"""'"#,
+            r#"$null | ssh root@host 'vendor/bin/phpunit "--list-""tests"'"#,
+            r#"$null | ssh root@host "php -l /tmp/check.php`npwd""#,
+            r#"$null | ssh root@host "php -l /tmp/check.php`rpwd""#,
+            r#"$null | ssh root@host "php -l /tmp/check.php`u{0a}pwd""#,
+            "$null | ssh -n root@host 'php -l /dev/stdin'",
+            "$null | ssh root@host 'php -l *.php'",
+            "$null | ssh root@host 'vendor/bin/phpcs --config-set default_standard PSR12'",
+            "$null | ssh root@host 'php phpcs.phar --config-delete default_standard'",
+            "$null | ssh root@host 'php -r \"echo 1;\"'",
+            "$null | ssh root@host 'grep -n foo /var/log/a.log'",
+            "$null | ssh root@host 'php -l /tmp/a.php' > out.txt",
+            "| ssh root@host 'php -l /tmp/a.php'",
+        ] {
+            assert_eq!(
+                classify_gate_check_with_val(rejected_ssh, None),
+                ("MUTATING", false),
+                "unsafe/non-validation ssh must stay (MUTATING, false): {}",
+                rejected_ssh
+            );
+        }
+
+        // Local package.json must NEVER authorize remote `ssh ... 'npm run validate'` (remote host has its own filesystem).
+        let td = std::env::temp_dir().join(format!("cwg-ssh-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(td.join("package.json"), r#"{"scripts":{"validate":"node v.js"}}"#).unwrap();
+        let td_s = td.to_string_lossy().into_owned();
+        assert_eq!(
+            classify_gate_check_with_val("npm run validate", Some(&td_s)),
+            ("VALIDATION", true)
+        );
+        assert_eq!(
+            classify_gate_check_with_val("$null | ssh root@host 'npm run validate'", Some(&td_s)),
+            ("MUTATING", false),
+            "local package.json must never authorize remote ssh `npm run validate`"
+        );
+        let _ = fs::remove_dir_all(&td);
     }
 }

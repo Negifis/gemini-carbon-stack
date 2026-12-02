@@ -17372,4 +17372,102 @@ Command output:
             .collect();
         assert_eq!(late_ids, vec!["conf-old", "bg-clean"]);
     }
+
+    #[test]
+    fn test_anom_b9bd6a1e_remote_ssh_php_verification_in_stop_gate() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-b9bd6a1e");
+        let stack_home = td.path.join("stack");
+        let skill_dir = td.path.join("skills").join("charon-sales-intelligence");
+        fs::create_dir_all(&stack_home).unwrap();
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        let php_file = skill_dir.join("scripts").join("phase2_crm_sync.php");
+        fs::write(&php_file, "<?php\nfunction sync(): bool { return true; }\n").unwrap();
+        let php_s = rio::normalize_path(&php_file.to_string_lossy());
+        let skill_s = rio::normalize_path(&skill_dir.to_string_lossy());
+
+        let sess = "sess-anom-b9bd6a1e";
+        // 1. Configure `scripts/*.php` as HIGH via `.agents/carbon-gate.json` and record a durable edit to `phase2_crm_sync.php`.
+        fs::create_dir_all(skill_dir.join(".agents")).unwrap();
+        fs::write(
+            skill_dir.join(".agents/carbon-gate.json"),
+            r#"{"high_risk_globs":["scripts/*.php"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::cwg_mark::evaluate_post_tool_use(&json!({
+                "conversationId": sess,
+                "cwd": skill_s,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": php_s, "Target": "true", "Replacement": "true" },
+                    "id": "call-php-edit"
+                },
+                "response": "OK"
+            })),
+            0
+        );
+        let marker = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(
+            cwg_common::resolve_candidate_context(&marker, false).get("floor"),
+            Some(&json!("HIGH"))
+        );
+        let edit_ts = val_to_f64(marker.get("last_durable_ts"));
+        assert!(edit_ts > 0.0);
+
+        let run_ssh_step = |id: &str, cmd: &str, response: &str| {
+            crate::cwg_mark::record_pre_tool_use(&json!({
+                "conversationId": sess,
+                "cwd": skill_s,
+                "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id }
+            }));
+            assert_eq!(
+                crate::cwg_mark::evaluate_post_tool_use(&json!({
+                    "conversationId": sess,
+                    "cwd": skill_s,
+                    "toolCall": { "name": "run_command", "args": { "CommandLine": cmd }, "id": id },
+                    "response": response
+                })),
+                0
+            );
+            read_checks_evidence_with_steps_in_cwd(sess, edit_ts - 5.0, &[], &skill_s)
+        };
+
+        // 2. Chained remote SSH verification (exact Step 702 shape) records `uncertain_check` (NEVER passes!), yielding actionable standalone-command guidance instead of "zero executed verification/test commands".
+        let chained_cmd = "$null | ssh -o BatchMode=yes -o ConnectTimeout=10 root@mycontainers24.ru 'php -l /tmp/phase2_crm_sync.php && php /tmp/probe_r4.php; rc=$?; rm -f /tmp/phase2_crm_sync.php; exit $rc'";
+        let ev_chain = run_ssh_step(
+            "call-ssh-chain",
+            chained_cmd,
+            "Command exited with code 0.\n\nCommand output:\nNo syntax errors detected in /tmp/phase2_crm_sync.php",
+        );
+        assert_eq!(ev_chain.checks_count, 0, "chained ssh validation must NOT count as a passing check");
+        assert!(ev_chain.saw_uncertain_pass, "chained ssh validation must set saw_uncertain_pass for actionable Stop guidance");
+
+        // 3. Failing standalone remote SSH `php -l` (exit 255) MUST record a failed check.
+        let standalone_cmd = "$null | ssh -o BatchMode=yes -o ConnectTimeout=10 root@mycontainers24.ru 'php -l /tmp/phase2_crm_sync.php'";
+        let ev_fail = run_ssh_step(
+            "call-ssh-fail",
+            standalone_cmd,
+            "Command exited with code 255.\n\nCommand output:\nParse error: syntax error",
+        );
+        assert_eq!(ev_fail.checks_count, 1);
+        assert_eq!(ev_fail.passed_count, 0, "exit 255 remote ssh php -l must record failure");
+
+        // 4. Passing standalone remote SSH `php -l` (exit 0) AFTER the edit records a verified post-edit pass (`latest_pass_ts >= edit_ts`).
+        let ev_pass = run_ssh_step(
+            "call-ssh-pass",
+            standalone_cmd,
+            "Command exited with code 0.\n\nCommand output:\nNo syntax errors detected in /tmp/phase2_crm_sync.php",
+        );
+        assert_eq!(ev_pass.checks_count, 2);
+        assert_eq!(ev_pass.passed_count, 1);
+        assert!(
+            ev_pass.latest_pass_ts + TS_EPS >= edit_ts,
+            "standalone remote ssh php -l pass must credit post-edit start_ts ({} vs {})",
+            ev_pass.latest_pass_ts,
+            edit_ts
+        );
+    }
 }
