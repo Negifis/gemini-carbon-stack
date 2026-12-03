@@ -152,7 +152,7 @@ pub(crate) fn gemini_parked_eviction(
     let model = val_to_str(meta.get("model")).trim().to_ascii_lowercase();
     if !is_gemini_worker(&model)
         || !is_parked_worker(meta)
-        || rio::is_swarm_member_killed(Some(meta))
+        || member_kill_confirmed(meta)
     {
         return None;
     }
@@ -475,7 +475,7 @@ fn read_worker_cache_profile(brain: &Path, id: &str) -> Option<WorkerCacheProfil
 
 fn reread_eviction(brain: &Path, worker: &str, meta: &Value) -> Option<WorkerEviction> {
     let id = member_cid(meta);
-    if !is_parked_worker(meta) || rio::is_swarm_member_killed(Some(meta)) {
+    if !is_parked_worker(meta) || member_kill_confirmed(meta) {
         return None;
     }
     let profile = read_worker_cache_profile(brain, id)?;
@@ -3047,6 +3047,7 @@ mod tests {
         failed_kill["toolResponse"] = json!("Error: native kill did not complete");
         observe_swarm_kill(&failed_kill);
         assert_eq!(guard(post.clone()).0, "deny", "intent alone must leave the guard armed");
+        assert_eq!(guard(kill.clone()).0, "allow", "a failed kill can be retried for the same parked CID");
         fs::write(&members, b"{").unwrap();
         assert_eq!(guard(post.clone()).0, "deny", "an unreadable roster must not drop pending state");
         meta["desired_state"] = json!("RUNNING");
