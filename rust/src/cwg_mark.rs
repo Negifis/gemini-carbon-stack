@@ -1457,7 +1457,8 @@ fn parse_python_pre_flags(tokens: &[String], is_launcher: bool) -> Option<usize>
     if is_launcher && tokens.get(i).is_some_and(|t| is_py_launcher_version_flag(t)) {
         i += 1;
     }
-    const PY_VALUE_FLAGS: &[(&str, fn(&str) -> bool)] = &[
+    type ValueFlag = (&'static str, fn(&str) -> bool);
+    const PY_VALUE_FLAGS: &[ValueFlag] = &[
         ("-X", is_safe_python_x_opt),
         ("-W", is_safe_python_w_opt),
     ];
@@ -2590,7 +2591,7 @@ pub fn extract_ps_subexprs(text: &str) -> Vec<String> {
                 continue;
             }
             if ch == b')' {
-                let is_outer = subs.last().map_or(false, |(d, _)| *d <= 1);
+                let is_outer = subs.last().is_some_and(|(d, _)| *d <= 1);
                 if !is_outer {
                     if let Some((depth, buf)) = subs.last_mut() {
                         *depth -= 1;
@@ -3097,9 +3098,7 @@ fn remote_segs_have_validation(remote_segs: &[(String, String)]) -> bool {
 
 fn classify_remote_ssh_cmd(remote_cmd: &str) -> Option<(&'static str, bool)> {
     let remote_segs = split_shell_segments(remote_cmd, false);
-    let Some(((last_op, last_seg), prefix)) = remote_segs.split_last() else {
-        return None;
-    };
+    let ((last_op, last_seg), prefix) = remote_segs.split_last()?;
     let standalone_shape = !has_unsafe_posix_remote_syntax(remote_cmd)
         && *last_op == (if prefix.is_empty() { "" } else { "&&" })
         && prefix.iter().enumerate().all(|(idx, (op, seg))| {
@@ -3296,11 +3295,10 @@ fn parse_porcelain_v1_z_entries(status_bytes: &[u8]) -> Vec<(String, String)> {
         let xy = String::from_utf8_lossy(&rec[..2]).into_owned();
         let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
         // INVARIANT: `git status --porcelain=v1 -z` emits an extra NUL-terminated original-path slot after rename/copy entries.
-        if xy.contains('R') || xy.contains('C') {
-            if i < records.len() {
+        if (xy.contains('R') || xy.contains('C'))
+            && i < records.len() {
                 i += 1;
             }
-        }
         if cache_path_re().is_match(&rel.replace('\\', "/")) {
             continue;
         }
@@ -3659,7 +3657,7 @@ fn strip_git_xy_prefix(tok: &str) -> &str {
 }
 
 fn git_entry_unchanged_on_disk(path: &str, b_tok: &str, a_tok: Option<&str>) -> bool {
-    let b_xy = if b_tok.as_bytes().len() >= 3 && b_tok.as_bytes()[2] == b':' {
+    let b_xy = if b_tok.len() >= 3 && b_tok.as_bytes()[2] == b':' {
         &b_tok[..2]
     } else {
         ""
@@ -3679,7 +3677,7 @@ fn git_entry_unchanged_on_disk(path: &str, b_tok: &str, a_tok: Option<&str>) -> 
         return false;
     }
     if let Some(a) = a_tok {
-        let a_xy = if a.as_bytes().len() >= 3 && a.as_bytes()[2] == b':' {
+        let a_xy = if a.len() >= 3 && a.as_bytes()[2] == b':' {
             &a[..2]
         } else {
             ""
@@ -4161,8 +4159,7 @@ fn is_synthetic_mt_aside(rel: &str, head: &str, merge_head: &str) -> bool {
 fn filter_merge_pause_or_abort_changed(
     root: &str,
     head: &str,
-    b_merge_head: &str,
-    a_merge_head: &str,
+    (b_merge_head, a_merge_head): (&str, &str),
     core_cmd: &str,
     b_entries: &Map<String, Value>,
     a_entries: &Map<String, Value>,
@@ -4356,7 +4353,7 @@ pub fn diff_git_snapshots_for_cmd(
     for (path, tok_v) in a_entries {
         let tok = tok_v.as_str().unwrap_or("");
         let b_tok = b_entries.get(path).and_then(|v| v.as_str());
-        if b_tok.map_or(true, |bt| !git_entry_unchanged_on_disk(path, bt, Some(tok))) {
+        if b_tok.is_none_or(|bt| !git_entry_unchanged_on_disk(path, bt, Some(tok))) {
             changed.insert(path.clone());
         }
     }
@@ -4431,7 +4428,7 @@ pub fn diff_git_snapshots_for_cmd(
         let b_mh = b_obj.get("merge_head").and_then(|v| v.as_str()).unwrap_or("");
         let a_mh = a_obj.get("merge_head").and_then(|v| v.as_str()).unwrap_or("");
         if b_mh != a_mh {
-            filter_merge_pause_or_abort_changed(root, a_head, b_mh, a_mh, core_cmd, b_entries, a_entries, &mut changed);
+            filter_merge_pause_or_abort_changed(root, a_head, (b_mh, a_mh), core_cmd, b_entries, a_entries, &mut changed);
         }
     }
 
@@ -4639,7 +4636,7 @@ fn update_candidate_marker_unlocked(
             .unwrap_or("");
         let last_unknown = marks
             .last()
-            .map_or(false, |v| json_truthy(v.get("unknown")));
+            .is_some_and(|v| json_truthy(v.get("unknown")));
         let mark_unknown = fp.is_empty() && unknown_barrier;
         let changed_fp = marks.is_empty() || last_fp != fp || mark_unknown || last_unknown;
         if changed_fp {
@@ -4691,7 +4688,7 @@ fn update_candidate_marker_unlocked(
         let has_round_id = marker
             .get("round_id")
             .and_then(|v| v.as_i64())
-            .map_or(false, |r| r != 0);
+            .is_some_and(|r| r != 0);
         if changed_fp || !has_round_id {
             let repo_root = marker_repo_root(&marker, &eff_cwd);
             refresh_swarm_round_fields(&mut marker, session, &repo_root, &fp);
@@ -5140,7 +5137,7 @@ fn resolve_ephemeral_target(
         return None;
     }
     let norm_slashes = cleaned.replace('\\', "/");
-    let parts: Vec<&str> = norm_slashes.split(|c| c == '/').filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = norm_slashes.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() > 1
         && parts[..parts.len() - 1]
             .iter()
@@ -5150,7 +5147,7 @@ fn resolve_ephemeral_target(
     }
     if parts
         .last()
-        .map_or(false, |pt| pt.contains('*') || pt.contains('?'))
+        .is_some_and(|pt| pt.contains('*') || pt.contains('?'))
     {
         let parent_str = posix_parent(&norm_slashes);
         cleaned = if parent_str.is_empty() || parent_str == "." {
@@ -5166,11 +5163,13 @@ fn resolve_ephemeral_target(
     Some(resolved)
 }
 
+type ParsedCmdletArgs = (Vec<String>, Vec<String>, Vec<String>, String, bool);
+
 fn parse_cmdlet_args(
     toks: &[String],
     allow_dest: bool,
     extra_flag: &str,
-) -> Option<(Vec<String>, Vec<String>, Vec<String>, String, bool)> {
+) -> Option<ParsedCmdletArgs> {
     let mut path_vals = Vec::new();
     let mut dest_vals = Vec::new();
     let mut positionals = Vec::new();
@@ -5257,7 +5256,7 @@ pub fn extract_ps_redirections(seg: &str) -> (String, Vec<String>) {
                     || before_digit
                         .chars()
                         .next_back()
-                        .map_or(false, char::is_whitespace)
+                        .is_some_and(char::is_whitespace)
                 {
                     rm_start -= 1;
                 }
@@ -5680,9 +5679,9 @@ fn tool_call_snap_key(
     (format!("anon_{}", &cmd_sha[..24]), cmd_sha, false)
 }
 
-fn extract_tool_response_text<'a>(payload: &'a Value) -> &'a str {
+fn extract_tool_response_text(payload: &Value) -> &str {
     // INVARIANT: Antigravity PostToolUse delivers `toolResponse` as either a raw string or an object (`{"output": "..."}`); inspect only host-envelope fields (`output`/`content`/`text`), never raw `stdout`/`stderr`, so child stdout cannot spoof the host exit header.
-    fn extract_from_value<'a>(v: &'a Value, depth: u8) -> Option<&'a str> {
+    fn extract_from_value(v: &Value, depth: u8) -> Option<&str> {
         match v {
             Value::String(s) if !s.trim().is_empty() => Some(s.as_str()),
             Value::Object(map) if depth < 2 => {
@@ -5875,7 +5874,7 @@ pub fn record_pre_tool_use(payload: &Value) {
         .and_then(|m| m.get("name"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if !SHELL_TOOLS.iter().any(|&t| t == tool_name) {
+    if !SHELL_TOOLS.contains(&tool_name) {
         return;
     }
     let tp = payload
@@ -5974,8 +5973,8 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
         .and_then(|m| m.get("name"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let is_edit = EDIT_TOOLS.iter().any(|&t| t == tool_name);
-    let is_shell = SHELL_TOOLS.iter().any(|&t| t == tool_name);
+    let is_edit = EDIT_TOOLS.contains(&tool_name);
+    let is_shell = SHELL_TOOLS.contains(&tool_name);
     if !is_edit && !is_shell {
         return Ok(());
     }
@@ -6332,7 +6331,8 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     }
 
     let cmd60: String = cmd.chars().take(60).collect();
-    if !changed_paths.is_empty() && !(wt_only_changed && reconciled_clean_wt) {
+    let worktree_removal_only = wt_only_changed && reconciled_clean_wt;
+    if !(changed_paths.is_empty() || worktree_removal_only) {
         rio::bump_mutation_stamp(&session);
         let cause_lbl = format!("run_command:{}", cmd60);
         let (before, after, persisted) = update_candidate_marker(CandidateMarkerUpdate {

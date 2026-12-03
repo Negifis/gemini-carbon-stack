@@ -130,7 +130,7 @@ fn resolve_window_model(
             WorkerModelEvent::ConfirmedAdd { ts, ord, model } => {
                 if *ts <= raw_ts + TS_EPS {
                     let cand = (*ts, *ts, 0u8, *ord, model.clone());
-                    if best.as_ref().map_or(true, |b| {
+                    if best.as_ref().is_none_or(|b| {
                         cand.0 > b.0 + TS_EPS
                             || ((cand.0 - b.0).abs() <= TS_EPS && (cand.2, cand.3) > (b.2, b.3))
                     }) {
@@ -151,7 +151,7 @@ fn resolve_window_model(
                 // later exact switch once both have finished.
                 if *done_ub > 0.0 && *done_ub <= raw_ts + TS_EPS {
                     let cand = (*done_ts, *req_ts, 1u8, *ord, model.clone());
-                    if best.as_ref().map_or(true, |b| {
+                    if best.as_ref().is_none_or(|b| {
                         cand.0 > b.0 + TS_EPS
                             || ((cand.0 - b.0).abs() <= TS_EPS
                                 && (cand.1 > b.1 + TS_EPS
@@ -238,7 +238,8 @@ fn board_ts_upper_bound(bts: f64, coarse: bool) -> f64 {
     }
 }
 
-const STICKY_ISSUE_SPECS: &[(&str, &str, fn(&mut SwarmEvidence) -> (&mut bool, &mut f64))] = &[
+type StickyIssueFields = fn(&mut SwarmEvidence) -> (&mut bool, &mut f64);
+const STICKY_ISSUE_SPECS: &[(&str, &str, StickyIssueFields)] = &[
     ("opus_issue_verified", "opus_issue_ts", |ev| (&mut ev.opus_issue_verified, &mut ev.opus_issue_ts)),
     ("sonnet_issue_verified", "sonnet_issue_ts", |ev| (&mut ev.sonnet_issue_verified, &mut ev.sonnet_issue_ts)),
     ("neon_simplify_issue_verified", "neon_simplify_issue_ts", |ev| (&mut ev.neon_simplify_issue_verified, &mut ev.neon_simplify_issue_ts)),
@@ -1443,7 +1444,7 @@ fn extract_generic_step_result(g_st: &Value) -> (String, String, ParsedTs) {
 fn step_has_truncated_content(step: &Value) -> bool {
     step.get("truncated_fields")
         .and_then(|v| v.as_array())
-        .map_or(false, |arr| arr.iter().any(|x| x.as_str() == Some("content")))
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("content")))
 }
 
 fn collect_generic_results(steps: &[Value], planner_idx: usize) -> Vec<(String, String, ParsedTs)> {
@@ -2307,7 +2308,7 @@ fn swarm_add_targets(args: Option<&Map<String, Value>>, base_name: &str) -> Vec<
 
 fn is_swarm_publish_nudge(t: &str) -> bool {
     t.trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim_end_matches(['.', '!', '?'])
         .eq_ignore_ascii_case(cwg_common::SWARM_PUBLISH_NUDGE_TEXT)
 }
 
@@ -2538,7 +2539,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let err_detail = format!("{}\n{}", md_err, blob).trim().to_string();
         let json_err = mdata
             .as_ref()
-            .map_or(false, |m| json_truthy(m.get("error")));
+            .is_some_and(|m| json_truthy(m.get("error")));
         let blob_low = blob.to_lowercase();
         let is_err = g_status == "ERROR"
             || json_err
@@ -2948,7 +2949,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                     .unwrap_or_default();
                 let bgm_any = rio::extract_bg_task_id(blob);
                 if let Some(ref bg_tid) = bgm_any {
-                    let is_daemon = targs.map_or(false, |m| is_bool_arg_true(m.get("IsDaemon")));
+                    let is_daemon = targs.is_some_and(|m| is_bool_arg_true(m.get("IsDaemon")));
                     if is_daemon || is_passive_listener_cmd(&cmd_str) {
                         passive_bg_tasks.insert(bg_tid.clone());
                     } else {
@@ -2986,7 +2987,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                 }
                 if let Some(bg_tid) = rio::extract_bg_task_id(blob) {
                     let targs = tc_obj.get("args").and_then(|v| v.as_object());
-                    let is_daemon = targs.map_or(false, |m| is_bool_arg_true(m.get("IsDaemon")));
+                    let is_daemon = targs.is_some_and(|m| is_bool_arg_true(m.get("IsDaemon")));
                     let is_cron = !tool_arg_str(targs, "CronExpression").is_empty();
                     if is_daemon {
                         passive_bg_tasks.insert(bg_tid.clone());
@@ -3081,8 +3082,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             while probe < coord_call_events.len() && coord_call_events[probe].0.ts < raw_bts - 0.1 {
                 probe += 1;
             }
-            for cand_i in probe..coord_call_events.len() {
-                let (evt_pt, ref evt_hint, evt_step) = coord_call_events[cand_i];
+            for (cand_i, &(evt_pt, ref evt_hint, evt_step)) in coord_call_events.iter().enumerate().skip(probe) {
                 if evt_pt.ts - raw_bts >= 1.5 {
                     break;
                 }
@@ -3144,9 +3144,9 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let inherit_group = !group_prefix.is_empty() && !members_map.contains_key(group_prefix);
 
         let simp_lane_opt = cwg_common::canonical_simplify_lane_for_worker(mname);
-        let mut coord_posts: Vec<(f64, bool, String, Option<usize>, i64, f64, bool)> = Vec::new();
-        let mut broadcast_posts: Vec<(f64, bool, String, Option<usize>, i64, f64, bool)> =
-            Vec::new();
+        type CoordinatorPost = (f64, bool, String, Option<usize>, i64, f64, bool);
+        let mut coord_posts: Vec<CoordinatorPost> = Vec::new();
+        let mut broadcast_posts: Vec<CoordinatorPost> = Vec::new();
         let mut worker_board_posts: Vec<(f64, bool, f64, String, i64)> = Vec::new();
         let mut last_board_ts = 0.0f64;
 
@@ -3236,7 +3236,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let mut worker_opus_req_ts: Option<f64> = None;
         if let Some(entries) = opus_requested_ts.get(mname) {
             for &ots in entries {
-                if ots > 0.0 && worker_opus_req_ts.map_or(true, |cur| ots < cur) {
+                if ots > 0.0 && worker_opus_req_ts.is_none_or(|cur| ots < cur) {
                     worker_opus_req_ts = Some(ots);
                 }
             }
@@ -3257,7 +3257,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
             }
             if let Some(entries) = opus_requested_ts.get(group_prefix) {
                 for &ots in entries {
-                    if ots > 0.0 && worker_opus_req_ts.map_or(true, |cur| ots < cur) {
+                    if ots > 0.0 && worker_opus_req_ts.is_none_or(|cur| ots < cur) {
                         worker_opus_req_ts = Some(ots);
                     }
                 }
@@ -3906,7 +3906,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         let has_reply_since_assign = if latest_assign_seq > 0 && !worker_board_posts.is_empty() {
             latest_reply_seq > latest_assign_seq
         } else {
-            combined_outputs.last().map_or(false, |last_out| {
+            combined_outputs.last().is_some_and(|last_out| {
                 latest_assign_ts == 0.0
                     || last_out.raw_ts == 0.0
                     || last_out.raw_ts >= latest_assign_ts - 1.0
@@ -5629,7 +5629,7 @@ fn extract_transcript_edit_evidence(steps: &[Value], marker: &Value) -> Transcri
     let cwd = val_to_str(marker.get("cwd"));
     let shell_durable = marker
         .get("shell_durable_edit")
-        .map_or(true, |v| json_truthy(Some(v)));
+        .is_none_or(|v| json_truthy(Some(v)));
     let folded_dpaths: HashSet<String> = cwg_common::durable_paths_from_val(marker.get("paths"))
         .into_iter()
         .map(|p| rio::fold_path(&p))
@@ -5685,7 +5685,7 @@ fn extract_transcript_edit_evidence(steps: &[Value], marker: &Value) -> Transcri
         if !tcs.iter().any(|tc| {
             tc.get("name")
                 .and_then(|v| v.as_str())
-                .map_or(false, is_mut_tool)
+                .is_some_and(is_mut_tool)
         }) {
             continue;
         }
@@ -5716,7 +5716,7 @@ fn extract_transcript_edit_evidence(steps: &[Value], marker: &Value) -> Transcri
             let targs = tc_obj.get("args").and_then(|v| v.as_object());
             if EDIT_TOOLS.contains(&tname) {
                 if g_status == "ERROR"
-                    || targs.map_or(false, |m| json_truthy(m.get("ArtifactMetadata")))
+                    || targs.is_some_and(|m| json_truthy(m.get("ArtifactMetadata")))
                 {
                     continue;
                 }
@@ -5996,7 +5996,7 @@ impl<'a> ClosureEvalCtx<'a> {
                 if mts <= app_vts {
                     continue;
                 }
-                if is_clean_reconcile_mark(m) || mark_fp(m).map_or(true, |s| !covered_fps.contains(s)) {
+                if is_clean_reconcile_mark(m) || mark_fp(m).is_none_or(|s| !covered_fps.contains(s)) {
                     return Some(mts);
                 }
             }
@@ -6047,7 +6047,7 @@ impl<'a> ClosureEvalCtx<'a> {
         if val_to_str(rev_item.get("verdict")) != "APPROVED" {
             return false;
         }
-        !(self.effective_risk == "XHIGH" && !json_truthy(rev_item.get("xhigh")))
+        self.effective_risk != "XHIGH" || json_truthy(rev_item.get("xhigh"))
     }
 
     fn has_prior_terminal_approval(&mut self, ord_list: &[Value]) -> bool {
@@ -6192,7 +6192,7 @@ fn reconciled_latched_closure_halt(
             let filtered_blk: Vec<&Value> = raw_blk
                 .iter()
                 .copied()
-                .filter(|r| !eff_blk.iter().any(|e| *e == *r))
+                .filter(|r| !eff_blk.contains(r))
                 .collect();
             let matches_halt_ts = filtered_blk.iter().any(|r| {
                 let ts = val_to_f64(r.get("launch_ts")).max(val_to_f64(r.get("verdict_ts")));
@@ -6220,9 +6220,7 @@ fn reconciled_latched_closure_halt_for_eval(
 ) -> Option<(usize, f64, Vec<String>)> {
     // SAFETY: Reconcile legacy pre-v2 halts when visible `raw_closure` passes are either out-of-phase OR proven pre-research by a complete, gap-free transcript (`ProvenAbsent`), while preserving them when historical transcript coverage is `Incomplete`/evicted.
     let marker = eval.marker;
-    if cwg_common::active_marker_closure_halt(marker).is_none() {
-        return None;
-    }
+    cwg_common::active_marker_closure_halt(marker)?;
     if cwg_common::marker_closure_halt_schema_version(marker)
         >= cwg_common::CLOSURE_HALT_SCHEMA_VERSION
         || effective_closure.len() >= raw_closure.len()
@@ -6715,9 +6713,7 @@ fn validate_candidate_closure_inner(
     };
     let marker_sess_saved = val_to_str(marker.get("session"));
     let saved_cycle_reset_ts = codex_lane::saved_thread_cycle_reset_ts(&marker_sess_saved, eff_root, first_ts_val);
-    let simplify_cutoff_ts = (simplify_ready_ts > 0.0)
-        .then(|| (simplify_ready_ts - TS_EPS).max(0.0))
-        .unwrap_or(0.0);
+    let simplify_cutoff_ts = if simplify_ready_ts > 0.0 { (simplify_ready_ts - TS_EPS).max(0.0) } else { 0.0 };
     let saved_esc_cutoff_ts = saved_cycle_reset_ts.max(simplify_cutoff_ts);
     if let Some((_, esc_launch_ts, esc_ts, is_xh)) = codex_lane::saved_thread_escalate_evidence(&marker_sess_saved, eff_root, first_ts_val, effective_risk == "XHIGH")
         .filter(|&(_, esc_launch_ts, esc_ts, _)| {
@@ -7261,9 +7257,9 @@ fn validate_candidate_closure_inner(
         |ctx_eval: &mut ClosureEvalCtx, min_launch_ts: Option<f64>, check_after_cls: bool|
          -> Option<String> {
             let rev = cycle_ineligible_closure.last().copied().filter(|r| {
-                min_launch_ts.map_or(true, |mt| val_to_f64(r.get("launch_ts")) >= mt)
+                min_launch_ts.is_none_or(|mt| val_to_f64(r.get("launch_ts")) >= mt)
                     && (!check_after_cls
-                        || !latest_eff_cls_rev.map_or(false, |lr| {
+                        || !latest_eff_cls_rev.is_some_and(|lr| {
                             val_to_f64(lr.get("launch_ts")) > val_to_f64(r.get("launch_ts"))
                         }))
             })?;
@@ -7373,7 +7369,7 @@ fn validate_candidate_closure_inner(
         };
         if let Some(ref cap_v) = cap_exhausted_verdict {
             if latest_eff_cls_verdict == "BLOCKED"
-                && latest_eff_cls_rev.map_or(false, |r| is_review_fresh(r, marker))
+                && latest_eff_cls_rev.is_some_and(|r| is_review_fresh(r, marker))
             {
                 return (
                     false,
@@ -7680,7 +7676,7 @@ fn validate_candidate_closure_inner(
             && pending_reset_kind != "READY";
         if after_escalate
             && ((latest_eff_cls_verdict == "BLOCKED"
-                && latest_eff_cls_rev.map_or(false, |r| is_review_fresh(r, marker)))
+                && latest_eff_cls_rev.is_some_and(|r| is_review_fresh(r, marker)))
                 || blocked_closure_count >= MAX_CLOSURE_PASSES
                 || closure_budget_exhausted_no_ready)
         {
@@ -7798,7 +7794,7 @@ fn engine_priority_error_for_swarm(
         true
     } else {
         let rev_step = rev_item.get("step_idx").and_then(|v| v.as_i64());
-        let same_or_earlier_step = rev_step.map_or(false, |rs| {
+        let same_or_earlier_step = rev_step.is_some_and(|rs| {
             swarm_ev.codex_issue_step >= 0 && (rs as isize) <= swarm_ev.codex_issue_step
         });
         let cmd_failed_ok = swarm_ev.codex_cmd_failed
@@ -8375,7 +8371,7 @@ fn marker_matches_validated(
             if &snapshot_path_stats(live) != exp_st {
                 return false;
             }
-        } else if Some(disk_fp.as_str()) != exp_fp.as_deref() {
+        } else if Some(disk_fp.as_str()) != exp_fp {
             return false;
         }
     }
@@ -8424,7 +8420,7 @@ fn retire_candidate_checked(input: RetireCandidateInput<'_>) -> bool {
                 && cwg_common::last_mark_fp(exp).is_none()
                 && !live_merged
                     .as_ref()
-                    .map_or(false, |lm| candidate_restored_to_clean_head(lm).0)
+                    .is_some_and(|lm| candidate_restored_to_clean_head(lm).0)
             {
                 return false;
             }
@@ -8504,7 +8500,7 @@ fn evaluate_swarm_worker_stop(
         && turn
             .get("last_model_tcs")
             .and_then(|v| v.as_array())
-            .map_or(false, |arr| {
+            .is_some_and(|arr| {
                 arr.iter()
                     .any(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("invoke_subagent"))
             })
@@ -8799,11 +8795,10 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
                 transcript_path,
             );
             let stats = snapshot_path_stats(&caught);
-            if locked && (!consumed_ids.is_empty() || Some(&caught) != raw_marker.as_ref()) {
-                if rio::write_json(&mfile, &caught).is_ok() && !consumed_ids.is_empty() {
+            if locked && (!consumed_ids.is_empty() || Some(&caught) != raw_marker.as_ref())
+                && rio::write_json(&mfile, &caught).is_ok() && !consumed_ids.is_empty() {
                     cwg_common::ack_pending_marker_deltas(&session, &consumed_ids);
                 }
-            }
             (Some(caught), consumed_ids, stats)
         });
     let mut marker = marker_opt?;
@@ -9093,7 +9088,7 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
             if in_flight.is_empty() && !swarm_ev.cache_evictions.is_empty() {
                 let latest_review = codex_revs.iter().chain(&swarm_ev.reviews)
                     .max_by(|a, b| val_to_f64(a.get("verdict_ts")).total_cmp(&val_to_f64(b.get("verdict_ts"))));
-                let (brain, _) = rio::swarm_brain_and_cid(&tp_str, &session);
+                let (brain, _) = rio::swarm_brain_and_cid(tp_str, &session);
                 if let Some(brain) = brain {
                     warm_pool_handoffs = swarm_cache::write_worker_handoffs(
                         &brain, &session, &swarm_ev.cache_evictions,
@@ -9140,7 +9135,7 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
         &marker,
         &session,
         &stop_review_root,
-        &tp_str,
+        tp_str,
     );
     // SAFETY: Promote to v2 latched closure halt ONLY from live-confirmed `BLOCKED` passes in this cycle (never re-latch a pre-existing legacy v0 halt as v2 when live passes are missing/evicted).
     if !concurrent_mutation && cls_summary.live_blocked_count >= MAX_CLOSURE_PASSES {
@@ -9335,9 +9330,7 @@ mod tests {
         session: &str,
         lenses: &[&str],
         model: &str,
-        launch_ts: f64,
-        done_ts: Option<f64>,
-        killed: bool,
+        (launch_ts, done_ts, killed): (f64, Option<f64>, bool),
         with_fixed_marker: bool,
         extra_transcript: &str,
     ) -> PathBuf {
@@ -10246,7 +10239,7 @@ Command output:
                 "lastAssistantMessage": "[gate] verified: LOW; checked oversized",
             }));
             assert!(
-                blk_msg.as_deref().map_or(false, |m| m.contains(">32 MB")),
+                blk_msg.as_deref().is_some_and(|m| m.contains(">32 MB")),
                 "expected >32 MB validation rejection, got: {:?}",
                 blk_msg
             );
@@ -12828,7 +12821,7 @@ Command output:
         let mpath_rw = cwg_common::marker_path(&skey_rw);
         let rpath_rw = cwg_common::swarm_rounds_path(&skey_rw);
         let fp_src = cwg_common::content_fingerprint(
-            &[src_norm.clone()],
+            std::slice::from_ref(&src_norm),
             cwg_common::MAX_FINGERPRINT_FILE_BYTES,
         );
         rio::write_json(
@@ -14535,25 +14528,25 @@ Command output:
         ];
         let sub_simp_ev = scan_native_subagents(&simp_steps, None, first_ts);
         assert!(
-            sub_simp_ev.simplify_successes.get("simplify-reuse-reviewer").is_none()
+            !sub_simp_ev.simplify_successes.contains_key("simplify-reuse-reviewer")
                 && sub_simp_ev.simplify_failures.get("simplify-reuse-reviewer").map(Vec::len) == Some(1),
             "delivered interim send_message interrupted by server restart must record failure, not success: {:?}",
             sub_simp_ev
         );
         assert!(
-            sub_simp_ev.simplify_successes.get("simplify-quality-reviewer").is_none()
+            !sub_simp_ev.simplify_successes.contains_key("simplify-quality-reviewer")
                 && sub_simp_ev.simplify_failures.get("simplify-quality-reviewer").map(Vec::len) == Some(1),
             "child-only interim send_message interrupted by host crash must record failure, not success: {:?}",
             sub_simp_ev
         );
         assert!(
             sub_simp_ev.simplify_successes.get("simplify-efficiency-reviewer").map(Vec::len) == Some(1)
-                && sub_simp_ev.simplify_failures.get("simplify-efficiency-reviewer").is_none(),
+                && !sub_simp_ev.simplify_failures.contains_key("simplify-efficiency-reviewer"),
             "saved final DONE simplify turn completed before restart must be credited as success: {:?}",
             sub_simp_ev
         );
         assert!(
-            sub_simp_ev.simplify_successes.get("simplify-reviewer").is_none()
+            !sub_simp_ev.simplify_successes.contains_key("simplify-reviewer")
                 && sub_simp_ev.simplify_failures.get("simplify-reviewer").map(Vec::len) == Some(1),
             "partial PLANNER_RESPONSE with status=ERROR before host crash must record failure, not success: {:?}",
             sub_simp_ev
@@ -14692,9 +14685,7 @@ Command output:
             sess,
             cwg_common::SIMPLIFY_LENSES,
             cwg_common::SONNET_HIGH_MODEL,
-            first_ts + 10.0,
-            Some(first_ts + 15.0),
-            true,
+            (first_ts + 10.0, Some(first_ts + 15.0), true),
             true,
             &format!(
                 "{}\n",
@@ -14827,7 +14818,7 @@ Command output:
         let base_sess = "99a35254-2f20-4deb-9cc7-ab4eebc2301f";
         let suffixed_sess = "99a35254-2f20-4deb-9cc7-ab4eebc2301f-audit2";
         let upper_sess = "99A35254-2F20-4DEB-9CC7-AB4EEBC2301F";
-        let fp = cwg_common::content_fingerprint(&[f_hi_norm.clone()], cwg_common::MAX_FINGERPRINT_FILE_BYTES);
+        let fp = cwg_common::content_fingerprint(std::slice::from_ref(&f_hi_norm), cwg_common::MAX_FINGERPRINT_FILE_BYTES);
         let t_now = now_sec();
         let marker = json!({
             "session": base_sess, "class": cwg_common::WORK_PERSISTENT, "operational": false, "closed": false,
@@ -14942,7 +14933,7 @@ Command output:
         let tp_rst_s = tp_rst.to_string_lossy().into_owned();
         let fp_old = fp.clone();
         fs::write(&f_hi, "stages: [test, deploy]\n").unwrap();
-        let fp_new = cwg_common::content_fingerprint(&[f_hi_norm.clone()], cwg_common::MAX_FINGERPRINT_FILE_BYTES);
+        let fp_new = cwg_common::content_fingerprint(std::slice::from_ref(&f_hi_norm), cwg_common::MAX_FINGERPRINT_FILE_BYTES);
         let marker_post_ready = json!({
             "session": base_sess, "class": cwg_common::WORK_PERSISTENT, "operational": false, "closed": false,
             "first_ts": t_now - 60.0, "last_ts": edit2_ts, "last_durable_ts": edit2_ts, "edits": 2,
@@ -15107,9 +15098,7 @@ Command output:
             "sess-simp-std",
             &[cwg_common::SIMPLIFY_LANE],
             cwg_common::SONNET_HIGH_MODEL,
-            first_ts + 20.0,
-            Some(first_ts + 25.0),
-            true,
+            (first_ts + 20.0, Some(first_ts + 25.0), true),
             true,
             "",
         );
@@ -15201,13 +15190,15 @@ Command output:
             codex_reviews: &[], ctx: None, steps: None, transcript_path: None,
         });
         assert!(!ok_nat_no_out && why_nat_no_out.contains("native `invoke_subagent"), "native invoke_subagent while swarm chain is available must fail: {}", why_nat_no_out);
-        let mut all_tiers_down = SwarmEvidence::default();
-        all_tiers_down.sonnet_issue_verified = true;
-        all_tiers_down.sonnet_issue_ts = first_ts + 20.0;
-        all_tiers_down.neon_simplify_issue_verified = true;
-        all_tiers_down.neon_simplify_issue_ts = first_ts + 24.0;
-        all_tiers_down.hydrogen_simplify_issue_verified = true;
-        all_tiers_down.hydrogen_simplify_issue_ts = first_ts + 27.0;
+        let all_tiers_down = SwarmEvidence {
+            sonnet_issue_verified: true,
+            sonnet_issue_ts: first_ts + 20.0,
+            neon_simplify_issue_verified: true,
+            neon_simplify_issue_ts: first_ts + 24.0,
+            hydrogen_simplify_issue_verified: true,
+            hydrogen_simplify_issue_ts: first_ts + 27.0,
+            ..Default::default()
+        };
         let (ok_nat_ok, res_nat_ok) = validate_candidate_closure(CandidateClosureInput {
             receipt: Some(&rcp_std), marker_in: &m_std, checks_ev: &checks_ok,
             sub_ev: &native_std_ev, swarm_ev: &all_tiers_down,
@@ -15396,9 +15387,7 @@ Command output:
             "sess-simp-stale",
             cwg_common::SIMPLIFY_LENSES,
             cwg_common::SONNET_HIGH_MODEL,
-            first_ts - 30.0,
-            Some(first_ts - 20.0),
-            true,
+            (first_ts - 30.0, Some(first_ts - 20.0), true),
             true,
             "",
         );
@@ -15448,7 +15437,7 @@ Command output:
         rio::write_json(&cwg_common::marker_path(cli_sess), &m_cli).unwrap();
         let cli_brain = td.path.join("cli-brain");
         let cli_tp = write_swarm_simplify_session(
-            &cli_brain, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, None, true, true, "",
+            &cli_brain, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, None, true), true, "",
         );
         let cli_tp_s = cli_tp.to_string_lossy().into_owned();
 
@@ -15458,7 +15447,7 @@ Command output:
 
         // In-flight (not yet posted) 3 swarm lenses: still blocked.
         let _ = write_swarm_simplify_session(
-            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, None, false, true, "",
+            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, None, false), true, "",
         );
         let sum_inf = evaluate_closure_cycle_for_marker(&m_cli, cli_sess, &repo_norm, &cli_tp_s, "");
         assert!(sum_inf.has_transcript && sum_inf.missing_simplify_lenses.len() == 3 && sum_inf.in_flight_simplify_lenses.len() == 3);
@@ -15466,13 +15455,13 @@ Command output:
 
         // Completed 3 lenses STILL UNKILLED -> pre_review_simplify_error clears, but pre_review_simplify_block_for_session & codex-lane CLI reject until killed!
         let _ = write_swarm_simplify_session(
-            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, Some(first_ts + 25.0), false, true, "",
+            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, Some(first_ts + 25.0), false), true, "",
         );
         assert!(pre_review_simplify_block_for_session(cli_sess, &cli_tp_s, "").is_some_and(|m| m.contains("must be killed")));
 
         // Killed completed 3 lenses -> clears cleanly!
         let _ = write_swarm_simplify_session(
-            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, Some(first_ts + 25.0), true, true, "",
+            &cli_brain, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, Some(first_ts + 25.0), true), true, "",
         );
         let sum_ok = evaluate_closure_cycle_for_marker(&m_cli, cli_sess, &repo_norm, &cli_tp_s, "");
         assert!(sum_ok.has_transcript && sum_ok.missing_simplify_lenses.is_empty() && sum_ok.in_flight_simplify_lenses.is_empty());
@@ -15491,7 +15480,7 @@ Command output:
         // Test live CLI rejection via codex_lane::run_cli when transcript under brain_root has missing simplify AND when completed simplify workers are unkilled.
         let brain_dir = td.path.join("brain_cli");
         let brain_tp = write_swarm_simplify_session(
-            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, None, true, true, "",
+            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, None, true), true, "",
         );
         let prev_br = std::env::var("ANTIGRAVITY_BRAIN_ROOT").ok();
         unsafe { std::env::set_var("ANTIGRAVITY_BRAIN_ROOT", &brain_dir) };
@@ -15502,7 +15491,7 @@ Command output:
         assert_eq!(rc_pre, 2, "codex-lane review Round 1 must reject missing_pre_review_simplify when 3 lenses have not completed");
 
         let _ = write_swarm_simplify_session(
-            &brain_dir, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, Some(first_ts + 25.0), false, true, "",
+            &brain_dir, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, Some(first_ts + 25.0), false), true, "",
         );
         let rc_alive = codex_lane::run_cli(&[
             "review".into(), "--cwd".into(), repo_norm.clone(), "--session".into(), cli_sess.into(),
@@ -15518,7 +15507,7 @@ Command output:
 
         // R1 #1: Internal fallback review routes (`invoke_subagent(adversarial-reviewer*)` and `swarm(add, internal-reviewer)`) must ALSO deny before simplify and allow once all 3 lenses complete and are killed.
         let _ = write_swarm_simplify_session(
-            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, None, true, true, "",
+            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, None, true), true, "",
         );
         let guard_payload_miss = json!({
             "conversationId": cli_sess,
@@ -15551,7 +15540,7 @@ Command output:
             json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "ERROR", "created_at": crate::win32_sqlite::format_iso_utc(first_ts + 12.2), "content": "[Code Work Gate] Simplify worker `simplify-reuse` must try primary `claude-sonnet-5-5-high` first; fallback to `gemini-4-neon-xhigh` is allowed ONLY after a verified `claude-sonnet-5-5-high` error, quota exhaustion, or unavailability"})
         );
         let _ = write_swarm_simplify_session(
-            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, None, true, true, &poison_tx,
+            &brain_dir, cli_sess, &[], cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, None, true), true, &poison_tx,
         );
         let (sw_hydro_still_deny, _, _) = crate::safety_guards::guard_swarm_invocation_with_payload(
             &json!({"action": "add", "name": "simplify-reuse", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Bounded diff packet for reuse lens"}),
@@ -15560,7 +15549,7 @@ Command output:
         assert_eq!(sw_hydro_still_deny, "deny", "local PreToolUse denial mentioning quota must NOT mark Neon degraded");
 
         let _ = write_swarm_simplify_session(
-            &brain_dir, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, first_ts + 20.0, Some(first_ts + 25.0), true, true, "",
+            &brain_dir, cli_sess, cwg_common::SIMPLIFY_LENSES, cwg_common::SONNET_HIGH_MODEL, (first_ts + 20.0, Some(first_ts + 25.0), true), true, "",
         );
         let (sub_dec_ok, _, _) = crate::safety_guards::guard_subagent_invocation_with_payload(
             &guard_payload_miss,
@@ -15577,7 +15566,7 @@ Command output:
         let esc_sess = "sess-r2-reset-std-to-high";
         let esc_brain = td.path.join("esc-brain");
         let esc_tp = write_swarm_simplify_session(
-            &esc_brain, esc_sess, &[cwg_common::SIMPLIFY_LANE], cwg_common::SONNET_HIGH_MODEL, first_ts + 5.0, Some(first_ts + 8.0), true, true, "",
+            &esc_brain, esc_sess, &[cwg_common::SIMPLIFY_LANE], cwg_common::SONNET_HIGH_MODEL, (first_ts + 5.0, Some(first_ts + 8.0), true), true, "",
         );
         let esc_tp_s = esc_tp.to_string_lossy().into_owned();
         let m_std_esc = json!({
@@ -15953,13 +15942,15 @@ Command output:
             "content_marks": [{"ts": first_ts + 10.0, "fp": fp_std}],
         });
         let rcp_std = cwg_common::parse_terminal_receipt("[gate] verified: STANDARD; tested").unwrap();
-        let mut all_down = SwarmEvidence::default();
-        all_down.sonnet_issue_verified = true;
-        all_down.sonnet_issue_ts = first_ts + 20.0;
-        all_down.neon_simplify_issue_verified = true;
-        all_down.neon_simplify_issue_ts = first_ts + 24.0;
-        all_down.hydrogen_simplify_issue_verified = true;
-        all_down.hydrogen_simplify_issue_ts = first_ts + 27.0;
+        let all_down = SwarmEvidence {
+            sonnet_issue_verified: true,
+            sonnet_issue_ts: first_ts + 20.0,
+            neon_simplify_issue_verified: true,
+            neon_simplify_issue_ts: first_ts + 24.0,
+            hydrogen_simplify_issue_verified: true,
+            hydrogen_simplify_issue_ts: first_ts + 27.0,
+            ..Default::default()
+        };
         let pre_nat_tp = td.path.join("r1-4-pre.jsonl");
         fs::write(&pre_nat_tp, simplify_transcript_lines(&[cwg_common::SIMPLIFY_LANE], first_ts + 15.0, Some(first_ts + 30.0), 1, "cid-pre-nat")).unwrap();
         let pre_nat_ev = scan_native_subagents(&rio::read_transcript_steps(&pre_nat_tp.to_string_lossy(), 200), Some(&pre_nat_tp.to_string_lossy()), first_ts);

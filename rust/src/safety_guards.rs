@@ -270,7 +270,7 @@ fn is_unsafe_force_push_args(tokens: &[String]) -> bool {
         return refspecs.iter().any(|spec| {
             let (dest_opt, plus_forced) = refspec_destination(spec);
             (has_force_flag || plus_forced)
-                && dest_opt.map_or(true, is_protected_or_ambiguous_dest)
+                && dest_opt.is_none_or(is_protected_or_ambiguous_dest)
         });
     }
 
@@ -296,10 +296,11 @@ fn any_force_push_targets_protected(norm_cmd: &str) -> bool {
                     }
                     break;
                 }
-                if j < stmt.len() && stmt[j].eq_ignore_ascii_case("push") {
-                    if is_unsafe_force_push_args(&stmt[j + 1..]) {
-                        return true;
-                    }
+                if j < stmt.len()
+                    && stmt[j].eq_ignore_ascii_case("push")
+                    && is_unsafe_force_push_args(&stmt[j + 1..])
+                {
+                    return true;
                 }
                 i = j + 1;
             } else {
@@ -739,7 +740,7 @@ fn turn_is_terminally_finished(turn: &Value, last_step_is_error: bool) -> bool {
     let pending_nonempty = turn
         .get("pending_bg")
         .and_then(|v| v.as_array())
-        .map_or(false, |a| !a.is_empty());
+        .is_some_and(|a| !a.is_empty());
     if !json_truthy(turn.get("woke_for_assign")) || !json_truthy(turn.get("has_tail")) || pending_nonempty {
         return false;
     }
@@ -1084,7 +1085,7 @@ fn guard_artifact_read(
             "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "go" | "java" | "kt" |
             "cs" | "c" | "cpp" | "h" | "hpp" | "php" | "vue" | "svelte" | "rb" | "swift" |
             "sh" | "ps1" | "sql" | "diff" | "patch" | "log" | "jsonl"
-        )) && !read_window(fields).is_some_and(|size| size <= 40) {
+        )) && read_window(fields).is_none_or(|size| size > 40) {
             if *active_coordinator.get_or_insert_with(|| has_active_swarm_workers(payload)) {
                 return ("deny".into(), Some(
                     "[Thin Coordinator] Use the worker's Board summary or owned review slice. Find exact lines with rg/Serena and read up to 40 for direct verification.".into()

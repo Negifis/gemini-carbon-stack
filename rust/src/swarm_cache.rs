@@ -1193,7 +1193,7 @@ fn sync_round_diffs(input: RoundSyncInput<'_>) -> Result<SyncDiffResult, String>
     };
     let need_inc = inc_file
         .as_ref()
-        .map_or(false, |f| regen || !f.is_file());
+        .is_some_and(|f| regen || !f.is_file());
     let need_head_diff = need_full || (need_inc && base_changed);
     let full_diff = if need_head_diff {
         git_diff_pair(git_root, head_oid, cur_tree_oid, rel_paths)?
@@ -1888,8 +1888,8 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
     let mfile = cwg_common::marker_path(skey);
 
     let mut initial_had_cycle_prepare: Option<bool> = None;
-    let mut snapshot_pair: Option<(Option<Value>, String, String, String, bool, Vec<String>)> =
-        None;
+    type CandidateSnapshot = (Option<Value>, String, String, String, bool, Vec<String>);
+    let mut snapshot_pair: Option<CandidateSnapshot> = None;
     for _attempt in 0..2 {
         let (synced_marker, had_prior) = match sync_marker_under_lock(
             skey,
@@ -2167,14 +2167,14 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
             .and_then(|h| h.get("tree_oid"))
             .and_then(|v| v.as_str())
             != Some(cur_tree_oid.as_str());
-    let changed_head = history.last().map_or(false, |last| {
+    let changed_head = history.last().is_some_and(|last| {
         let prev_h = val_to_str(last.get("head_oid"));
         prev_h.is_empty() || prev_h != head_oid
     });
     let changed_paths = history
         .last()
-        .map_or(false, |last| entry_paths(last) != rel_paths);
-    let changed_diff_hash = history.last().map_or(false, |last| {
+        .is_some_and(|last| entry_paths(last) != rel_paths);
+    let changed_diff_hash = history.last().is_some_and(|last| {
         last.get("diff_hash").is_none()
             || val_to_str(last.get("diff_hash")) != recorded_lane_diff_hash
             || val_to_str(last.get("head_bound_diff_hash")) != recorded_head_bound_dh
@@ -2984,7 +2984,7 @@ mod tests {
         let first = step(1_800_000_000.0, 10);
         fs::write(&tp, format!("{first}\n")).unwrap();
         let old_eviction = gemini_parked_eviction(
-            worker, &meta, worker_cache_profile(&[first.clone()]),
+            worker, &meta, worker_cache_profile(std::slice::from_ref(&first)),
             1_800_000_001.0, GeminiCacheLimits::from_env(),
         ).unwrap();
         // Same CID, model, phase, token count and eviction reason. The actual work changed.
@@ -3554,7 +3554,7 @@ mod tests {
         let fpath = repo_dir.join("src").join("lib.rs");
         fs::write(&fpath, "pub fn a() -> i32 { 1 }\n").unwrap();
         let fnorm = rio::normalize_path(&fpath.to_string_lossy());
-        let fp1 = cwg_common::content_fingerprint(&[fnorm.clone()], cwg_common::MAX_FINGERPRINT_FILE_BYTES);
+        let fp1 = cwg_common::content_fingerprint(std::slice::from_ref(&fnorm), cwg_common::MAX_FINGERPRINT_FILE_BYTES);
         let gr_norm = rio::normalize_path(&repo_dir.to_string_lossy());
         let folded_gr = rio::fold_path(&gr_norm);
 

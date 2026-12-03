@@ -160,15 +160,14 @@ pub fn get_handler_session() -> String {
 pub fn set_handler_config(session: &str, stack_repo: &str, clear: bool) -> Value {
     let cfg_path = handler_config_path();
     if clear {
-        if cfg_path.exists() {
-            if fs::remove_file(&cfg_path).is_err() && rio::write_json(&cfg_path, &json!({})).is_err()
+        if cfg_path.exists()
+            && fs::remove_file(&cfg_path).is_err() && rio::write_json(&cfg_path, &json!({})).is_err()
             {
                 return json!({
                     "ok": false,
                     "error": format!("failed to clear {}", cfg_path.display()),
                 });
             }
-        }
         return json!({
             "ok": true,
             "handler_session": "",
@@ -372,7 +371,7 @@ pub fn unhandled_bus_reports_limited(handler_session: Option<&str>, limit: usize
                 if !resolved_cache.contains_key(aid) {
                     let is_res = load_report(aid)
                         .1
-                        .map_or(false, |m| json_truthy(m.get("resolved")));
+                        .is_some_and(|m| json_truthy(m.get("resolved")));
                     resolved_cache.insert(aid.clone(), is_res);
                 }
             }

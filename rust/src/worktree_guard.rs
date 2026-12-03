@@ -93,7 +93,7 @@ pub fn unlink_directory_links(root_dir: &str) -> (Vec<String>, Vec<String>) {
                     Ok(()) => unlinked.push(rio::normalize_path(&full.to_string_lossy())),
                     Err(exc) => errors.push(format!("unlink:{}:{}", full.to_string_lossy(), exc)),
                 }
-            } else if entry.file_type().map_or(false, |ft| ft.is_dir()) {
+            } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 stack.push(full);
             }
         }
@@ -535,7 +535,7 @@ pub fn list_worktrees(root: &str) -> (i32, Vec<Map<String, Value>>, String) {
             if cur
                 .get("worktree")
                 .and_then(|v| v.as_str())
-                .map_or(false, |s| !s.is_empty())
+                .is_some_and(|s| !s.is_empty())
             {
                 trees.push(cur);
             }

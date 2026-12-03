@@ -269,7 +269,7 @@ pub fn field_varint(fn_num: u32, value: i64, force: bool) -> Vec<u8> {
     if value == 0 && !force {
         return Vec::new();
     }
-    let mut out = encode_varint(((fn_num as i64) << 3) | 0);
+    let mut out = encode_varint((fn_num as i64) << 3);
     out.extend(encode_varint(value));
     out
 }
@@ -333,7 +333,7 @@ pub fn parse_wire_fields(buf: &[u8]) -> Result<Vec<WireField>, String> {
                 let (ln_u64, np) = decode_varint(buf, pos)?;
                 pos = np;
                 let ln = ln_u64 as usize;
-                if pos.checked_add(ln).map_or(true, |end| end > buf.len()) {
+                if pos.checked_add(ln).is_none_or(|end| end > buf.len()) {
                     return Err(format!("Truncated length-delimited field at pos {}", pos));
                 }
                 let bytes = buf[pos..pos + ln].to_vec();
@@ -774,7 +774,7 @@ pub fn infer_default_cwd(project_folder: &str) -> String {
 fn json_is_truthy(v: Option<&Value>) -> bool {
     match v {
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map_or(false, |x| x != 0.0),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(m)) => !m.is_empty(),
@@ -1545,8 +1545,7 @@ pub fn write_annotation_pbtxt(
     let esc_title = title
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\r', " ")
-        .replace('\n', " ");
+        .replace(['\r', '\n'], " ");
     let content = format!(
         "title:\"{}\" last_user_view_time:{{seconds:{} nanos:{}}} permission_preset:AGENT_PERMISSION_PRESET_TURBO",
         esc_title, last_sec, last_nanos
@@ -2158,13 +2157,12 @@ pub fn build_steps_and_artifacts(
     let mut fts_agent: Vec<(i64, String)> = Vec::new();
 
     let mut step_idx: i64 = 0;
-    let mut meta_idx: i64 = 0;
     let mut last_user_sec = sess.created_sec;
     let mut last_user_nanos = sess.created_nanos;
     let mut last_user_step_idx: i64 = 0;
     let mut exec_id = stable_uuid(&format!("{}:exec:0", conv_id));
 
-    for (t_i, turn) in turns.iter().enumerate() {
+    for (meta_idx, (t_i, turn)) in (0_i64..).zip(turns.iter().enumerate()) {
         if split_turn_idx == Some(t_i) {
             let turns_covered = &turns[..t_i];
             let (user_intent, summary_text) = build_checkpoint_summary_text(
@@ -2282,7 +2280,7 @@ pub fn build_steps_and_artifacts(
             "content": turn.user_text,
         }));
         step_idx += 1;
-        meta_idx += 1;
+        let meta_idx = meta_idx + 1;
 
         let (a_start_sec, a_start_nanos) = parse_iso_timestamp(
             turn.first_assistant_ts
@@ -2840,8 +2838,8 @@ pub fn verify_import(
             Err(e) => errors.push(format!("Failed opening conversation_summaries.db: {}", e)),
             Ok(sconn) => {
                 sconn.set_busy_timeout(30_000);
-                let mut rows_by_cid: HashMap<String, (String, i64, String, i64, i64, Vec<u8>)> =
-                    HashMap::new();
+                type SummaryRow = (String, i64, String, i64, i64, Vec<u8>);
+                let mut rows_by_cid: HashMap<String, SummaryRow> = HashMap::new();
                 match sconn.query(
                     "SELECT conversation_id, title, step_count, status, last_user_input_step_index, length(raw_summary), raw_summary FROM conversation_summaries",
                     &[],

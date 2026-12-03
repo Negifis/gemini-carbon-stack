@@ -62,7 +62,7 @@ pub fn handoff_constraints(ho: &Map<String, Value>) -> (Vec<String>, Vec<String>
 fn find_superseding_cp_path(cwd: &str, wps: &[String], pk: &str, sess: &str, no_ho: bool, ho_closed: bool, ho_path: Option<&Path>) -> Option<PathBuf> {
     if !no_ho && !ho_closed { return None; }
     let cp = resolve_checkpoint_file(cwd, wps, Some(pk), sess)?;
-    (no_ho || ho_path.map_or(true, |hp| matches!((file_mtime_ns(&cp), file_mtime_ns(hp)), (Some(c), Some(h)) if c > h))).then_some(cp)
+    (no_ho || ho_path.is_none_or(|hp| matches!((file_mtime_ns(&cp), file_mtime_ns(hp)), (Some(c), Some(h)) if c > h))).then_some(cp)
 }
 pub fn active_constraints(cwd: &str, workspace_paths: &[String], pkey: Option<&str>, session: &str) -> (String, String) {
     let pk = eff_pkey(cwd, workspace_paths, pkey, session);
@@ -308,7 +308,7 @@ pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>) {
         "read_file" => {
             let raw = val_to_str(args.get("Path")); let p = rio::fold_path(&raw); if p.is_empty() { return ("allow".into(), None); }
             let el = args.get("EndLine").filter(|v| json_truthy(Some(v))).map(|v| val_to_str(Some(v))).unwrap_or_else(|| "end".into());
-            let mt = (!raw.is_empty() && Path::new(&raw).is_file()).then(|| file_mtime_ns(Path::new(&raw)).unwrap_or(0)).unwrap_or(0);
+            let mt = if !raw.is_empty() && Path::new(&raw).is_file() { file_mtime_ns(Path::new(&raw)).unwrap_or(0) } else { 0 };
             format!("read:{}:{}:{}:{}:{}", p, match val_to_i64(args.get("StartLine")) { 0 => 1, v => v }, el, val_to_i64(args.get("ByteOffset")), mt)
         }
         "run_command" => { let c = collapse_ws(&val_to_str(args.get("CommandLine"))); if c.is_empty() { return ("allow".into(), None); } format!("cmd:{}", &sha256_hex(c.as_bytes())[..20]) }
@@ -348,7 +348,7 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
     // INVARIANT: Catch a newly flushed transcript USER_INPUT missed by an earlier PreInvocation lag before evaluating Stop output lint.
     if let Some((cs, content)) = rio::last_user_input_step(tp) {
         let (trimmed, ps, pb, ph) = (rio::strip_user_request_wrapper(&content), state.get("last_user_step").and_then(Value::as_i64), state.get("last_user_base_step").and_then(Value::as_i64), val_to_str(state.get("last_user_hash")));
-        if !trimmed.is_empty() && ps.map_or(true, |p| cs > p) && pb.map_or(true, |b| cs > b) {
+        if !trimmed.is_empty() && ps.is_none_or(|p| cs > p) && pb.is_none_or(|b| cs > b) {
             if ps.is_none() && !json_truthy(state.get("turn_closed")) && !ph.is_empty() && sha256_hex(trimmed.as_bytes())[..16] == ph {
                 state.insert("last_user_step".into(), json!(cs)); state.remove("last_user_base_step");
             } else { let _ = apply_new_user_turn(&mut state, trimmed, Some(cs), Some(cs)); }
@@ -869,7 +869,7 @@ mod tests {
         ).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         // Write UTF-16LE bytes (invalid UTF-8) with newer mtime than closed handoff.json.
-        fs::write(agents_dir.join("CHECKPOINT.md"), &[0xFF, 0xFE, b'#', 0x00, b' ', 0x00, b'C', 0x00]).unwrap();
+        fs::write(agents_dir.join("CHECKPOINT.md"), [0xFF, 0xFE, b'#', 0x00, b' ', 0x00, b'C', 0x00]).unwrap();
         let (ss_msg, _) = evaluate_session_start(&json!({
             "conversationId": "sess-utf16-cp",
             "cwd": ws_dir.to_string_lossy(),

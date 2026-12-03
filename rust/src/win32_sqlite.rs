@@ -1058,7 +1058,7 @@ impl SqliteConn {
         let _ = self.query(sql, params)?;
         // SAFETY: `sqlite3_changes` returns rows modified on `self.db`.
         let chg = unsafe { (self.api.changes)(self.db) };
-        Ok(chg as i32)
+        Ok(chg)
     }
 
     pub fn query(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<SqlVal>>, String> {
@@ -1078,14 +1078,14 @@ impl SqliteConn {
                     SqlParam::Text(s) => (self.api.bind_text)(
                         stmt,
                         pos,
-                        if s.is_empty() { b"\0".as_ptr() as *const c_char } else { s.as_ptr() as *const c_char },
+                        if s.is_empty() { c"".as_ptr() } else { s.as_ptr() as *const c_char },
                         s.len() as c_int,
                         SQLITE_TRANSIENT,
                     ),
                     SqlParam::Blob(b) => (self.api.bind_blob)(
                         stmt,
                         pos,
-                        if b.is_empty() { b"\0".as_ptr() as *const c_void } else { b.as_ptr() as *const c_void },
+                        if b.is_empty() { c"".as_ptr().cast() } else { b.as_ptr() as *const c_void },
                         b.len() as c_int,
                         SQLITE_TRANSIENT,
                     ),
@@ -1192,7 +1192,7 @@ pub fn delete_open_file_by_handle(file: &fs::File) -> bool {
             dwBufferSize: u32,
         ) -> c_int;
     }
-    let raw = file.as_raw_handle() as *mut c_void;
+    let raw = file.as_raw_handle();
     let info_ex = FileDispositionInfoEx { flags: 0x0000_0003 };
     // SAFETY: `raw` is a valid open Win32 file handle with `DELETE` access; `FileDispositionInfoEx` (`21`, `DELETE | POSIX_SEMANTICS`) and fallback `FileDispositionInfo` (`4`) mark only this exact kernel `FILE_OBJECT` for unlink on handle close, never resolving by path name.
     let ok_ex = unsafe {
@@ -1637,11 +1637,8 @@ fn read_undo_log(undo_path: &Path) -> Vec<FileSnapId> {
 }
 
 fn write_exclusive_regular_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if is_link_or_junction(path) {
-        let _ = fs::remove_file(path);
-    } else if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
+    if is_link_or_junction(path)
+        || fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
     {
         let _ = fs::remove_file(path);
     }

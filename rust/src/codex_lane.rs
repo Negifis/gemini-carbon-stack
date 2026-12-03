@@ -1166,10 +1166,13 @@ struct RolloutTurn {
     errors: Vec<String>, tool_outputs: Vec<String>, closed: bool,
 }
 
+type LaunchScope = (String, String, u64, f64);
+type RolloutOriginHeader = (String, String, Option<LaunchScope>);
+
 struct ParsedRollout {
     path: String, file_mtime: f64, session_id: String, is_subagent: bool,
     started_ts: f64, completed_ts: f64,
-    origin_header: Option<(String, String, Option<(String, String, u64, f64)>)>,
+    origin_header: Option<RolloutOriginHeader>,
     turns: Vec<RolloutTurn>,
 }
 
@@ -1456,7 +1459,7 @@ fn inject_launch_scope_into_prompt(prompt: String, session: &str, git_root: &str
     match prompt.find("ROLE: ") { Some(p) => format!("{}{}{}", &prompt[..p], line, &prompt[p..]), None => format!("{}{}", line, prompt) }
 }
 
-fn parse_launch_scope_from_prompt(prompt: &str) -> Option<(String, String, u64, f64)> {
+fn parse_launch_scope_from_prompt(prompt: &str) -> Option<LaunchScope> {
     for line in prompt.lines().take(6) {
         let Some(rest) = line.trim().strip_prefix("LAUNCH_SCOPE:") else { continue; };
         let (mut sess, mut repo, mut g_gen, mut gts) = (String::new(), String::new(), None, None);
@@ -1499,7 +1502,7 @@ fn find_rollout_launch_scope_for_session(sid: &str) -> Option<(String, String, u
 
 fn is_markerless_explicit_resume_valid_for_goal_epoch(
     session: &str, git_root: &str, model: &str, effort: &str, explicit_sid: &str,
-    matched_saved: Option<&Map<String, Value>>, live_gen: u64, live_gts: f64,
+    matched_saved: Option<&Map<String, Value>>, (live_gen, live_gts): (u64, f64),
 ) -> bool {
     if live_gen == 0 && live_gts <= 0.0 { return true; }
     let unwrapped = unwrap_primary_session_id(explicit_sid.trim(), 0.0);
@@ -1531,7 +1534,7 @@ fn resolve_resume_session_with_saved(q: ResumeSessionQuery<'_>, preloaded: Optio
         if u.is_empty() { return String::new(); }
         if q.candidate_first_ts <= 0.0 {
             let (lg, lt) = markerless_goal_epoch(q.git_root, q.session, q.candidate_first_ts);
-            if !is_markerless_explicit_resume_valid_for_goal_epoch(q.session, q.git_root, q.model, q.effort, &u, saved_ref, lg, lt) {
+            if !is_markerless_explicit_resume_valid_for_goal_epoch(q.session, q.git_root, q.model, q.effort, &u, saved_ref, (lg, lt)) {
                 return String::new();
             }
         }
@@ -1781,7 +1784,8 @@ fn resolve_business_intent(explicit: &str, session: &str, git_root: &str, cand_t
         }
     }
     let (tr_int, tr_ts) = extract_intent_from_transcript_with_ts(session, cand_ts);
-    if ho_ok && !ho_int.is_empty() && !(!exact && !tr_int.is_empty() && ho_ts > 0.0 && tr_ts > ho_ts + 5.0) { return ho_int; }
+    let transcript_supersedes = !exact && !tr_int.is_empty() && ho_ts > 0.0 && tr_ts > ho_ts + 5.0;
+    if ho_ok && !ho_int.is_empty() && !transcript_supersedes { return ho_int; }
     if !tr_int.is_empty() { tr_int } else if ho_ok { ho_int } else { String::new() }
 }
 
@@ -1920,10 +1924,22 @@ fn build_thinking_timeout_payload_with_epoch(
     obj
 }
 
-fn exec_codex_once(
-    binary: &str, args: &[String], prompt: &str, cwd: &str, timeout: f64,
-    review_id: &str, expected_phase: &str, xhigh: bool, pretty: bool,
-) -> CodexExecOutcome {
+struct CodexInvocation<'a> {
+    binary: &'a str,
+    args: &'a [String],
+    prompt: &'a str,
+    cwd: &'a str,
+    timeout: f64,
+    review_id: &'a str,
+    expected_phase: &'a str,
+    xhigh: bool,
+    pretty: bool,
+}
+
+fn exec_codex_once(input: CodexInvocation<'_>) -> CodexExecOutcome {
+    let CodexInvocation {
+        binary, args, prompt, cwd, timeout, review_id, expected_phase, xhigh, pretty,
+    } = input;
     let t_start = now_sec();
     let res = match run_command_with_job(binary, args, Some(Path::new(cwd)), &[], Some(prompt.as_bytes()), Some((timeout.max(0.1) * 1000.0).round() as u64)) {
         Ok(r) => r,
@@ -2298,10 +2314,22 @@ fn compute_base_diff(review_root: &str, diff_file: &str, explicit_body: Option<&
     if st.is_empty() && bd.is_empty() { (run_git_filtered_status_short(review_root), String::new(), hint) } else { (st, bd, hint) }
 }
 
+#[derive(Default)]
+struct ReviewDiff<'a> {
+    file: &'a str,
+    sha: &'a str,
+    stat: &'a str,
+    text: &'a str,
+    inspect_hint: &'a str,
+}
+
 fn apply_timeout_continuation_delta(
-    saved: Option<&Map<String, Value>>, review_root: &str, diff_file: &str, diff_sha: &str, curr_tree: &str,
-    diff_stat: &str, diff_text: &str, base_hint: &str, id_stat: &mut String, id_text: &mut String, hint: &mut String,
+    saved: Option<&Map<String, Value>>, review_root: &str, curr_tree: &str, diff: ReviewDiff<'_>,
+    id_stat: &mut String, id_text: &mut String, hint: &mut String,
 ) {
+    let ReviewDiff {
+        file: diff_file, sha: diff_sha, stat: diff_stat, text: diff_text, inspect_hint: base_hint,
+    } = diff;
     let saved_sha = saved.map(|st| val_to_str(st.get("timeout_diff_file_sha256"))).unwrap_or_default();
     let saved_path = saved.map(|st| val_to_str(st.get("timeout_diff_file_path"))).unwrap_or_default();
     if !diff_file.is_empty() {
@@ -2377,8 +2405,8 @@ pub(crate) fn find_suffixed_open_marker_session(eff_session: &str, git_root: &st
         let Some(rest) = eff_low.strip_prefix(&open_low) else {
             continue;
         };
-        if !(rest.is_empty() && eff_session != open_sess)
-            && !matches!(rest.chars().next(), Some('-' | '_' | ':' | '/' | '.'))
+        let separated = matches!(rest.chars().next(), Some('-' | '_' | ':' | '/' | '.'));
+        if !(separated || (rest.is_empty() && eff_session != open_sess))
         {
             continue;
         }
@@ -2639,7 +2667,10 @@ pub(crate) fn test_apply_timeout_continuation_with_other_roots(
 ) -> (String, String, String) {
     let (mut id_stat, mut id_text, mut inspect_hint) = (String::new(), String::new(), String::new());
     let (extra_stat, extra_diff, extra_hints) = collect_other_roots_candidate_diff(session, review_root);
-    apply_timeout_continuation_delta(saved, review_root, "", "", curr_tree, "", "", "", &mut id_stat, &mut id_text, &mut inspect_hint);
+    apply_timeout_continuation_delta(
+        saved, review_root, curr_tree, ReviewDiff::default(),
+        &mut id_stat, &mut id_text, &mut inspect_hint,
+    );
     append_other_roots_to_delta(&extra_stat, &extra_diff, &extra_hints, &mut id_stat, &mut id_text, &mut inspect_hint);
     (id_stat, id_text, inspect_hint)
 }
@@ -2804,7 +2835,7 @@ fn cmd_review_in_dir(args: &ReviewArgs, invocation_dir: &Path) -> i32 {
             || saved_retired
             || (retire_cutoff_ts > 0.0 && cur_saved.is_none() && cls_summary.counted_ordinary_rounds == 0 && cls_summary.raw_ordinary_rounds == 0);
         if !args.resume.trim().is_empty() && !args.new_session && cand_ts <= 0.0 && (cg > 0 || ct > 0.0)
-            && !is_markerless_explicit_resume_valid_for_goal_epoch(&eff_session, &git_root, &eff_model, effort, args.resume.trim(), cur_saved.as_ref(), cg, ct)
+            && !is_markerless_explicit_resume_valid_for_goal_epoch(&eff_session, &git_root, &eff_model, effort, args.resume.trim(), cur_saved.as_ref(), (cg, ct))
         {
             return fail_json("stale_goal_epoch_resume_forbidden", "Resuming a Codex session from an earlier or unverified goal_generation is forbidden; omit --resume so the active goal starts in a fresh review session.", Value::Null, args.pretty);
         }
@@ -2877,7 +2908,14 @@ fn cmd_review_in_dir(args: &ReviewArgs, invocation_dir: &Path) -> i32 {
             return fail_json("max_closure_passes_reached", &format!("Current review lane already consumed {0}/{0} closure passes; finish finitely with `[gate] draft-blocked` (never run a 3rd closure pass).", cwg_common::MAX_CLOSURE_PASSES_PER_CYCLE), json!({ "round_consumed": false, "effective_closure_passes": eff_cls }), args.pretty);
         }
     } else {
-        apply_timeout_continuation_delta(saved_thread.as_ref(), review_root, &resolved_diff_file, &explicit_diff_sha, &curr_tree, &diff_stat, &diff_text, &base_hint, &mut id_stat, &mut id_text, &mut inspect_hint);
+        apply_timeout_continuation_delta(
+            saved_thread.as_ref(), review_root, &curr_tree,
+            ReviewDiff {
+                file: &resolved_diff_file, sha: &explicit_diff_sha,
+                stat: &diff_stat, text: &diff_text, inspect_hint: &base_hint,
+            },
+            &mut id_stat, &mut id_text, &mut inspect_hint,
+        );
         // INVARIANT: Even when the primary worktree's `curr_tree` did not change across a timeout retry, keep candidate diffs from any additional touched git roots attached so edits in secondary worktrees are never dropped on continuation.
         append_other_roots_to_delta(&extra_root_stat, &extra_root_diff, &extra_root_hints, &mut id_stat, &mut id_text, &mut inspect_hint);
     }
@@ -2932,7 +2970,17 @@ fn cmd_review_in_dir(args: &ReviewArgs, invocation_dir: &Path) -> i32 {
         }
         launch_ts = now_sec();
         let cmd_args = build_codex_exec_args(review_root, effort, &eff_model, cur_res);
-        let outcome = exec_codex_once(&binary, &cmd_args, &prompt, review_root, eff_timeout, &active_rid, phase, args.xhigh, args.pretty);
+        let outcome = exec_codex_once(CodexInvocation {
+            binary: &binary,
+            args: &cmd_args,
+            prompt: &prompt,
+            cwd: review_root,
+            timeout: eff_timeout,
+            review_id: &active_rid,
+            expected_phase: phase,
+            xhigh: args.xhigh,
+            pretty: args.pretty,
+        });
         verdict_ts = now_sec();
 
         let exec_res = match outcome {
@@ -3084,7 +3132,7 @@ fn parse_flag_tables(
     let tok = &rest[*idx];
     for (f, slot) in bools.iter_mut() { if tok.as_str() == *f { **slot = true; *idx += 1; return Ok(true); } }
     for (f, allow_hex, slot) in strs.iter_mut() {
-        if let Some(v) = take_flag_val(rest, idx, *f)? { **slot = v; return Ok(true); }
+        if let Some(v) = take_flag_val(rest, idx, f)? { **slot = v; return Ok(true); }
         if *allow_hex {
             let hf = format!("{}-hex", f);
             if let Some(v) = take_flag_val(rest, idx, &hf)? {
@@ -3285,7 +3333,7 @@ mod tests {
                 let fname_os = ent.file_name();
                 let Some(fname) = fname_os.to_str() else { continue; };
                 let is_default = fname == default_name;
-                if !is_default && !(fname.starts_with(&lane_prefix) && fname.ends_with(".json")) { continue; }
+                if !(is_default || (fname.starts_with(&lane_prefix) && fname.ends_with(".json"))) { continue; }
                 let Some(Value::Object(saved)) = rio::read_json(&ent.path()) else { continue; };
                 if !is_default
                     && (val_to_str(saved.get("session")) != session
@@ -3296,11 +3344,11 @@ mod tests {
                 if !thread_entry_matches_candidate(&saved, cand_ts, now, live_gen, live_gts) { continue; }
                 let ts = val_to_f64(saved.get("updated_ts"));
                 if json_truthy(saved.get("pending_timeout_resume"))
-                    && best_pending.as_ref().map_or(true, |b| ts >= val_to_f64(b.get("updated_ts")))
+                    && best_pending.as_ref().is_none_or(|b| ts >= val_to_f64(b.get("updated_ts")))
                 {
                     best_pending = Some(saved.clone());
                 }
-                if best_any.as_ref().map_or(true, |b| ts >= val_to_f64(b.get("updated_ts"))) {
+                if best_any.as_ref().is_none_or(|b| ts >= val_to_f64(b.get("updated_ts"))) {
                     best_any = Some(saved);
                 }
             }
@@ -5337,10 +5385,12 @@ exit 0
 
         let leg_marker = rio::read_json(&mpath_leg).unwrap();
         let leg_codex_p1 = scan_verified_codex_reviews(cand_ts_leg, sess_leg, &repo_str);
-        let mut leg_checks = crate::cwg_stop::ChecksEvidence::default();
-        leg_checks.checks_count = 1;
-        leg_checks.passed_count = 1;
-        leg_checks.latest_pass_ts = cls1_ts + 4.0;
+        let leg_checks = crate::cwg_stop::ChecksEvidence {
+            checks_count: 1,
+            passed_count: 1,
+            latest_pass_ts: cls1_ts + 4.0,
+            ..Default::default()
+        };
         let leg_sub = crate::cwg_stop::SubagentEvidence::default();
         let mut leg_swarm = crate::cwg_stop::SwarmEvidence::default();
         for &lens in cwg_common::SIMPLIFY_LENSES {
@@ -6953,8 +7003,7 @@ exit 0
                     "high",
                     r4_subsec_goal2_sid,
                     None,
-                    3,
-                    ml_ho3_ts,
+                    (3, ml_ho3_ts),
                 ),
                 "sub-second Goal 2 rollout (0.5s before Goal 3) must NOT be resumable under Goal 3"
             );
@@ -6966,8 +7015,7 @@ exit 0
                     "high",
                     r4_unsaved_goal3_sid,
                     None,
-                    3,
-                    ml_ho3_ts,
+                    (3, ml_ho3_ts),
                 ),
                 "unsaved Goal 3 rollout with matching LAUNCH_SCOPE (e.g. after I/O write failure) MUST remain resumable under Goal 3"
             );
@@ -6979,8 +7027,7 @@ exit 0
                     "high",
                     r4_other_sess_sid,
                     None,
-                    3,
-                    ml_ho3_ts,
+                    (3, ml_ho3_ts),
                 ),
                 "cross-session rollout with goal_gen=3 must NOT be resumable in another session"
             );

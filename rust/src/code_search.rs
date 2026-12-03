@@ -79,7 +79,7 @@ fn find_rg_under_prefix(parent: &Path, dir_prefix: &str, max_depth: usize) -> Op
             p.is_dir()
                 && p.file_name()
                     .and_then(|s| s.to_str())
-                    .map_or(false, |n| n.to_ascii_lowercase().starts_with(&prefix_low))
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(&prefix_low))
         })
         .collect();
     // INVARIANT: Sort descending so newer versioned ripgrep directories take precedence.
@@ -560,7 +560,7 @@ pub fn rust_fallback_search(root_path: &Path, opts: &SearchOptions, jev_availabl
                 }
                 let start = idx.saturating_sub(opts.context);
                 let end = (idx + opts.context).min(lines.len().saturating_sub(1));
-                for cidx in start..=end {
+                for (cidx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
                     if emitted.insert(cidx) {
                         let sep = if cidx == idx { ':' } else { '-' };
                         matches.push(format!(
@@ -568,7 +568,7 @@ pub fn rust_fallback_search(root_path: &Path, opts: &SearchOptions, jev_availabl
                             rel,
                             cidx + 1,
                             sep,
-                            format_line_snippet(lines[cidx])
+                            format_line_snippet(line)
                         ));
                         if matches.len() >= limit {
                             break;

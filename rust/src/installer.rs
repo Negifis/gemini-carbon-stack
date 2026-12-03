@@ -661,7 +661,7 @@ fn collect_hook_commands<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 fn lexical_resolve_norm(base: &str, raw_path: &str, is_windows: bool) -> String {
     let p = raw_path.replace('\\', "/");
     let full = if (p.as_bytes().get(1) == Some(&b':') && p.as_bytes()[0].is_ascii_alphabetic()) || p.starts_with('/') { p } else { format!("{}/{}", base.trim_end_matches('/'), p) };
-    let (prefix, rest) = if full.as_bytes().get(1) == Some(&b':') { (&full[..2], &full[2..]) } else if full.starts_with('/') { ("/", &full[1..]) } else { ("", full.as_str()) };
+    let (prefix, rest) = if full.as_bytes().get(1) == Some(&b':') { (&full[..2], &full[2..]) } else if let Some(stripped) = full.strip_prefix('/') { ("/", stripped) } else { ("", full.as_str()) };
     let mut segs: Vec<&str> = Vec::new();
     for seg in rest.split('/') { match seg { "" | "." => {} ".." => { segs.pop(); } _ => segs.push(seg) } }
     let joined = if prefix == "/" { format!("/{}", segs.join("/")) } else if !prefix.is_empty() { format!("{}/{}", prefix, segs.join("/")) } else { segs.join("/") };
@@ -697,7 +697,7 @@ fn shell_segments_with_tokens(cmd: &str, depth: u8) -> Vec<Vec<String>> {
 }
 
 fn find_dangling_plugin_hook_ref(root: &Value, config_dir: &Path, target_plugin_dir: &Path, next_manifest: Option<&BTreeMap<String, String>>, is_windows: bool) -> Option<String> {
-    let Some(manifest) = next_manifest.filter(|m| !m.is_empty()) else { return None };
+    let manifest = next_manifest.filter(|m| !m.is_empty())?;
     let mut cmds = Vec::new();
     collect_hook_commands(root, &mut cmds);
     if cmds.is_empty() { return None; }
@@ -1280,7 +1280,7 @@ fn is_completed_backup_manifest(manifest: &Value) -> bool {
     {
         return false;
     }
-    targets.get("global_hooks").map_or(true, |hv| {
+    targets.get("global_hooks").is_none_or(|hv| {
         hv.as_object().is_some_and(|h| {
             h.get("existed").and_then(Value::as_bool).is_some()
                 || h.get("migrations").and_then(Value::as_array).is_some()
@@ -1533,7 +1533,10 @@ fn try_auto_heal_stage_retire_for_paths(cfg: &Path, shome: &Path) {
     let safe_state = !win32_sqlite::is_link_or_junction(shome) && !win32_sqlite::is_link_or_junction(&state_dir);
     let safe_cfg = !win32_sqlite::is_link_or_junction(cfg);
 
-    if !has_orphaned && !(is_plain(&ret_bin) && safe_plugin) && !((is_plain(&ret_state) || is_plain(&ret_legacy)) && safe_state) && !(is_plain(&ret_cfg) && safe_cfg) {
+    if !(has_orphaned
+        || (is_plain(&ret_bin) && safe_plugin)
+        || ((is_plain(&ret_state) || is_plain(&ret_legacy)) && safe_state)
+        || (is_plain(&ret_cfg) && safe_cfg)) {
         return;
     }
     let Ok(_guard) = acquire_installer_mutex(cfg, shome, Duration::from_secs(2)) else { return };
@@ -2371,15 +2374,14 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let mut p = fs::metadata(&perm_src).unwrap().permissions();
+            let original = fs::metadata(&perm_src).unwrap().permissions();
+            let mut p = original.clone();
             p.set_readonly(true);
             fs::set_permissions(&perm_src, p).unwrap();
             atomic_copy_file(&perm_src, &perm_dst).unwrap();
             assert!(fs::metadata(&perm_dst).unwrap().permissions().readonly());
-            let mut clear = fs::metadata(&perm_src).unwrap().permissions();
-            clear.set_readonly(false);
-            let _ = fs::set_permissions(&perm_src, clear.clone());
-            let _ = fs::set_permissions(&perm_dst, clear);
+            let _ = fs::set_permissions(&perm_src, original.clone());
+            let _ = fs::set_permissions(&perm_dst, original);
         }
     }
 

@@ -203,7 +203,7 @@ pub fn val_to_f64(v: Option<&Value>) -> f64 {
 pub fn json_truthy(v: Option<&Value>) -> bool {
     match v {
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map_or(false, |x| x != 0.0),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(m)) => !m.is_empty(),
@@ -313,7 +313,7 @@ pub fn plugin_root() -> PathBuf {
             let is_bin = exe_dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map_or(false, |n| n.eq_ignore_ascii_case("bin"));
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
             if is_bin {
                 if let Some(parent) = exe_dir.parent() {
                     return resolve_abs_path(parent);
@@ -688,7 +688,7 @@ pub fn emit_default_for_event(event: &str) {
 }
 
 pub fn emit_inject_system(message: &str, user_markdown: Option<&str>) {
-    let has_md = user_markdown.map_or(false, |s| !s.is_empty());
+    let has_md = user_markdown.is_some_and(|s| !s.is_empty());
     if message.is_empty() && !has_md {
         emit_json(&json!({}));
         return;
@@ -875,7 +875,7 @@ fn enclosing_state_dir(path: &Path) -> PathBuf {
                 || anc.join(".v2_alive.lease").exists()
                 || anc.join("gate").is_dir()
                 || anc.join("chips").is_dir()
-                || anc.parent().map_or(false, |p| p.join("backups").is_dir()))
+                || anc.parent().is_some_and(|p| p.join("backups").is_dir()))
         {
             return anc.to_path_buf();
         }
@@ -2007,7 +2007,7 @@ pub fn inspect_worker_turn_after_wake(w_steps: &[Value], last_assign_seq: i64) -
         let last_tcs_empty = last_st
             .get("tool_calls")
             .and_then(|v| v.as_array())
-            .map_or(true, |a| a.is_empty());
+            .is_none_or(|a| a.is_empty());
         if last_source == "MODEL"
             && last_type == "PLANNER_RESPONSE"
             && last_status == "DONE"
@@ -2019,7 +2019,7 @@ pub fn inspect_worker_turn_after_wake(w_steps: &[Value], last_assign_seq: i64) -
                 && tail[tail.len() - 2]
                     .get("tool_calls")
                     .and_then(|v| v.as_array())
-                    .map_or(false, |a| {
+                    .is_some_and(|a| {
                         a.iter()
                             .any(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("swarm_wait"))
                     });
@@ -2865,23 +2865,21 @@ pub fn which_in_path(name: &str) -> Option<String> {
 pub fn resolve_command_cwd(cmd: &str, default_cwd: &str, fallback_dir: &str) -> String {
     let unwrapped = unwrap_tokenade_command(cmd);
     let (cd_dir, git_c_dir) = extract_cd_prefix_or_git_c(&unwrapped);
-    for raw_opt in [cd_dir, git_c_dir] {
-        if let Some(raw_dir) = raw_opt {
-            let trimmed = raw_dir.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let p = Path::new(trimmed);
-            let candidate = if p.is_absolute() {
-                p.to_path_buf()
-            } else if !default_cwd.is_empty() {
-                Path::new(default_cwd).join(trimmed)
-            } else {
-                continue;
-            };
-            if candidate.is_dir() {
-                return resolve_abs_path(&candidate).to_string_lossy().into_owned();
-            }
+    for raw_dir in [cd_dir, git_c_dir].into_iter().flatten() {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else if !default_cwd.is_empty() {
+            Path::new(default_cwd).join(trimmed)
+        } else {
+            continue;
+        };
+        if candidate.is_dir() {
+            return resolve_abs_path(&candidate).to_string_lossy().into_owned();
         }
     }
     if !fallback_dir.is_empty() && Path::new(fallback_dir).is_dir() {

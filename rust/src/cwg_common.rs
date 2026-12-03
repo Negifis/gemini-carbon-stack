@@ -250,7 +250,7 @@ pub fn has_fixed_simplify_prompt_for_worker(lane: &str, worker_name: &str, raw_t
         let slice = &trimmed[offset..];
         let line_end = slice.find('\n').unwrap_or(slice.len());
         let line = &slice[..line_end];
-        let lead_ws = line.len() - line.trim_start_matches(|c: char| c == ' ' || c == '\t').len();
+        let lead_ws = line.len() - line.trim_start_matches([' ', '\t']).len();
         let line_trim = &line[lead_ws..];
         if line_trim.starts_with('@') {
             let mut pos = 0usize;
@@ -764,7 +764,7 @@ fn extract_terminal_json_only(body: &str) -> (Option<Map<String, Value>>, bool) 
         return (None, false);
     }
     let lines: Vec<&str> = body.lines().collect();
-    if !lines.last().is_some_and(|ln| ln.trim() == "```") {
+    if lines.last().is_none_or(|ln| ln.trim() != "```") {
         return (None, false);
     }
     let mut n_fences = 0usize;
@@ -777,7 +777,7 @@ fn extract_terminal_json_only(body: &str) -> (Option<Map<String, Value>>, bool) 
             last_fence = idx;
         }
     }
-    if n_fences >= 2 && n_fences % 2 == 0 && last_fence == lines.len() - 1 {
+    if n_fences >= 2 && n_fences.is_multiple_of(2) && last_fence == lines.len() - 1 {
         let fence_hdr = lines[prev_fence].trim().to_lowercase();
         let fenced = lines[prev_fence + 1..lines.len() - 1].join("\n");
         let fenced_trim = fenced.trim();
@@ -1356,9 +1356,7 @@ pub fn inspect_durable_paths_in_git_tree(
     let mut deleted_rels: Vec<String> = Vec::new();
     let mut existing_files: Vec<(String, PathBuf, u64)> = Vec::new();
     for p in dpaths {
-        let Some(segs) = repo_root.extract_rel_segs(p) else {
-            return None;
-        };
+        let segs = repo_root.extract_rel_segs(p)?;
         if segs.is_empty()
             || segs[0].eq_ignore_ascii_case(".git")
             || segs
@@ -1433,9 +1431,7 @@ pub fn inspect_durable_paths_in_git_tree(
         if rec.is_empty() {
             continue;
         }
-        let Some((meta_part, path_part)) = rec.split_once('\t') else {
-            return None;
-        };
+        let (meta_part, path_part) = rec.split_once('\t')?;
         let mut parts = meta_part.split_whitespace();
         let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
             return None;
@@ -1457,21 +1453,17 @@ pub fn inspect_durable_paths_in_git_tree(
         }
     }
     for (ex_rel, disk_path, expected_len) in &existing_files {
-        let Some(&(mode, expected_oid)) = tree_blobs.get(ex_rel.as_str()) else {
-            return None;
-        };
+        let &(mode, expected_oid) = tree_blobs.get(ex_rel.as_str())?;
         if mode == "120000" {
             return None;
         }
-        let Some((has_nul, crlf_sha256)) = verify_existing_repo_blob(
+        let (has_nul, crlf_sha256) = verify_existing_repo_blob(
             &repo_root.root_canon,
             disk_path,
             *expected_len,
             expected_oid,
             oid_len,
-        ) else {
-            return None;
-        };
+        )?;
         let is_bin_artifact = is_known_binary_artifact_rel(ex_rel);
         if has_nul && !is_bin_artifact {
             return None;
@@ -1978,7 +1970,7 @@ fn collect_accepted_hashes_from_doc(
         if !last_entry
             .get("paths")
             .and_then(Value::as_array)
-            .map_or(true, Vec::is_empty)
+            .is_none_or(Vec::is_empty)
         {
             continue;
         }
@@ -2457,7 +2449,7 @@ pub fn ownership_manifest_path(cwd: &str) -> Option<PathBuf> {
 pub fn load_ownership_manifest(cwd: &str) -> Value {
     if let Some(path) = ownership_manifest_path(cwd) {
         if let Some(Value::Object(doc)) = rio::read_json(&path) {
-            if doc.get("workers").map_or(false, |w| w.is_object()) {
+            if doc.get("workers").is_some_and(|w| w.is_object()) {
                 return Value::Object(doc);
             }
         }
@@ -3349,9 +3341,7 @@ pub fn compute_fingerprint_and_per_root(
     let mut entries: HashMap<String, Option<String>> = HashMap::with_capacity(sorted_all.len());
     for p in &sorted_all {
         let key = rio::fold_path(p);
-        if !entries.contains_key(&key) {
-            entries.insert(key, fingerprint_path_entry(p, MAX_FINGERPRINT_FILE_BYTES));
-        }
+        entries.entry(key).or_insert_with(|| fingerprint_path_entry(p, MAX_FINGERPRINT_FILE_BYTES));
     }
     let agg_fp = digest_from_entries(&sorted_all, &entries);
     let mut per_root = std::collections::BTreeMap::new();
@@ -3454,9 +3444,7 @@ fn match_bg_task_sys_step(step: &Value, task_id: &str) -> Option<BgTaskLookup> {
     let caps = research_bg_task_sys_re().captures(sc)?;
     let whole = caps.get(0)?;
     if caps.name("tid").map(|m| m.as_str()) != Some(task_id)
-        || !caps
-            .name("sender")
-            .map_or(true, |m| m.as_str() == task_id)
+        || caps.name("sender").is_some_and(|m| m.as_str() != task_id)
     {
         return None;
     }
@@ -4140,7 +4128,7 @@ pub fn maybe_stamp_clean_head(
 }
 
 fn pending_delta_stem(ent: &fs::DirEntry) -> Option<String> {
-    if !ent.file_type().map_or(false, |ft| ft.is_file()) {
+    if !ent.file_type().is_ok_and(|ft| ft.is_file()) {
         return None;
     }
     let fname = ent.file_name();
@@ -4918,7 +4906,7 @@ fn load_project_gate_policy_cached(
         .collect();
     if resolved_hints.len() == 1 {
         let h0 = &resolved_hints[0];
-        let (root, raw) = find_gate_policy_root(&[h0.clone()], dir_cache);
+        let (root, raw) = find_gate_policy_root(std::slice::from_ref(h0), dir_cache);
         if root.is_some() {
             return parse_gate_policy(root.as_deref(), &raw);
         }
@@ -4944,13 +4932,13 @@ fn load_project_gate_policy_cached(
             hp.parent().map(Path::to_path_buf).unwrap_or(hp)
         };
         let pkey = rio::fold_path(&dir.to_string_lossy());
-        if !parent_pols.contains_key(&pkey) {
+        parent_pols.entry(pkey).or_insert_with(|| {
             let pol = load_project_gate_policy_cached(&[h], cwd, dir_cache);
             if first_pol.is_none() {
                 first_pol = Some(pol.clone());
             }
-            parent_pols.insert(pkey, pol);
-        }
+            pol
+        });
     }
     let distinct_roots: HashSet<String> = parent_pols
         .values()
@@ -5014,7 +5002,7 @@ fn glob_to_regex(pattern: &str) -> Option<Regex> {
 }
 
 fn posix_full_match(path_str: &str, pattern: &str) -> bool {
-    glob_to_regex(pattern).map_or(false, |re| re.is_match(path_str))
+    glob_to_regex(pattern).is_some_and(|re| re.is_match(path_str))
 }
 
 fn match_glob_patterns(path: &str, patterns: &[String], root: &str) -> bool {
@@ -5379,9 +5367,7 @@ pub fn content_fingerprint(paths: &[String], max_file_bytes: u64) -> String {
     let mut entries: HashMap<String, Option<String>> = HashMap::with_capacity(dpaths.len());
     for p in &dpaths {
         let key = rio::fold_path(p);
-        if !entries.contains_key(&key) {
-            entries.insert(key, fingerprint_path_entry(p, max_file_bytes));
-        }
+        entries.entry(key).or_insert_with(|| fingerprint_path_entry(p, max_file_bytes));
     }
     digest_from_entries(&dpaths, &entries)
 }
@@ -5793,7 +5779,7 @@ fn resolve_path_policies_with_known(
             let loaded = if deleted_root {
                 lookup_saved_policy_for_deleted_root(&abs_p, known_root_policies)
             } else {
-                load_project_gate_policy_cached(&[abs_p.clone()], cwd, &mut dir_cache)
+                load_project_gate_policy_cached(std::slice::from_ref(&abs_p), cwd, &mut dir_cache)
             };
             parent_cache.insert(parent_key, loaded.clone());
             loaded
@@ -5848,7 +5834,7 @@ fn requires_tests_impl(
             )
         } else {
             let dp = durable_paths(paths);
-            if dp.is_empty() || policy.map_or(false, |p| !json_truthy(p.get("_multi_root"))) {
+            if dp.is_empty() || policy.is_some_and(|p| !json_truthy(p.get("_multi_root"))) {
                 let pol = match policy {
                     Some(p) => p.clone(),
                     None => load_project_gate_policy(&dp, cwd),
@@ -6305,9 +6291,7 @@ pub fn find_research_evidence_since(
                         continue;
                     };
                     if caps.name("tid").map(|m| m.as_str()) != Some(tid.as_str())
-                        || !caps
-                            .name("sender")
-                            .map_or(true, |m| m.as_str() == tid.as_str())
+                        || caps.name("sender").is_some_and(|m| m.as_str() != tid.as_str())
                     {
                         continue;
                     }
@@ -6391,7 +6375,7 @@ pub fn find_research_evidence_since(
                                     .unwrap_or(eff_ts)
                             };
                             let rts = base_ts.max(eff_ts);
-                            (rts > since_ts && until_ts.map_or(true, |u| rts <= u)).then_some(rts)
+                            (rts > since_ts && until_ts.is_none_or(|u| rts <= u)).then_some(rts)
                         });
                         if let Some(done_ts) = sub_done_ts {
                             eff_ts = done_ts;

@@ -362,7 +362,7 @@ fn list_md_names(dir: &Path, strip_ext: bool) -> Vec<String> {
             p.is_file()
                 && p.extension()
                     .and_then(|s| s.to_str())
-                    .map_or(false, |s| s.eq_ignore_ascii_case("md"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("md"))
         })
         .filter_map(|p| {
             let target = if strip_ext {
@@ -489,7 +489,7 @@ pub(crate) fn inspect_hooks_json_for_os_with_target(
             let mut found_ev = false;
             for grp in &group_objs {
                 if let Some(ev_val) = grp.get(ev) {
-                    if ev_val.as_array().map_or(false, |a| !a.is_empty()) {
+                    if ev_val.as_array().is_some_and(|a| !a.is_empty()) {
                         found_ev = true;
                         collect_hook_commands(ev_val, &mut commands);
                     }
@@ -559,8 +559,7 @@ pub(crate) fn inspect_hooks_json_for_os_with_target(
             } else {
                 bundle_dir.join(exp_rel)
             };
-            if !(target_matches_bundle && check_carbon_bin(&eff_bin))
-                && !missing_targets.contains(&exe)
+            if !((target_matches_bundle && check_carbon_bin(&eff_bin)) || missing_targets.contains(&exe))
             {
                 missing_targets.push(exe);
             }
@@ -729,10 +728,10 @@ fn is_placeholder_secret(val: &str) -> bool {
     let bytes = v.as_bytes();
     bytes
         .get(..5)
-        .map_or(false, |b| b.eq_ignore_ascii_case(b"your_"))
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"your_"))
         || bytes
             .get(..13)
-            .map_or(false, |b| b.eq_ignore_ascii_case(b"replace_with_"))
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"replace_with_"))
 }
 
 fn read_configured_secret_key_names(path: &Path) -> Vec<String> {
@@ -791,7 +790,7 @@ fn find_latest_winget_bins(
             if fname_lossy
                 .as_bytes()
                 .get(..prefix_bytes.len())
-                .map_or(false, |b| b.eq_ignore_ascii_case(prefix_bytes))
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix_bytes))
             {
                 let exe_name = format!("{}.exe", key);
                 let cand = ent.path().join(&exe_name);
@@ -799,7 +798,7 @@ fn find_latest_winget_bins(
                     let sort_key = fname_lossy.to_ascii_lowercase();
                     let replace = best
                         .get(key)
-                        .map_or(true, |(prev_key, _)| sort_key > *prev_key);
+                        .is_none_or(|(prev_key, _)| sort_key > *prev_key);
                     if replace {
                         best.insert(key, (sort_key, cand));
                     }
@@ -1065,7 +1064,7 @@ fn collect_engineering_suite_status(
             }
         }
     }
-    if (trivy_found.is_none() || nomad_found.is_none()) && la_dir.is_some() {
+    if let Some(local_app_data) = la_dir.as_ref().filter(|_| trivy_found.is_none() || nomad_found.is_none()) {
         let mut needed: Vec<(&'static str, &'static str)> = Vec::new();
         if trivy_found.is_none() {
             needed.push(("trivy", "AquaSecurity.Trivy"));
@@ -1073,7 +1072,7 @@ fn collect_engineering_suite_status(
         if nomad_found.is_none() {
             needed.push(("nomad", "Hashicorp.Nomad"));
         }
-        let wg_hits = find_latest_winget_bins(la_dir.as_ref().unwrap(), &needed);
+        let wg_hits = find_latest_winget_bins(local_app_data, &needed);
         if trivy_found.is_none() {
             if let Some(p) = wg_hits.get("trivy") {
                 trivy_found = Some(rio::normalize_path(&p.to_string_lossy()));
@@ -1227,11 +1226,11 @@ pub(crate) fn collect_doctor_report_for_os(
         .unwrap_or_default();
     mcp_server_names.sort();
     let serena_cfg = mcp_servers.and_then(|m| m.get("serena")).and_then(|v| v.as_object());
-    let serena_lazy_filtered = serena_cfg.map_or(false, |s| {
+    let serena_lazy_filtered = serena_cfg.is_some_and(|s| {
         s.get("eager").and_then(|v| v.as_bool()) == Some(false)
             && s.get("enabledTools")
                 .and_then(|v| v.as_array())
-                .map_or(false, |a| !a.is_empty())
+                .is_some_and(|a| !a.is_empty())
     });
 
     let cli_settings_path = gemini_dir.join("antigravity-cli").join("settings.json");
@@ -1314,8 +1313,8 @@ pub(crate) fn collect_doctor_report_for_os(
         .and_then(|v| v.as_object())
         .map_or(0, |m| m.len());
 
-    let ok = plugin_json.as_ref().map_or(false, |v| v.is_object())
-        && hooks_json_val.as_ref().map_or(false, |v| v.is_object())
+    let ok = plugin_json.as_ref().is_some_and(|v| v.is_object())
+        && hooks_json_val.as_ref().is_some_and(|v| v.is_object())
         && (commands_ok || allow_unbuilt_source_bin)
         && skills.len() >= 10
         && agents.len() >= 4
