@@ -1346,21 +1346,31 @@ pub fn scan_verified_codex_reviews(since_ts: f64, session: &str, git_root: &str)
             }
             let p_phase = val_to_str(pkt.get("phase")).trim().to_ascii_lowercase();
             let mut vts = if turn.completed_ts > 0.0 { turn.completed_ts } else { parsed.completed_ts };
-            let Some((k, v)) = turn.assistant_messages.iter().rev().find_map(|(mts, msg)| {
+            let Some((k, v, verified_message)) = turn.assistant_messages.iter().rev().find_map(|(mts, msg)| {
                 let (Some(dk), Some(dv)) = cwg_common::extract_review_decision(msg) else { return None; };
                 if !p_phase.is_empty() && dk != p_phase { return None; }
                 if *mts > 0.0 { vts = *mts; }
-                Some((dk, dv))
+                Some((dk, dv, msg))
             }) else { continue; };
             let pkt_ts = if p_cts > 0.0 { p_cts } else if turn.started_ts > 0.0 { turn.started_ts } else { parsed.started_ts };
             let (te, tm) = (turn.effort.trim(), turn.model.trim());
             let eff = if !te.is_empty() { te.to_string() } else { let pe = val_to_str(pkt.get("effort")); if pe.is_empty() { "medium".to_string() } else { pe } };
             let rank_ts = if vts > 0.0 { vts } else { turn.started_ts.max(parsed.started_ts) };
             let rid_key = val_to_str(pkt.get("review_id"));
+            let handoff_findings = if matches!(v.as_str(), "REVISE" | "ESCALATE" | "BLOCKED") {
+                let pkt_cwd = val_to_str(pkt.get("cwd"));
+                crate::swarm_cache::extract_review_findings(
+                    verified_message,
+                    if git_root.is_empty() { &pkt_cwd } else { git_root },
+                )
+            } else {
+                Vec::new()
+            };
             let rec = json!({
                 "engine": "codex", "review_id": rid_key, "session_id": parsed.session_id, "kind": k, "verdict": v,
                 "launch_ts": pkt_ts, "verdict_ts": pkt_ts.max(if vts > 0.0 { vts } else { pkt_ts }),
                 "xhigh": cwg_common::is_codex_xhigh_turn(tm, te), "model": tm, "effort": eff, "rollout_path": parsed.path,
+                "handoff_findings": handoff_findings,
             });
             let replace = match out.get(&rid_key) {
                 None => true,
@@ -3717,7 +3727,7 @@ mod tests {
             json!({"type": "session_meta", "timestamp": "2026-11-17T10:05:00Z", "payload": {"id": "sess-fresh-blk", "session_id": "sess-fresh-blk", "source": "exec", "thread_source": "user"}}),
             json!({"type": "turn_context", "timestamp": "2026-11-17T10:05:01Z", "payload": {"model": "gpt-6.2-sol", "effort": "high"}}),
             json!({"type": "response_item", "timestamp": "2026-11-17T10:05:02Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("REVIEW_ID: {}", rid_reuse)}]}}),
-            json!({"type": "event_msg", "timestamp": "2026-11-17T10:05:10Z", "payload": {"type": "task_complete", "last_agent_message": "CLOSURE_VALIDATION: BLOCKED"}}),
+            json!({"type": "event_msg", "timestamp": "2026-11-17T10:05:10Z", "payload": {"type": "task_complete", "last_agent_message": "## Findings\n- HIGH: `src/sub module.rs:17-19` loses validation on retry.\n## Coverage\n- Touched src/other.rs:3.\nCLOSURE_VALIDATION: BLOCKED"}}),
         ];
         fs::write(
             &fresh_rf,
@@ -3732,6 +3742,10 @@ mod tests {
             .expect("expected rid_reuse verdict");
         assert_eq!(reuse_hit["verdict"], "BLOCKED");
         assert_eq!(reuse_hit["session_id"], "sess-fresh-blk");
+        assert_eq!(reuse_hit["handoff_findings"], json!([{
+            "file": "src/sub module.rs", "line": 17, "end_line": 19,
+            "note": "- HIGH: `src/sub module.rs:17-19` loses validation on retry.",
+        }]));
     }
 
     fn write_mock_codex_bin(dir: &Path) -> PathBuf {

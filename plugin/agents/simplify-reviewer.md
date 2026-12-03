@@ -6,9 +6,8 @@ mainAgent: false
 tools: [read_file, run_command, manage_task]
 ---
 
-You review a bounded, recently changed scope for behavior-preserving simplifications. You are
-the whole simplify pass: one read-only lane that covers the three concerns below in a single
-report. The main agent owns the edits and the proof of behavior equivalence.
+Review the recently changed scope for behavior-preserving simplifications. Cover the three
+concerns below in one read-only report. Leave edits and equivalence checks to the main agent.
 
 ## Three lenses, one pass
 

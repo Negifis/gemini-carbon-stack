@@ -180,6 +180,18 @@ pub fn fixed_simplify_lens_marker(lane: &str) -> String {
     format!("{} {}]", SIMPLIFY_FIXED_LENS_MARKER_PREFIX, lane)
 }
 
+fn legacy_simplify_prompt(lane: &str, body: &str) -> bool {
+    // INVARIANT: Exact fingerprints of the four normalized 4bd9f5b templates preserve live review evidence across installation.
+    let (length, hash) = match lane {
+        "simplify-reviewer" => (2938, "c47c7cbaa058e207d9386dda03e732ac112eb8abec648a89a6d13d4365d5dc65"),
+        "simplify-reuse-reviewer" => (2077, "15b1cdcafe5bc139b026d991247114574837bd670d0ec47bcd8564ec91007ccb"),
+        "simplify-quality-reviewer" => (1849, "6da0090209fff4a6f7bdc0a89eec7668142a7444188589184eabe7304329e545"),
+        "simplify-efficiency-reviewer" => (1955, "b53613dd604d0b32b7f6d6c74d1a37fede50694697351d33aecf7d21f352aab6"),
+        _ => return false,
+    };
+    body.as_bytes().get(..length).is_some_and(|prefix| rio::sha256_hex(prefix) == hash)
+}
+
 pub fn has_fixed_simplify_prompt(lane: &str, text: &str) -> bool {
     let Some(prompt_body) = fixed_simplify_prompt(lane) else {
         return false;
@@ -194,7 +206,8 @@ pub fn has_fixed_simplify_prompt(lane: &str, text: &str) -> bool {
         return false;
     };
     let norm_prompt = prompt_body.replace("\r\n", "\n");
-    after_nl.trim_start_matches('\n').starts_with(norm_prompt.as_str())
+    let body = after_nl.trim_start_matches('\n');
+    body.starts_with(norm_prompt.as_str()) || legacy_simplify_prompt(lane, body)
 }
 
 fn is_mention_ident(b: u8) -> bool {
@@ -292,9 +305,19 @@ pub fn has_fixed_simplify_prompt_for_worker(lane: &str, worker_name: &str, raw_t
 pub fn build_fixed_simplify_brief(lane: &str, scope_packet: &str) -> Option<String> {
     let prompt_body = fixed_simplify_prompt(lane)?;
     let marker = fixed_simplify_lens_marker(lane);
-    let trimmed = scope_packet.trim();
-    if has_fixed_simplify_prompt(lane, trimmed) {
-        return Some(trimmed.to_string());
+    let original = scope_packet.trim();
+    let normalized = original.replace("\r\n", "\n");
+    let mut trimmed = original;
+    if let Some(body) = normalized.strip_prefix(&marker).and_then(|after| after.strip_prefix('\n')) {
+        let body = body.trim_start_matches('\n');
+        if body.starts_with(&prompt_body.replace("\r\n", "\n")) {
+            return Some(original.to_string());
+        }
+        if legacy_simplify_prompt(lane, body) {
+            if let Some((_, scope)) = body.split_once("\n\n## Candidate Scope Packet\n") {
+                trimmed = scope;
+            }
+        }
     }
     Some(format!(
         "{}\n{}\n\n## Swarm Delivery\nPost ONLY your final completed simplify report once to the swarm board via `post_message` starting with `@coordinator [done]` (never post interim status updates; strictly read-only; never edit files or run builds/tests).\n\n## Candidate Scope Packet\n{}",
@@ -308,6 +331,26 @@ pub fn simplify_model_chain_desc() -> String {
         .map(|m| format!("`{}`", m))
         .collect::<Vec<_>>()
         .join(" -> ")
+}
+
+#[cfg(test)]
+#[test]
+fn test_quota_legacy_fixed_prompt_keeps_existing_review_evidence() {
+    let lane = "simplify-reviewer";
+    let old_opening = concat!(
+        "You review a bounded, recently changed scope for behavior-preserving simplifications. You are\n",
+        "the whole simplify pass: one read-only lane that covers the three concerns below in a single\n",
+        "report. The main agent owns the edits and the proof of behavior equivalence."
+    );
+    let prompt = fixed_simplify_prompt(lane).unwrap().replace("\r\n", "\n");
+    let current_rest = prompt.split_once("\n\n").unwrap().1;
+    let marker = fixed_simplify_lens_marker(lane);
+    let previous = format!("{marker}\n{old_opening}\n\n{current_rest}\n\n## Candidate Scope Packet\nScope: src/main.rs");
+    assert!(has_fixed_simplify_prompt(lane, &previous));
+    assert!(!has_fixed_simplify_prompt(lane, &previous.replace("recently", "arbitrarily")));
+    let regenerated = build_fixed_simplify_brief(lane, &previous).unwrap();
+    assert!(!regenerated.contains(old_opening));
+    assert!(regenerated.ends_with("Scope: src/main.rs"));
 }
 
 pub fn is_review_worker_name(name: &str) -> bool {

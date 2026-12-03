@@ -23,9 +23,8 @@ Native-first инженерная операционная система для
 
 ## Маршрутизация моделей и Code Work Gate
 
-- **Повседневная работа:** нативный `Orchestrator` (`Orchestrator (Neon)` / `(Carbon)` — планировщик Neon/Carbon + исполнитель `Gemini 4 Hydrogen`/Neon) или прямой `Gemini 4 Neon`.
-- **Сложная архитектура и фиксы ревью Codex:** прямой `Gemini 4 Neon (High/XHigh)` или `Gemini 4 Carbon (High)`.
-- **Быстрые роли (разведка, браузер, переводы):** `Gemini 4 Hydrogen` (legacy `Flash` заблокирован).
+- **Разведка, срезы и правки CWG:** `Gemini 4 Hydrogen (High/Medium)`. `Neon (High)` планирует, `Carbon (High)` разбирает одну сложную развилку.
+- **Связная работа:** нативный `Orchestrator` в основном потоке. Воркерам задавайте Hydrogen, перед массовым запуском переключайте родителя с Neon XHigh. Детали в `swarm-orchestration`.
 - **Code Work Gate (`PERSISTENT`):**
   - `LOW`: детерминированная проверка без simplify и ревью.
   - `STANDARD`: целевые тесты + 1× `simplify-reviewer` через `swarm` (`claude-sonnet-5-5-high` → `gemini-4-neon-xhigh` → `gemini-4-hydrogen-xhigh`; обратимо настраивается через `.agents/carbon-gate.json` `require_simplify_on_standard` или `CARBON_STANDARD_SIMPLIFY=off`).

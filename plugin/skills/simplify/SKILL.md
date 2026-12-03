@@ -36,6 +36,6 @@ This skill explicitly authorizes invoking the native `swarm` tool for simplifica
 ## 4. Collect, Apply, Kill & Verify
 
 1. Run **once** after local tests pass (and **before** Round 1 independent review on `HIGH`/`XHIGH`). Never repeat after review approval or during `REVISE` / `--closure` rounds.
-2. Wait for worker posts (`swarm_wait(since=<last_seq>, mentions_only=false)`), read findings via `read_board(since=<last_seq>)`, and **kill all simplify workers** via `swarm(action="kill", name="...")` immediately after collecting their reports.
+2. Use one phase wait for worker posts, read unseen findings from the Board cursor, then kill all simplify workers via `swarm(action="kill", name="...")`.
 3. Apply only concrete, behavior-preserving improvements; if edits were applied, rerun affected tests/checks.
 4. If a required simplify lens fails across retries, record `SIMPLIFY_UNAVAILABLE` and finish finitely with `[gate] draft-blocked`.

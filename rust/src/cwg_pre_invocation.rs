@@ -2,6 +2,103 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use crate::{cwg_common as cc, gate_inbox as gi, rio, win32_sqlite::format_iso_utc};
 
+const COORDINATOR_NOTE: &str = "[Thin Coordinator] Keep 30–40k context. Use ownership and short Board reports. Delegate source, diff, and raw log reads. Before a bulk start, switch a Neon XHigh parent to Neon High or Hydrogen. Start independent slices together on Hydrogen. Wait once at a phase barrier, process unseen posts, and act on a blocked wait before waiting again.";
+const ORCHESTRATOR_NOTE: &str = "[Context budget] Orchestrator has spent at least nine minutes in this segment and its last input exceeded 150k tokens. Checkpoint the pending work and resume with fresh context before more autonomous tool calls.";
+
+fn swarm_command(input: &str) -> bool {
+    rio::strip_user_request_wrapper(input).split_whitespace().next() == Some("/swarm")
+}
+
+fn quota_guidance(payload: &Value, session: &str, tp: &str) -> Option<String> {
+    if session == "unknown" || tp.is_empty() {
+        return None;
+    }
+    let active_model = payload.get("modelName").and_then(Value::as_str).unwrap_or("");
+    let orchestrator = active_model.to_ascii_lowercase().contains("orchestrator");
+    let steps = rio::read_transcript_steps(tp, if orchestrator { 192 } else { 12 });
+    let fresh_input = payload.get("lastUserInput").and_then(Value::as_str).unwrap_or("");
+    let last_user = steps.iter().rev().find(|step| {
+        step.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+            && step.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT")
+    });
+    let explicit_swarm = swarm_command(fresh_input)
+        || last_user.and_then(|step| step.get("content")).and_then(Value::as_str).is_some_and(swarm_command);
+    let brain = crate::safety_guards::resolve_brain_root_for_payload(payload);
+    let roster = rio::swarm_dir(&brain, session).join("members.json").is_file()
+        && rio::load_swarm_members(&brain, session).iter()
+            .any(|(name, meta)| !rio::is_swarm_role_member(name, Some(meta)) && !rio::is_swarm_member_killed(Some(meta)));
+    let over_budget = orchestrator.then(|| over_budget_segment(&steps)).flatten();
+    if !(explicit_swarm || roster || over_budget.is_some()) || rio::is_subagent_session(tp, None) {
+        return None;
+    }
+    let sp = cc::gate_dir().join("pre_inv").join(format!("{}-quota.json", rio::safe_key(session, "default")));
+    if let Some(state) = rio::read_json(&sp) {
+        let swarm_done = !(explicit_swarm || roster) || state["swarm_guidance"] == true;
+        let budget_done = over_budget.is_none() || state["budget_segment"].as_i64() == over_budget;
+        if swarm_done && budget_done {
+            return None;
+        }
+    }
+    rio::with_file_lock(&sp.with_extension("lock"), 0.1, 120.0, |acquired| {
+        if !acquired {
+            return None;
+        }
+        let mut state = rio::read_json(&sp).unwrap_or_else(|| json!({}));
+        if !state.is_object() {
+            state = json!({});
+        }
+        let mut notes = Vec::new();
+        if (explicit_swarm || roster) && state.get("swarm_guidance") != Some(&json!(true)) {
+            notes.push(COORDINATOR_NOTE);
+            state["swarm_guidance"] = json!(true);
+        }
+        if let Some(segment) = over_budget {
+            if state.get("budget_segment").and_then(Value::as_i64) != Some(segment) {
+                notes.push(ORCHESTRATOR_NOTE);
+                state["budget_segment"] = json!(segment);
+            }
+        }
+        if notes.is_empty() || rio::write_json(&sp, &state).is_err() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        }
+    })
+}
+
+fn over_budget_segment(steps: &[Value]) -> Option<i64> {
+    let consecutive = steps.windows(2).rposition(|pair| {
+        let left = pair[0].get("step_index").and_then(Value::as_i64);
+        let right = pair[1].get("step_index").and_then(Value::as_i64);
+        matches!((left, right), (Some(a), Some(b)) if b.saturating_sub(a) > 1)
+    }).map_or(0, |i| i + 1);
+    let steps = &steps[consecutive..];
+    let boundary = steps.iter().rposition(|step| {
+        matches!(step.get("type").and_then(Value::as_str), Some("USER_INPUT" | "CHECKPOINT"))
+    });
+    let segment = &steps[boundary.unwrap_or(0)..];
+    let last_request = segment.iter().rev().find(|step| step.get("input_tokens").is_some())?;
+    let input: u64 = ["input_tokens","cache_read_tokens","cache_write_tokens"].into_iter()
+        .map(|key| last_request.get(key).and_then(Value::as_u64).unwrap_or(0))
+        .fold(0, u64::saturating_add);
+    let created = |step: &Value| rio::parse_iso_ts(step.get("created_at").and_then(Value::as_str).unwrap_or(""));
+    let start = created(&segment[0]);
+    if input > 150_000 && start > 0.0 && created(last_request) - start >= 540.0 {
+        // INVARIANT: A clipped tail can prove elapsed work, but cannot identify its original boundary.
+        Some(boundary.and_then(|_| segment[0].get("step_index").and_then(Value::as_i64)).unwrap_or(-1))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn orchestrator_needs_checkpoint(payload: &Value) -> bool {
+    payload.get("modelName").and_then(Value::as_str)
+        .is_some_and(|model| model.to_ascii_lowercase().contains("orchestrator"))
+        && payload.get("transcriptPath").or_else(|| payload.get("transcript_path"))
+            .and_then(Value::as_str)
+            .is_some_and(|path| over_budget_segment(&rio::read_transcript_steps(path, 192)).is_some())
+}
+
 pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
     let s = rio::session_key(payload);
     let has_p = cc::pending_notes_path(&s).is_file();
@@ -9,10 +106,12 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
     let hs = gi::get_handler_session_from_cfg(Some(&hc));
     let is_h = !hs.is_empty() && s == hs;
     let has_c = cc::marker_path(&s).is_file() || cc::has_pending_marker_deltas(&s);
-    if !has_p && !is_h && !has_c { return None; }
     let tp = payload.get("transcriptPath").or_else(|| payload.get("transcript_path")).and_then(|v| v.as_str()).unwrap_or("");
+    let quota_note = quota_guidance(payload, &s, tp);
+    if !has_p && !is_h && !has_c { return quota_note; }
     if rio::is_subagent_session(tp, None) { return None; }
     let mut notes = if has_p { cc::pop_pending_notes(&s) } else { Vec::new() };
+    notes.extend(quota_note);
     let dir = cc::gate_dir().join("pre_inv");
     let _ = fs::create_dir_all(&dir);
     let sp = dir.join(format!("{}.json", rio::safe_key(&s, "default")));
@@ -122,6 +221,44 @@ pub fn run_cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use crate::{cwg_common, gate_inbox};
+
+    #[test]
+    fn test_quota_context_budget_counts_full_input_and_resets_at_checkpoint() {
+        let start = json!({"step_index":1,"type":"USER_INPUT","created_at":"2026-12-03T08:00:00Z"});
+        let request = json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-03T08:09:00Z",
+            "input_tokens":8000,"cache_read_tokens":143000});
+        assert_eq!(over_budget_segment(&[start.clone(), request.clone()]), Some(1));
+        let mut later = request;
+        later["step_index"] = json!(22);
+        assert_eq!(over_budget_segment(&[start.clone(), later.clone()]), None);
+        let checkpoint = json!({"step_index":21,"type":"CHECKPOINT","created_at":"2026-12-03T08:08:55Z"});
+        assert_eq!(over_budget_segment(&[start, checkpoint, later]), None);
+    }
+
+    #[test]
+    fn test_quota_swarm_guidance_precedes_model_and_only_fires_once() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("cwg-swarm-pre-inv-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prev = std::env::var_os("CARBON_STACK_HOME");
+        std::env::set_var("CARBON_STACK_HOME", &tmp);
+        let tp = tmp.join("transcript.jsonl");
+        fs::write(&tp, concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",",
+            "\"content\":\"/swarm Fix parser and codec independently\"}\n"
+        )).unwrap();
+        let payload = json!({"conversationId":"quota-pre-inv", "transcriptPath":tp});
+        let first = evaluate_pre_invocation(&payload);
+        let second = evaluate_pre_invocation(&payload);
+        match prev {
+            Some(path) => std::env::set_var("CARBON_STACK_HOME", path),
+            None => std::env::remove_var("CARBON_STACK_HOME"),
+        }
+        fs::remove_dir_all(&tmp).unwrap();
+        let note = first.expect("inject coordinator policy on the first invocation");
+        assert!(note.contains("30–40k") && note.contains("phase barrier"));
+        assert_eq!(second, None);
+    }
 
     #[test]
     fn test_evaluate_pre_invocation_pops_notes_and_skips_subagents() {

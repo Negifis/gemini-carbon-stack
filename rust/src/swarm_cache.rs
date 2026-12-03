@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -11,6 +11,379 @@ use crate::win32_sqlite::now_sec;
 
 pub const MAX_SWARM_WORKER_NAME_LEN: usize = 24;
 pub const MAX_ROUND_HISTORY: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) struct GeminiCacheLimits {
+    idle_seconds: u64,
+    warm_tokens: i64,
+    hard_tokens: i64,
+}
+
+impl GeminiCacheLimits {
+    pub(crate) fn from_env() -> Self {
+        fn positive(name: &str, default: i64) -> i64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        }
+        let hard_tokens = positive("CARBON_SWARM_HARD_CONTEXT_TOKENS", 140_000);
+        Self {
+            idle_seconds: positive("CARBON_SWARM_WARM_IDLE_SEC", 270) as u64,
+            warm_tokens: positive("CARBON_SWARM_WARM_CONTEXT_TOKENS", 80_000).min(hard_tokens),
+            hard_tokens,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WorkerCacheProfile {
+    pub(crate) last_model_ts: f64,
+    last_model_step: Option<i64>,
+    model_turns: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    output_tokens: i64,
+    prefix_reset: bool,
+}
+
+impl WorkerCacheProfile {
+    fn context_tokens(&self) -> i64 {
+        self.input_tokens.saturating_add(self.cache_read_tokens)
+    }
+}
+
+fn timestamp(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::String(s)) => s.parse().unwrap_or_else(|_| rio::parse_iso_ts(s)),
+        _ => val_to_f64(value),
+    }
+}
+
+pub(crate) fn worker_cache_profile(steps: &[Value]) -> WorkerCacheProfile {
+    let mut profile = WorkerCacheProfile::default();
+    for step in steps {
+        match step.get("source").and_then(Value::as_str) {
+            Some("SYSTEM") if step.get("type").and_then(Value::as_str) == Some("CHECKPOINT") => {
+                profile.prefix_reset = true;
+            }
+            Some("MODEL") => {
+                profile.model_turns += 1;
+                let at = timestamp(step.get("created_at"));
+                if at >= profile.last_model_ts {
+                    profile.last_model_ts = at;
+                    profile.last_model_step = step.get("step_index").and_then(Value::as_i64)
+                        .or(profile.last_model_step);
+                }
+                let legacy = step.pointer("/metadata/modelUsage");
+                let read = |flat: &str, old: &str| val_to_i64(step.get(flat)
+                    .or_else(|| legacy.and_then(|m| m.get(old)))).max(0);
+                let input = read("input_tokens", "inputTokens");
+                let cached = read("cache_read_tokens", "cacheReadTokens");
+                // Zero placeholder fields on tool/result rows do not describe the model context.
+                if input == 0 && cached == 0 {
+                    continue;
+                }
+                let prev_context = profile.context_tokens();
+                if cached > 0 {
+                    profile.prefix_reset = false;
+                } else if prev_context >= 100_000 && input < prev_context / 2 {
+                    profile.prefix_reset = true;
+                }
+                profile.input_tokens = input;
+                profile.cache_read_tokens = cached;
+                profile.output_tokens = read("output_tokens", "outputTokens");
+            }
+            _ => {}
+        }
+    }
+    profile
+}
+
+fn is_gemini_worker(model: &str) -> bool {
+    model.starts_with("gemini-")
+}
+
+fn is_parked_worker(meta: &Value) -> bool {
+    let wake = val_to_str(meta.get("wake_mode")).to_ascii_lowercase();
+    let state = val_to_str(meta.get("state")).to_ascii_lowercase();
+    // Live members keep phase RUNNING while suspended for mentions/board activity.
+    wake != "working"
+        && !matches!(state.as_str(), "working" | "running")
+        && (matches!(wake.as_str(), "mentions" | "anything")
+            || matches!(state.as_str(), "waiting" | "parked" | "idle"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WorkerEviction {
+    worker: String,
+    conversation_id: String,
+    model: String,
+    reason: &'static str,
+    last_active_ts: f64,
+    context_tokens: i64,
+    last_model_step: Option<i64>,
+    cached_tokens: i64,
+}
+
+impl WorkerEviction {
+    fn evaluation(&self) -> Value {
+        json!({
+            "reason": self.reason,
+            "last_active_ts": self.last_active_ts,
+            "last_active_ms": (self.last_active_ts * 1_000.0).round() as i64,
+            "last_model_step": self.last_model_step,
+            "context_tokens": self.context_tokens,
+            "cached_tokens": self.cached_tokens,
+            "model": self.model,
+        })
+    }
+}
+
+pub(crate) fn gemini_parked_eviction(
+    worker: &str,
+    meta: &Value,
+    profile: WorkerCacheProfile,
+    now: f64,
+    limits: GeminiCacheLimits,
+) -> Option<WorkerEviction> {
+    let model = val_to_str(meta.get("model")).trim().to_ascii_lowercase();
+    if !is_gemini_worker(&model)
+        || !is_parked_worker(meta)
+        || rio::is_swarm_member_killed(Some(meta))
+    {
+        return None;
+    }
+    // members.json wait_since is a board cursor. The transcript carries clock time.
+    let last_active_ts = profile.last_model_ts;
+    let context_tokens = profile.context_tokens();
+    let reason = if profile.prefix_reset {
+        "prefix_reset"
+    } else if context_tokens > limits.hard_tokens {
+        "context_hard_cap"
+    } else if last_active_ts > 0.0
+        && now - last_active_ts > limits.idle_seconds as f64
+        && context_tokens > limits.warm_tokens
+    {
+        "cold_large_context"
+    } else {
+        return None;
+    };
+    Some(WorkerEviction {
+        worker: worker.to_string(),
+        conversation_id: val_to_str(meta.get("conversation_id").or_else(|| meta.get("conversationId"))),
+        model,
+        reason,
+        last_active_ts,
+        context_tokens,
+        last_model_step: profile.last_model_step,
+        cached_tokens: profile.cache_read_tokens,
+    })
+}
+
+pub(crate) fn extract_review_findings(text: &str, repo_root: &str) -> Vec<Value> {
+    static LOC: OnceLock<Regex> = OnceLock::new();
+    let location = LOC.get_or_init(|| Regex::new(
+        r#"(?i)(?:\x60(?P<quoted>[^\x60\r\n]+?)|(?P<plain>(?:[a-z]:)?[^\s\x60<>()\[\]":]+))(?::|#L)(?P<line>[1-9]\d{0,8})(?:-L?(?P<end>[1-9]\d{0,8}))?"#,
+    ).expect("review location"));
+    let heading = |line: &str| line.trim().trim_start_matches('#').trim()
+        .trim_matches(['*', ':']).trim().to_ascii_lowercase();
+    let has_findings_section = text.lines().any(|line| heading(line) == "findings");
+    let mut in_findings = !has_findings_section;
+    let mut findings = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let label = heading(line);
+        if label == "findings" {
+            in_findings = true;
+            continue;
+        }
+        if matches!(label.as_str(), "coverage" | "out-of-scope observations" | "summary") {
+            in_findings = false;
+        }
+        if !in_findings || line.len() > 2_048 {
+            continue;
+        }
+        for loc in location.captures_iter(line) {
+            let raw = loc.name("quoted").or_else(|| loc.name("plain")).unwrap().as_str();
+            if !raw.contains(['.', '/', '\\']) {
+                continue;
+            }
+            let candidate = raw.strip_prefix("file:///").unwrap_or(raw);
+            let resolved = cwg_common::resolve_repo_rel_info(candidate, repo_root);
+            let Some(file) = resolved.0.filter(|rel| resolved.1 && !rel.is_empty()) else {
+                continue;
+            };
+            let line_no: u64 = loc["line"].parse().expect("bounded decimal line number");
+            let end = loc.name("end").and_then(|v| v.as_str().parse::<u64>().ok())
+                .unwrap_or(line_no).max(line_no);
+            let finding = json!({"file": file, "line": line_no, "end_line": end, "note": line});
+            if !findings.contains(&finding) {
+                findings.push(finding);
+                if findings.len() >= 32 {
+                    return findings;
+                }
+            }
+        }
+    }
+    findings
+}
+
+pub(crate) struct WorkerHandoffEvidence<'a> {
+    pub(crate) cwd: &'a str,
+    pub(crate) blocker: &'a str,
+    pub(crate) checks: &'a crate::cwg_stop::ChecksEvidence,
+    pub(crate) review: Option<&'a Value>,
+}
+
+fn bounded_handoff_items<'a>(
+    seq: impl IntoIterator<Item = &'a Value>,
+    budget: usize,
+) -> (Vec<&'a Value>, usize) {
+    let mut available = budget;
+    let mut kept = Vec::new();
+    let mut omitted = 0;
+    for item in seq {
+        let bytes = item.to_string().len().saturating_add(1);
+        if bytes <= available {
+            available -= bytes;
+            kept.push(item);
+        } else {
+            omitted += 1;
+        }
+    }
+    (kept, omitted)
+}
+
+fn handoff_directory(brain: &Path, session: &str) -> PathBuf {
+    brain.join(rio::safe_key(session, "session")).join("scratch").join("swarm-handoff")
+}
+
+fn handoff_file_name(worker: &str, body: &[u8]) -> String {
+    let key = rio::safe_key(worker, "worker");
+    let tag = rio::sha256_hex(body);
+    format!("handoff-{}-{}.json", key, &tag[..16])
+}
+
+fn reread_eviction(brain: &Path, worker: &str, meta: &Value) -> Option<WorkerEviction> {
+    let id = val_to_str(meta.get("conversation_id").or_else(|| meta.get("conversationId")));
+    if id.is_empty() || rio::safe_key(&id, "worker") != id || !is_parked_worker(meta)
+        || rio::is_swarm_member_killed(Some(meta))
+    {
+        return None;
+    }
+    let transcript = rio::member_transcript_path(brain, &id);
+    let resolved = rio::resolve_transcript_path(&transcript.to_string_lossy())?;
+    let profile = worker_cache_profile(&rio::read_jsonl(&resolved, Some(600)));
+    gemini_parked_eviction(worker, meta, profile, now_sec(), GeminiCacheLimits::from_env())
+}
+
+pub(crate) fn write_worker_handoffs(
+    brain: &Path,
+    session: &str,
+    evictions: &[WorkerEviction],
+    evidence: WorkerHandoffEvidence<'_>,
+) -> Vec<String> {
+    if evictions.is_empty() || evidence.cwd.trim().is_empty() {
+        return Vec::new();
+    }
+    let directory = handoff_directory(brain, session);
+    let manifest = cwg_common::load_ownership_manifest(evidence.cwd);
+    let live_members = rio::load_swarm_members(brain, session);
+    let mut instructions = Vec::new();
+    for eviction in evictions {
+        let fresh = live_members.get(&eviction.worker)
+            .and_then(|meta| reread_eviction(brain, &eviction.worker, meta));
+        if fresh.as_ref() != Some(eviction) {
+            continue;
+        }
+        let workers = manifest.get("workers");
+        let base = base_worker_name(&eviction.worker);
+        let paths = workers.and_then(|m| m.get(&eviction.worker).or_else(|| m.get(&base)))
+            .and_then(|v| v.get("paths")).and_then(Value::as_array).map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let patterns: Vec<String> = paths.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let (paths, omitted_paths) = bounded_handoff_items(paths.iter().filter(|v| v.is_string()), 2_400);
+        let review = evidence.review;
+        let all_findings = review.and_then(|r| r.get("handoff_findings")).and_then(Value::as_array)
+            .map(Vec::as_slice).unwrap_or(&[]);
+        let owned_findings = all_findings.iter().filter(|f| f.get("file").and_then(Value::as_str)
+            .is_some_and(|path| cwg_common::path_matches_any_glob(path, &patterns)));
+        let (findings, omitted_findings) = bounded_handoff_items(owned_findings, 3_600);
+        let checks = evidence.checks;
+        let review_id = review.and_then(|r| r.get("review_id")).and_then(Value::as_str).unwrap_or("");
+        let verdict = review.and_then(|r| r.get("verdict")).and_then(Value::as_str).unwrap_or("");
+        let doc = json!({
+            "session": session,
+            "worker": eviction.worker,
+            "conversation_id": eviction.conversation_id,
+            "evaluation": eviction.evaluation(),
+            "ownership": {"paths": paths, "omitted_paths": omitted_paths, "manifest": ".swarm/ownership.json"},
+            "review": {"review_id": review_id, "verdict": verdict, "findings": findings,
+                       "omitted_findings": omitted_findings},
+            "checks": {"count": checks.checks_count, "passed": checks.passed_count,
+                       "failed": checks.failed_count, "latest_pass_ts": checks.latest_pass_ts,
+                       "latest_fail_ts": checks.latest_fail_ts, "saw_uncertain_pass": checks.saw_uncertain_pass},
+            "gate_blocker": rio::truncate_chars(evidence.blocker, 256),
+        });
+        let body = doc.to_string();
+        if body.len() > 8_192 {
+            continue;
+        }
+        let path = directory.join(handoff_file_name(&eviction.worker, body.as_bytes()));
+        if rio::write_atomic_bytes(&path, body.as_bytes()).is_ok() {
+            instructions.push(format!(
+                "{} ({}) — {}",
+                eviction.worker,
+                eviction.reason,
+                rio::normalize_path(&path.to_string_lossy()),
+            ));
+        }
+    }
+    instructions
+}
+
+fn validate_handoff(brain: &Path, session: &str, path: &Path) -> Result<Value, &'static str> {
+    let directory = handoff_directory(brain, session).canonicalize()
+        .map_err(|_| "handoff_directory_missing")?;
+    let path = path.canonicalize().map_err(|_| "handoff_not_found")?;
+    if path.parent() != Some(directory.as_path()) {
+        return Err("handoff_outside_session");
+    }
+    let mut body = Vec::new();
+    fs::File::open(&path).map_err(|_| "handoff_not_found")?
+        .take(8_193).read_to_end(&mut body).map_err(|_| "handoff_read_failed")?;
+    if body.len() > 8_192 {
+        return Err("handoff_too_large");
+    }
+    let doc: Value = serde_json::from_slice(&body).map_err(|_| "handoff_not_json")?;
+    let worker = val_to_str(doc.get("worker"));
+    if doc.get("session").and_then(Value::as_str) != Some(session)
+        || path.file_name().and_then(|v| v.to_str()) != Some(&handoff_file_name(&worker, &body))
+    {
+        return Err("invalid_handoff_snapshot");
+    }
+    let members = rio::load_swarm_members(brain, session);
+    let fresh = members.get(&worker).and_then(|m| reread_eviction(brain, &worker, m))
+        .ok_or("worker_no_longer_eligible")?;
+    if doc.get("conversation_id") != Some(&json!(fresh.conversation_id)) {
+        return Err("worker_replaced");
+    }
+    let mut evaluation = fresh.evaluation();
+    let mut recorded = doc.get("evaluation").cloned().ok_or("handoff_evaluation_missing")?;
+    // The integer timestamp projection compares exactly through JSON serialization.
+    evaluation.as_object_mut().unwrap().remove("last_active_ts");
+    recorded.as_object_mut().ok_or("invalid_handoff_evaluation")?.remove("last_active_ts");
+    if evaluation != recorded {
+        return Err("worker_activity_changed");
+    }
+    Ok(json!({
+        "ok": true,
+        "worker": worker,
+        "conversation_id": fresh.conversation_id,
+        "swarm_call": {"action": "kill", "name": worker},
+    }))
+}
 
 fn round_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -114,7 +487,7 @@ fn summarize_diff_stat(diff_text: &str) -> String {
     )
 }
 
-fn inspect_worker_transcript(worker_tp: &Path) -> Value {
+fn inspect_worker_transcript(worker_tp: &Path) -> (Value, WorkerCacheProfile) {
     let resolved = rio::resolve_transcript_path(&worker_tp.to_string_lossy())
         .unwrap_or_else(|| worker_tp.to_path_buf());
     let is_file = resolved.is_file();
@@ -129,45 +502,18 @@ fn inspect_worker_transcript(worker_tp: &Path) -> Value {
         Vec::new()
     };
 
-    let mut last_model_ts: f64 = 0.0;
-    let mut model_turns: i64 = 0;
-    let mut last_input_tokens: i64 = 0;
-    let mut last_cache_read_tokens: i64 = 0;
-    let mut last_output_tokens: i64 = 0;
-
-    for st in &steps {
-        let Some(obj) = st.as_object() else {
-            continue;
-        };
-        if obj.get("source").and_then(|v| v.as_str()) != Some("MODEL") {
-            continue;
-        }
-        model_turns += 1;
-        let ts = match obj.get("created_at") {
-            Some(Value::String(s)) => rio::parse_iso_ts(s),
-            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-            _ => 0.0,
-        };
-        if ts > 0.0 && ts > last_model_ts {
-            last_model_ts = ts;
-        }
-        if obj.contains_key("input_tokens") || obj.contains_key("cache_read_tokens") {
-            last_input_tokens = val_to_i64(obj.get("input_tokens"));
-            last_cache_read_tokens = val_to_i64(obj.get("cache_read_tokens"));
-            last_output_tokens = val_to_i64(obj.get("output_tokens"));
-        }
-    }
-
-    json!({
+    let profile = worker_cache_profile(&steps);
+    (json!({
         "transcript_path": rio::normalize_path(&resolved.to_string_lossy()),
         "transcript_bytes": t_bytes,
-        "last_model_ts": last_model_ts,
-        "model_turns": model_turns,
-        "last_input_tokens": last_input_tokens,
-        "last_cache_read_tokens": last_cache_read_tokens,
-        "last_context_tokens": last_input_tokens + last_cache_read_tokens,
-        "last_output_tokens": last_output_tokens,
-    })
+        "last_model_ts": profile.last_model_ts,
+        "model_turns": profile.model_turns,
+        "last_input_tokens": profile.input_tokens,
+        "last_cache_read_tokens": profile.cache_read_tokens,
+        "last_context_tokens": profile.context_tokens(),
+        "last_output_tokens": profile.output_tokens,
+        "prefix_reset": profile.prefix_reset,
+    }), profile)
 }
 
 pub fn inspect_swarm_workers(
@@ -179,6 +525,7 @@ pub fn inspect_swarm_workers(
     current_round: i64,
 ) -> Value {
     let now = now_ts.unwrap_or_else(now_sec);
+    let gemini_limits = GeminiCacheLimits::from_env();
     let members = rio::load_swarm_members(brain_root, session);
     let mut names: Vec<&String> = members.keys().collect();
     names.sort();
@@ -244,10 +591,10 @@ pub fn inspect_swarm_workers(
         .trim()
         .to_string();
 
-        let tinfo = if !cid.is_empty() {
+        let (tinfo, profile) = if !cid.is_empty() {
             inspect_worker_transcript(&rio::member_transcript_path(brain_root, &cid))
         } else {
-            json!({
+            (json!({
                 "transcript_path": "",
                 "transcript_bytes": 0,
                 "last_model_ts": 0.0,
@@ -256,25 +603,44 @@ pub fn inspect_swarm_workers(
                 "last_cache_read_tokens": 0,
                 "last_context_tokens": 0,
                 "last_output_tokens": 0,
-            })
+            }), WorkerCacheProfile::default())
         };
 
         let last_ts = val_to_f64(tinfo.get("last_model_ts"));
-        // INVARIANT: Anthropic 5-minute ephemeral prompt-cache expiry (`270s`) applies only to `claude-*` models; non-Claude Warm Pool workers (`gemini-4-hydrogen-*`) retain warm conversation context across rounds and resume via `@mention`.
-        let uses_ephemeral_ttl = model.is_empty() || model.starts_with("claude-");
-        let (cache_state, age_s, rem_s, rec_action) = if last_ts <= 0.0 {
-            ("NEW", 0.0, ttl_seconds as f64, "wait_or_assign")
+        let gemini = is_gemini_worker(&model);
+        let observed_active_ts = last_ts;
+        let age = if observed_active_ts > 0.0 { (now - observed_active_ts).max(0.0) } else { 0.0 };
+        let eviction = gemini_parked_eviction(name, meta, profile, now, gemini_limits);
+        let (cache_state, rem_s, rec_action) = if gemini {
+            let rem = (gemini_limits.idle_seconds as f64 - age).max(0.0);
+            if eviction.is_some() {
+                ("EXPIRED", rem, "rotate_incremental")
+            } else if val_to_str(meta.get("wake_mode")).eq_ignore_ascii_case("working")
+                || matches!(val_to_str(meta.get("state")).to_ascii_lowercase().as_str(), "working" | "running")
+            {
+                ("ACTIVE", rem, "wait_or_assign")
+            } else if last_ts <= 0.0 {
+                ("NEW", rem, "wait_or_assign")
+            } else if age <= gemini_limits.idle_seconds as f64
+                && (1..=gemini_limits.warm_tokens).contains(&profile.context_tokens())
+            {
+                ("WARM", rem, "resume_in_place")
+            } else {
+                ("RETAIN", rem, "wait_or_assign")
+            }
+        } else if last_ts <= 0.0 {
+            ("NEW", ttl_seconds as f64, "wait_or_assign")
         } else {
-            let age = ((now - last_ts).max(0.0) * 10.0).round() / 10.0;
+            let uses_ephemeral_ttl = model.is_empty() || model.starts_with("claude-");
             let rem = if uses_ephemeral_ttl {
                 (((ttl_seconds as f64) - age).max(0.0) * 10.0).round() / 10.0
             } else {
                 ttl_seconds as f64
             };
-            if !uses_ephemeral_ttl || age <= ttl_seconds as f64 {
-                ("WARM", age, rem, "resume_in_place")
+            if !uses_ephemeral_ttl || (age * 10.0).round() / 10.0 <= ttl_seconds as f64 {
+                ("WARM", rem, "resume_in_place")
             } else {
-                ("EXPIRED", age, rem, "rotate_incremental")
+                ("EXPIRED", rem, "rotate_incremental")
             }
         };
 
@@ -284,8 +650,12 @@ pub fn inspect_swarm_workers(
         entry.insert("conversation_id".to_string(), Value::String(cid));
         entry.insert("model".to_string(), Value::String(model));
         entry.insert("cache_state".to_string(), Value::String(cache_state.to_string()));
-        entry.insert("age_seconds".to_string(), json!(age_s));
+        entry.insert("last_active_ts".to_string(), json!(observed_active_ts));
+        entry.insert("age_seconds".to_string(), json!((age * 10.0).round() / 10.0));
         entry.insert("remaining_ttl_seconds".to_string(), json!(rem_s));
+        if let Some(eviction) = eviction {
+            entry.insert("eviction_reason".to_string(), json!(eviction.reason));
+        }
         entry.insert(
             "recommended_action".to_string(),
             Value::String(rec_action.to_string()),
@@ -331,6 +701,11 @@ pub fn inspect_swarm_workers(
         "label": eff_label,
         "anthropic_ephemeral_ttl_seconds": cwg_common::ANTHROPIC_EPHEMERAL_TTL_SECONDS,
         "safe_ttl_seconds": ttl_seconds,
+        "gemini_policy": {
+            "idle_seconds": gemini_limits.idle_seconds,
+            "warm_context_tokens": gemini_limits.warm_tokens,
+            "hard_context_tokens": gemini_limits.hard_tokens,
+        },
         "active_count": active.len(),
         "killed_count": killed_count,
         "overall_action": overall,
@@ -348,8 +723,12 @@ fn git_diff_pair(
 ) -> Result<String, String> {
     let mut args: Vec<&str> = vec![
         "diff",
+        "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
         "--full-index",
         old_oid,
         new_oid,
@@ -1786,6 +2165,15 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
     let diff_metrics = cwg_common::compute_diff_metrics(&marker_doc, eff_repo_root, None);
 
     let overall_action = val_to_str(worker_status.get("overall_action"));
+    // Keep ownership-based prompts independent of the authoritative candidate diff and gate state.
+    let review_slices = crate::review_slices::prepare(crate::review_slices::ReviewInput {
+        root: git_root,
+        head: head_oid,
+        tree: &cur_tree_oid,
+        paths: rel_paths,
+        diff: Path::new(&diff_res.full_diff_path),
+        scratch: scratch_dir.parent().unwrap_or(&scratch_dir),
+    }).unwrap_or_else(|error| Some(json!({"error": error})));
     json!({
         "ok": true,
         "session": input.session,
@@ -1800,6 +2188,7 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
         "previous_tree_oid": prev_tree_oid,
         "full_diff_path": diff_res.full_diff_path,
         "incremental_diff_path": diff_res.incremental_diff_path,
+        "review_slices": review_slices,
         "incremental_stat": diff_res.incremental_stat,
         "diff_metrics": diff_metrics,
         "overall_action": overall_action,
@@ -1917,6 +2306,29 @@ fn parse_status_args(args: &[String]) -> Result<(String, u64, String, String, bo
     Ok((session, ttl, label, brain_root, pretty))
 }
 
+fn check_eviction(args: &[String]) -> Result<Value, String> {
+    let mut session = String::new();
+    let mut handoff = String::new();
+    let mut brain_root = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let name = arg.split('=').next().unwrap_or(arg);
+        match name {
+            "--session" => session = take_flag_value(args, &mut i, name)?,
+            "--handoff" => handoff = take_flag_value(args, &mut i, name)?,
+            "--brain-root" => brain_root = take_flag_value(args, &mut i, name)?,
+            _ => return Err(format!("unrecognized arguments: {arg}")),
+        }
+        i += 1;
+    }
+    if session.is_empty() || handoff.is_empty() {
+        return Err("required: --session ID --handoff FILE".to_string());
+    }
+    validate_handoff(&resolve_brain_root(&brain_root), &session, Path::new(&handoff))
+        .map_err(str::to_string)
+}
+
 struct PrepareArgs {
     session: String,
     cwd: String,
@@ -1981,14 +2393,35 @@ fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
     Ok(out)
 }
 
+fn run_slice_findings(args: &[String]) -> Result<Value, String> {
+    let mut root = ".".to_string();
+    let mut input = None;
+    let mut output = None;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].split_once('=').map_or(args[i].as_str(), |(name, _)| name);
+        match flag {
+            "--cwd" => root = take_flag_value(args, &mut i, "--cwd")?,
+            "--input" => input = Some(take_flag_value(args, &mut i, "--input")?),
+            "--output" => output = Some(take_flag_value(args, &mut i, "--output")?),
+            _ => return Err(format!("unrecognized arguments: {}", args[i])),
+        }
+        i += 1;
+    }
+    let root = rio::git_toplevel(&root, false).ok_or("not_in_git_repo")?;
+    let input = input.ok_or("missing --input")?;
+    let output = output.ok_or("missing --output")?;
+    crate::review_slices::slice_findings(&root, Path::new(&input), Path::new(&output))
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln_line("usage: swarm_cache <status|prepare> [options]");
+        eprintln_line("usage: swarm_cache <status|prepare|slice-findings|check-eviction> [options]");
         return 2;
     }
     match args[0].as_str() {
         "-h" | "--help" => {
-            eprintln_line("usage: swarm_cache <status|prepare> [--session ID ...]");
+            eprintln_line("usage: swarm_cache <status|prepare> [--session ID ...]\n       swarm_cache slice-findings --cwd ROOT --input FILE --output DIR\n       swarm_cache check-eviction --session ID --handoff FILE");
             0
         }
         "status" => match parse_status_args(&args[1..]) {
@@ -2001,6 +2434,16 @@ pub fn run_cli(args: &[String]) -> i32 {
             Err(err) => {
                 eprintln_line(&format!("swarm_cache status: {}", err));
                 2
+            }
+        },
+        "check-eviction" => match check_eviction(&args[1..]) {
+            Ok(out) => {
+                rio::print_cli_json(&out, false);
+                0
+            }
+            Err(error) => {
+                rio::print_cli_json(&json!({"ok": false, "error": error, "swarm_call": null}), false);
+                1
             }
         },
         "prepare" => match parse_prepare_args(&args[1..]) {
@@ -2025,6 +2468,16 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             Err(err) => {
                 eprintln_line(&format!("swarm_cache prepare: {}", err));
+                2
+            }
+        },
+        "slice-findings" => match run_slice_findings(&args[1..]) {
+            Ok(result) => {
+                rio::print_cli_json(&result, false);
+                0
+            }
+            Err(error) => {
+                eprintln_line(&format!("swarm_cache slice-findings: {error}"));
                 2
             }
         },
@@ -2102,7 +2555,7 @@ mod tests {
                 "coordinator": {"role": "coordinator", "conversation_id": session},
                 "review-opus-r1": {"role": "worker", "model": cwg_common::OPUS_HIGH_MODEL, "conversation_id": worker_cid},
                 "review-opus-warm-r1": {"role": "worker", "model": cwg_common::OPUS_HIGH_MODEL, "conversation_id": warm_cid},
-                "review-neon-r1": {"role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "conversation_id": worker_cid},
+                "review-neon-r1": {"role": "worker", "model": cwg_common::NEON_XHIGH_MODEL, "conversation_id": warm_cid},
                 "review-old-r0": {"role": "worker", "model": cwg_common::OPUS_HIGH_MODEL, "killed": true}
             }
         });
@@ -2162,6 +2615,140 @@ mod tests {
         assert_eq!(w_warm["last_output_tokens"], json!(20));
         assert_eq!(w_warm["last_context_tokens"], json!(550));
 
+        let _ = fs::remove_dir_all(&brain);
+    }
+
+    #[test]
+    fn gemini_parked_worker_expiration_uses_age_size_and_prefix_reset() {
+        let brain = make_temp_dir("gemini-cache-boundaries");
+        let session = "swarm-cache-boundaries";
+        let mut members = Map::new();
+        for (name, age, tokens, wake, reset) in [
+            ("at-limits", 270.0, 80_000, "mentions", false),
+            ("cold-large", 271.0, 80_001, "anything", false),
+            ("cold-small", 271.0, 80_000, "mentions", false),
+            ("recent-large", 269.0, 140_000, "mentions", false),
+            ("at-hard-cap", 270.0, 140_000, "mentions", false),
+            ("above-hard-cap", 2.0, 140_001, "mentions", false),
+            ("checkpoint", 2.0, 40_000, "mentions", true),
+            ("still-running", 300.0, 200_000, "working", false),
+        ] {
+            let now = 1_800_000_000.0;
+            members.insert(name.into(), json!({
+                "model": "gemini-4-hydrogen-high",
+                "conversation_id": name,
+                "phase": "RUNNING",
+                "desired_state": "RUNNING",
+                "wake_mode": wake,
+                "wait_since": (now - age) as u64,
+            }));
+            let tp = rio::member_transcript_path(&brain, name);
+            fs::create_dir_all(tp.parent().unwrap()).unwrap();
+            let generation = json!({
+                "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": now - age, "input_tokens": tokens - 100, "cache_read_tokens": 100
+            });
+            let checkpoint = if reset {
+                format!("{}\n", json!({
+                    "source": "SYSTEM", "type": "CHECKPOINT", "created_at": now - age + 1.0,
+                    "input_tokens": 50_000, "cache_read_tokens": 0
+                }))
+            } else {
+                String::new()
+            };
+            fs::write(tp, format!("{generation}\n{checkpoint}")).unwrap();
+        }
+        let dir = rio::swarm_dir(&brain, session);
+        fs::create_dir_all(&dir).unwrap();
+        rio::write_json(&dir.join("members.json"), &json!({"members": members})).unwrap();
+
+        let status = inspect_swarm_workers(session, &brain, 270, "", Some(1_800_000_000.0), 2);
+        assert_eq!(status["expired_workers"], json!(["above-hard-cap", "checkpoint", "cold-large"]));
+        assert_eq!(status["warm_workers"], json!(["at-limits"]));
+        let workers = status["workers"].as_array().unwrap();
+        let worker = |name| workers.iter().find(|x| x["name"] == name).unwrap();
+        assert_eq!(worker("still-running")["cache_state"], "ACTIVE");
+        assert_eq!(worker("recent-large")["cache_state"], "RETAIN");
+        assert_eq!(worker("at-limits")["last_active_ts"], json!(1_799_999_730.0));
+        let _ = fs::remove_dir_all(&brain);
+    }
+
+    #[test]
+    fn gemini_handoff_does_not_publish_after_worker_runs_and_parks_again() {
+        let brain = make_temp_dir("gemini-eviction-race");
+        let repo = brain.join("repo");
+        let cwd = repo.to_string_lossy();
+        let session = "eviction-race";
+        let worker = "parked";
+        let tp = rio::member_transcript_path(&brain, worker);
+        let meta = json!({"model": "gemini-4-hydrogen-high", "conversation_id": worker, "wake_mode": "mentions"});
+        fs::create_dir_all(tp.parent().unwrap()).unwrap();
+        rio::write_json(&rio::swarm_dir(&brain, session).join("members.json"), &json!({
+            "members": {"parked": meta},
+        })).unwrap();
+        let step = |at, index| json!({"source": "MODEL", "created_at": at, "step_index": index,
+            "input_tokens": 40_000, "cache_read_tokens": 110_000});
+        let first = step(1_800_000_000.0, 10);
+        fs::write(&tp, format!("{first}\n")).unwrap();
+        let old_eviction = gemini_parked_eviction(
+            worker, &meta, worker_cache_profile(&[first.clone()]),
+            1_800_000_001.0, GeminiCacheLimits::from_env(),
+        ).unwrap();
+        // Same CID, model, phase, token count and eviction reason. The actual work changed.
+        fs::write(&tp, format!("{first}\n{}\n", step(1_800_000_000.0, 11))).unwrap();
+        let checks = crate::cwg_stop::ChecksEvidence::default();
+        let handoff = write_worker_handoffs(&brain, session, &[old_eviction], WorkerHandoffEvidence {
+            cwd: &cwd, blocker: "Check required.", checks: &checks, review: None,
+        });
+        assert!(handoff.is_empty(), "{handoff:?}");
+        let _ = fs::remove_dir_all(&brain);
+    }
+
+    #[test]
+    fn gemini_handoff_preserves_owned_line_locations_within_byte_budget() {
+        let brain = make_temp_dir("gemini-eviction-byte-budget");
+        let repo = brain.join("repo");
+        let cwd = repo.to_string_lossy();
+        cwg_common::save_ownership_manifest(&cwd, &json!({"workers": {
+            "planner": {"paths": ["src/**"]},
+        }})).unwrap();
+        let session = "eviction-budget";
+        let worker = "planner-r2";
+        let tp = rio::member_transcript_path(&brain, worker);
+        let meta = json!({"model": "gemini-4-hydrogen-high", "conversation_id": worker, "wake_mode": "mentions"});
+        fs::create_dir_all(tp.parent().unwrap()).unwrap();
+        rio::write_json(&rio::swarm_dir(&brain, session).join("members.json"), &json!({
+            "members": {"planner-r2": meta},
+        })).unwrap();
+        let step = json!({"source": "MODEL", "created_at": 1_800_000_000.0, "step_index": 2,
+            "input_tokens": 40_000, "cache_read_tokens": 110_000});
+        fs::write(&tp, format!("{step}\n")).unwrap();
+        let eviction = gemini_parked_eviction(
+            worker, &meta, worker_cache_profile(&[step]), 1_800_000_001.0, GeminiCacheLimits::from_env(),
+        ).unwrap();
+        let exact = json!({"file": "src/owned.rs", "line": 7, "end_line": 8, "note": "Сохранить проверку на повторном запуске."});
+        let mut findings = vec![exact.clone(), json!({
+            "file": "other.rs", "line": 19, "end_line": 19, "note": "Other owner.",
+        })];
+        findings.extend((10..50).map(|i| json!({
+            "file": "src/owned.rs", "line": i, "end_line": i, "note": "данные".repeat(90),
+        })));
+        let review = json!({"review_id": "cwg-verified", "verdict": "REVISE", "handoff_findings": findings});
+        let checks = crate::cwg_stop::ChecksEvidence { checks_count: 2, passed_count: 1, failed_count: 1,
+            ..Default::default() };
+        let handoff = write_worker_handoffs(&brain, session, &[eviction], WorkerHandoffEvidence {
+            cwd: &cwd, blocker: "Current candidate requires validation.", checks: &checks, review: Some(&review),
+        });
+        assert_eq!(handoff.len(), 1);
+        let path = fs::read_dir(handoff_directory(&brain, session)).unwrap().next().unwrap().unwrap().path();
+        let body = fs::read(&path).unwrap();
+        assert!(body.len() <= 8_192);
+        let document: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(document["ownership"]["paths"], json!(["src/**"]));
+        assert_eq!(document["review"]["findings"][0], exact);
+        assert!(document["review"]["findings"].as_array().unwrap().iter().all(|f| f["file"] == "src/owned.rs"));
+        assert!(document["review"]["omitted_findings"].as_u64().unwrap() > 0);
+        assert_eq!(document["checks"]["failed"], 1);
         let _ = fs::remove_dir_all(&brain);
     }
 
@@ -2238,6 +2825,124 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&brain);
         let _ = fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn test_prepare_publishes_lossless_owner_review_slices() {
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = make_temp_dir("review-slices-home");
+        let _env = EnvGuard::set("CARBON_STACK_HOME", &home);
+        let repo = make_temp_dir("review-slices-repo");
+        let brain = make_temp_dir("review-slices-brain");
+        let repo_s = repo.to_string_lossy();
+        let git = |args: &[&str]| {
+            let (rc, _, err) = rio::run_git(&repo_s, args, 10.0);
+            assert_eq!(rc, 0, "{args:?}: {err}");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo.join(".git/info/exclude"), "/.swarm/\n").unwrap();
+        fs::create_dir_all(repo.join("api")).unwrap();
+        fs::create_dir_all(repo.join("ui")).unwrap();
+        fs::write(repo.join("api/сервис 1.txt"), "old\r\n").unwrap();
+        fs::write(repo.join("ui/image sample.bin"), [0u8, 1, 2]).unwrap();
+        fs::write(repo.join("other.txt"), "unowned\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "baseline"]);
+        cwg_common::save_ownership_manifest(
+            &repo_s, &json!({"workers": {
+                "api-worker": {"paths": ["api/**"]},
+                "ui-worker": {"paths": ["ui/**"]}
+            }}),
+        ).unwrap();
+        fs::write(
+            repo.join("api/сервис 1.txt"),
+            format!("new\r\n{}", "данные\r\n".repeat(4_000)),
+        ).unwrap();
+        fs::write(repo.join("ui/image sample.bin"), [0u8, 7, 8, 9]).unwrap();
+        fs::write(repo.join("other.txt"), "still unowned\n").unwrap();
+        let scratch = brain.join("session-slices").join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        rio::write_json(&scratch.join("verifier_blindspot_results.json"), &json!({
+            "codex_tmp": {"hits": [
+                {"file": "api/сервис 1.txt", "line": 7, "kind": "api-specific"},
+                {"file": "other.txt", "line": 11, "kind": "unowned-specific"}
+            ]},
+            "findings": [
+                {"code_location": {"absolute_file_path": repo.join("ui/image sample.bin")}, "kind": "ui-specific"}
+            ]
+        })).unwrap();
+        let prepare = || prepare_round(PrepareRoundInput {
+            session: "session-slices", cwd: &repo_s, brain_root: &brain, label: "review",
+            ttl_seconds: 270, paths: &[], reset: false, now_ts: Some(1_000.0),
+        });
+        let output = prepare();
+        assert_eq!(output["ok"], true, "{output}");
+        let slices = &output["review_slices"];
+        assert!(slices["owners"]["api-worker"].is_string(), "{output}");
+        let mut reconstructed = Vec::new();
+        for (index_path, own, other) in [
+            (&slices["owners"]["api-worker"], "api-specific", "ui-specific"),
+            (&slices["owners"]["ui-worker"], "ui-specific", "unowned-specific"),
+            (&slices["unowned"], "unowned-specific", "api-specific"),
+        ] {
+            let index = rio::read_json(Path::new(index_path.as_str().unwrap())).unwrap();
+            let dir = Path::new(index_path.as_str().unwrap()).parent().unwrap();
+            let diff = index["diff"].as_array().unwrap();
+            if own == "api-specific" {
+                assert!(diff.len() > 1, "large file should occupy multiple chunks");
+            }
+            for entry in diff {
+                let bytes = fs::read(dir.join(entry["file"].as_str().unwrap())).unwrap();
+                assert!(bytes.len() <= 15 * 1024);
+                let mut offset = 0;
+                for span in entry["source_ranges"].as_array().unwrap() {
+                    let len = span[1].as_u64().unwrap() as usize;
+                    reconstructed.push((span[0].as_u64().unwrap(), bytes[offset..offset+len].to_vec()));
+                    offset += len;
+                }
+                assert_eq!(offset, bytes.len());
+            }
+            let mut found = String::new();
+            for entry in index["findings"].as_array().unwrap() {
+                let text = fs::read_to_string(dir.join(entry["file"].as_str().unwrap())).unwrap();
+                assert!(text.len() <= 15 * 1024);
+                found.push_str(&text);
+            }
+            assert!(found.contains(own), "{found}");
+            assert!(!found.contains(other), "{found}");
+        }
+        reconstructed.sort_by_key(|(offset, _)| *offset);
+        let mut patch = Vec::new();
+        for (offset, chunk) in reconstructed {
+            assert_eq!(offset as usize, patch.len());
+            patch.extend(chunk);
+        }
+        let full_path = output["full_diff_path"].as_str().unwrap();
+        assert_eq!(patch, fs::read(full_path).unwrap());
+        assert_eq!(prepare()["review_slices"], *slices);
+        let owned_index = Path::new(slices["owners"]["api-worker"].as_str().unwrap());
+        let owned = rio::read_json(owned_index).unwrap();
+        let missing = owned_index.with_file_name(owned["diff"][0]["file"].as_str().unwrap());
+        fs::remove_file(&missing).unwrap();
+        assert_eq!(prepare()["review_slices"], *slices);
+        assert!(missing.is_file(), "prepare must rebuild a missing published chunk");
+
+        let manual = run_slice_findings(&[
+            "--cwd".to_owned(), repo_s.to_string(),
+            "--input".to_owned(), scratch.join("verifier_blindspot_results.json").display().to_string(),
+            "--output".to_owned(), brain.join("manual").display().to_string(),
+        ]).unwrap();
+        let index = Path::new(manual["owners"]["api-worker"].as_str().unwrap());
+        let manual_api = rio::read_json(index).unwrap();
+        assert_eq!(manual_api["diff"], json!([]));
+        assert_eq!(manual_api["findings"].as_array().unwrap().len(), 1);
+        for p in [repo, brain, home] {
+            let _ = fs::remove_dir_all(p);
+        }
     }
 
     #[test]

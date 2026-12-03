@@ -407,6 +407,16 @@ pub fn guard_shell_command(cmd: &str, cwd: &str) -> (String, Option<String>) {
 }
 
 const MIN_DELEGATION_PROMPT_CHARS: usize = 16;
+const WORKER_PREFIX: &str = "[Swarm worker]\nStay inside the assigned ownership paths. Search symbols or text before reading a narrow range. Verify the requested outcome with the supplied check. Post only the result, file and line pointers, and verification status to the Board.\n\n[Assignment]\n";
+
+fn direct_worker_brief(brief: &str) -> Option<String> {
+    (!brief.is_empty() && !brief.starts_with(WORKER_PREFIX)).then(|| format!("{WORKER_PREFIX}{brief}"))
+}
+
+fn neon_xhigh(model: &str) -> bool {
+    model.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>().contains("neonxhigh")
+}
 
 pub fn guard_swarm_invocation_with_payload(
     args: &Value,
@@ -419,6 +429,9 @@ pub fn guard_swarm_invocation_with_payload(
     let model = val_to_str(args.get("model")).trim().to_string();
     if !model.is_empty() && cwg_common::is_flash_model(&model) {
         return ("deny".to_string(), Some(hydrogen_policy_msg()), None);
+    }
+    if model.to_ascii_lowercase().contains("orchestrator") {
+        return ("deny".to_string(), Some("[Swarm] Use a direct worker model, typically Gemini 4 Hydrogen High or Medium.".into()), None);
     }
     let wname = val_to_str(args.get("name"));
     let wname_low = wname.trim().to_ascii_lowercase();
@@ -469,10 +482,15 @@ pub fn guard_swarm_invocation_with_payload(
         return ("allow".to_string(), None, None);
     }
 
+    let review_worker = cwg_common::is_review_swarm_worker_with_brief(&wname, Some(args), &brief);
+    if !review_worker && neon_xhigh(&model) {
+        return ("deny".to_string(), Some("[Swarm] Use Hydrogen High or Medium for an ownership slice. Use the CWG route for independent review.".into()), None);
+    }
     if action == "add" {
-        if payload.is_some()
-            && cwg_common::is_review_swarm_worker_with_brief(&wname, Some(args), &brief)
-        {
+        if payload.is_some() && review_worker {
+            if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
+                return ("deny".to_string(), Some("[Swarm] Pin the independent reviewer to its CWG fallback model explicitly.".into()), None);
+            }
             let min_risk = if wname_low.contains("xhigh")
                 || cwg_common::is_review_tier_xhigh(&brief)
             {
@@ -483,6 +501,23 @@ pub fn guard_swarm_invocation_with_payload(
             if let Some(err) = cwg_stop::pre_review_simplify_block_for_session(&sess, tp, min_risk)
             {
                 return ("deny".to_string(), Some(format!("[Code Work Gate] {}", err)), None);
+            }
+        }
+        if !review_worker {
+            if payload.and_then(|p| p.get("modelName")).and_then(Value::as_str).is_some_and(neon_xhigh) {
+                return ("deny".to_string(), Some("[Swarm preflight] Switch the parent from Neon XHigh to Neon High or Hydrogen, then resume the phase once.".into()), None);
+            }
+            let mut changes = Map::new();
+            if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
+                changes.insert("model".into(), json!("gemini-4-hydrogen-high"));
+            }
+            if let Some(aligned) = direct_worker_brief(&brief) {
+                changes.insert("brief".into(), json!(aligned));
+            } else if brief.is_empty() && args.get("tasks").and_then(Value::as_array).is_some_and(|v| !v.is_empty()) {
+                changes.insert("brief".into(), json!(WORKER_PREFIX));
+            }
+            if !changes.is_empty() {
+                return ("allow".to_string(), None, Some(Value::Object(changes)));
             }
         }
     }
@@ -534,6 +569,9 @@ pub fn guard_subagent_invocation_with_payload(
         .unwrap_or("");
     let is_swarm_worker =
         rio::swarm_worker_model(transcript_path, Some(&steps_head), conv_id).is_some();
+    if is_swarm_worker && req_model.contains("orchestrator") {
+        return ("deny".to_string(), Some("[Swarm] Use a direct model for delegated work inside this worker.".into()), None);
+    }
 
     let allow_swarm_delegation = is_swarm_worker
         && (req_model.is_empty() || req_model == "inherit")
@@ -631,7 +669,7 @@ pub fn guard_subagent_invocation(args: &Value) -> (String, Option<String>) {
     (dec, reason)
 }
 
-fn resolve_brain_root_for_payload(payload: &Value) -> PathBuf {
+pub(crate) fn resolve_brain_root_for_payload(payload: &Value) -> PathBuf {
     if let Some(tp) = payload.get("transcriptPath").and_then(|v| v.as_str()) {
         if !tp.is_empty() {
             let p = fs::canonicalize(tp).unwrap_or_else(|_| abspath_lexical(Path::new(tp)));
@@ -763,7 +801,9 @@ pub fn guard_swarm_wait(payload: &Value, args: Option<&Value>) -> (String, Optio
                 in_flight.push(mname.clone());
             }
         } else {
-            let mstate = val_to_str(minfo.get("state")).trim().to_ascii_lowercase();
+            let mstate = val_to_str(minfo.get("wake_mode").or_else(|| minfo.get("state")))
+                .trim()
+                .to_ascii_lowercase();
             // INVARIANT: After a peer-to-peer post (`last_reply_seq >= last_assign_seq`), keep `state == "working"` in-flight ONLY while its transcript has not terminally parked.
             if mstate == "working"
                 && !is_worker_turn_terminally_parked(&brain_root, minfo, last_assign_seq)
@@ -802,7 +842,7 @@ pub fn guard_swarm_wait(payload: &Value, args: Option<&Value>) -> (String, Optio
             return (
                 "deny".to_string(),
                 Some(format!(
-                    "[Swarm Stall Watchdog] Зависли in-flight воркеры без новых сообщений на доске и активности в `.swarm/`: {}. Не уходите в немое ожидание `swarm_wait`: проверьте `.swarm/artifacts/`, перепинайте через `@mention` или перезапустите зависшего воркера.",
+                    "[Swarm Stall Watchdog] Зависли: {}. Проверьте их сводки, адресно разбудите или замените зависших. До смены фазы не повторяйте ожидание.",
                     desc
                 )),
             );
@@ -825,7 +865,7 @@ pub fn guard_swarm_wait(payload: &Value, args: Option<&Value>) -> (String, Optio
             return (
                 "deny".to_string(),
                 Some(format!(
-                    "[Swarm Wait Guard] Активных работающих воркеров не осталось (head=#{}{}), а воркер(ы) ({}) завершили ход в `waiting` без вызова `post_message` после задания. Вызов `swarm_wait` сейчас приведёт к вечному зависанию: разбудите воркера через `post_message('@<name> {}')` или перезапустите его.",
+                    "[Swarm Wait Guard] head=#{}{}: {} завершили ход в `waiting` без `post_message`. Разбудите через `post_message('@<name> {}')` или замените воркера. До нового задания не повторяйте ожидание.",
                     head_seq,
                     since_note,
                     unposted_parked.join(", "),
@@ -836,7 +876,7 @@ pub fn guard_swarm_wait(payload: &Value, args: Option<&Value>) -> (String, Optio
         return (
             "deny".to_string(),
             Some(format!(
-                "[Swarm Wait Guard] Все активные воркеры роя ({}) уже опубликовали ответы на доске (head=#{}). Вызов `swarm_wait` сейчас приведёт к вечному ожиданию. Не вызывайте `read_board` и `swarm_wait` в одном ходе: обработайте полученные сообщения и завершите воркеров через `swarm(action='kill', ...)`.",
+                "[Swarm Wait Guard] {} уже опубликовали ответы (head=#{}). Один раз прочтите новые записи Board, обработайте фазу и закройте воркеров по правилам CWG. До нового задания не повторяйте ожидание.",
                 active_workers.join(", "),
                 head_seq,
             )),
@@ -844,6 +884,240 @@ pub fn guard_swarm_wait(payload: &Value, args: Option<&Value>) -> (String, Optio
     }
 
     ("allow".to_string(), None)
+}
+
+const LARGE_ARTIFACT_BYTES: u64 = 64 * 1024;
+const MAX_ARTIFACT_READ_LINES: u64 = 250;
+
+fn artifact_read_targets(args: &Value) -> Vec<(&str, &Value)> {
+    let Some(fields) = args.as_object() else { return Vec::new() };
+    let mut targets = Vec::new();
+    for (name, value) in fields {
+        if ["Path", "AbsolutePath", "FilePath", "Paths", "Files"]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            if let Some(path) = value.as_str() {
+                targets.push((path, args));
+            } else if let Some(items) = value.as_array() {
+                for item in items {
+                    if let Some(path) = item.as_str() {
+                        targets.push((path, args));
+                    } else {
+                        targets.extend(artifact_read_targets(item));
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn artifact_path(raw: &str, cwd: &str, payload: &Value) -> Option<(PathBuf, PathBuf)> {
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let path = if path.is_absolute() { path } else { PathBuf::from(rio::normalize_path(raw)) };
+        let canonical = fs::canonicalize(&path).ok()?;
+        return Some((path, canonical));
+    }
+    std::iter::once(cwd)
+        .chain(payload["workspacePaths"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .chain(payload["artifactDirectoryPath"].as_str())
+        .filter(|root| !root.is_empty())
+        .find_map(|root| {
+            let joined = Path::new(root).join(&path);
+            fs::canonicalize(&joined).ok().map(|canonical| (joined, canonical))
+        })
+}
+
+fn is_raw_system_artifact(path: &Path) -> bool {
+    let path = rio::normalize_path(&path.to_string_lossy()).to_ascii_lowercase();
+    let mut parts = path.rsplit('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(file), Some("logs"), Some(".system_generated"), _) => {
+            file.starts_with("transcript") && file.ends_with(".jsonl")
+        }
+        (Some("output.txt"), Some(_), Some("steps"), Some(".system_generated")) => true,
+        _ => false,
+    }
+}
+
+fn read_arg_u64(args: &Value, key: &str) -> Option<u64> {
+    let value = args.get(key)?;
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn read_window(args: &Value) -> Option<u64> {
+    let (Some(first), Some(last)) = (read_arg_u64(args, "StartLine"), read_arg_u64(args, "EndLine"))
+    else {
+        return None;
+    };
+    (first > 0 && last >= first).then(|| last - first + 1)
+}
+
+fn has_narrow_read_window(args: &Value) -> bool {
+    read_window(args).is_some_and(|size| size <= MAX_ARTIFACT_READ_LINES)
+}
+
+fn rewrite_offset_window(args: &Value) -> Option<Value> {
+    if args.get("StartLine").is_some() || args.get("EndLine").is_some() {
+        return None;
+    }
+    let offset = read_arg_u64(args, "offset")?;
+    let limit = read_arg_u64(args, "limit")?;
+    if !(1..=MAX_ARTIFACT_READ_LINES).contains(&limit) {
+        return None;
+    }
+    let last = offset.checked_add(limit)?;
+    let mut mapped = args.as_object()?.clone();
+    mapped.remove("offset");
+    mapped.remove("limit");
+    mapped.insert("StartLine".to_string(), json!(offset + 1));
+    mapped.insert("EndLine".to_string(), json!(last));
+    Some(Value::Object(mapped))
+}
+
+fn is_explicit_visual_request(raw: &str) -> bool {
+    static VISUAL: OnceLock<Regex> = OnceLock::new();
+    static ACTION: OnceLock<Regex> = OnceLock::new();
+    let text = rio::strip_user_request_wrapper(raw);
+    VISUAL.get_or_init(|| Regex::new(r"(?i)\b(?:visual|screenshot|image|pdf|visual QA|скриншот\w*|визуальн\w*|изображени\w*|макет\w*|фото\w*)\b|\.(?:png|pdf)\b").unwrap()).is_match(text)
+        && ACTION.get_or_init(|| Regex::new(r"(?i)\b(?:inspect|verify|audit|check|open|read|view|look|compare|analy[sz]e|extract|провер\w*|посмотр\w*|прочит\w*|свер\w*|сравн\w*|откро\w*|извл\w*|оцен\w*|разбер\w*|проанализ\w*)\b").unwrap()).is_match(text)
+}
+
+fn recently_read_media(
+    payload: &Value,
+    cwd: &str,
+    canonical: &Path,
+    metadata: &fs::Metadata,
+) -> bool {
+    let transcript = payload["transcriptPath"].as_str()
+        .or_else(|| payload["transcript_path"].as_str()).unwrap_or_default();
+    let mut steps = rio::read_compact_transcript_steps(transcript, 64);
+    if steps.is_empty() {
+        steps = rio::read_transcript_steps(transcript, 64);
+    }
+    let step_bound = read_arg_u64(payload, "stepIdx").unwrap_or(u64::MAX);
+    let by_index: HashMap<u64, &Value> = steps.iter()
+        .filter_map(|step| Some((step["step_index"].as_u64()?, step)))
+        .collect();
+    let target = rio::fold_path(&canonical.to_string_lossy());
+    // The exported result step occupies the next index plus the call's position in the batch.
+    // Count only completed results before this hook, including earlier results in the same batch.
+    let previously_read = steps.iter().any(|plan| {
+        let Some(index) = plan["step_index"].as_u64() else { return false };
+        if plan["type"] != "PLANNER_RESPONSE" || index >= step_bound {
+            return false;
+        }
+        plan["tool_calls"].as_array().into_iter().flatten().enumerate().any(|(position, call)| {
+            if !matches!(call["name"].as_str(), Some("read_file" | "view_file")) {
+                return false;
+            }
+            let Some(result_idx) = index.checked_add(position as u64 + 1) else { return false };
+            let Some(result) = by_index.get(&result_idx) else { return false };
+            if result_idx >= step_bound
+                || result["status"] != "DONE"
+                || !matches!(result["type"].as_str(), Some("GENERIC" | "VIEW_FILE" | "READ_FILE"))
+            {
+                return false;
+            }
+            let read_ts = result["created_at"].as_str().map(rio::parse_iso_ts).unwrap_or_default();
+            if read_ts > 0.0 && rio::meta_mtime_sec(metadata).is_some_and(|mtime| mtime > read_ts) {
+                return false;
+            }
+            artifact_read_targets(&call["args"]).into_iter().any(|(prior, _)| {
+                artifact_path(prior, cwd, payload)
+                    .is_some_and(|(_, original)| rio::fold_path(&original.to_string_lossy()) == target)
+            })
+        })
+    });
+    if !previously_read {
+        return false;
+    }
+    let request = payload["lastUserInput"].as_str().filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| rio::last_user_input_step(transcript).map(|(_, text)| text));
+    !request.as_deref().is_some_and(is_explicit_visual_request)
+}
+
+fn guard_artifact_read(
+    payload: &Value,
+    args: &Value,
+    cwd: &str,
+) -> (String, Option<String>, Option<Value>) {
+    let mut overwrite = None;
+    let targets = artifact_read_targets(args);
+    let single_target = targets.len() == 1;
+    let mut active_coordinator = None;
+    let mut over_budget = None;
+    for (raw, fields) in targets {
+        let Some((path, canonical)) = artifact_path(raw, cwd, payload) else { continue };
+        let Ok(metadata) = fs::metadata(&canonical) else { continue };
+        let extensions = [&path, &canonical].map(|p| {
+            p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase()
+        });
+        if metadata.is_file() && extensions.iter().any(|ext| matches!(ext.as_str(),
+            "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "go" | "java" | "kt" |
+            "cs" | "c" | "cpp" | "h" | "hpp" | "php" | "vue" | "svelte" | "rb" | "swift" |
+            "sh" | "ps1" | "sql" | "diff" | "patch" | "log" | "jsonl"
+        )) && !read_window(fields).is_some_and(|size| size <= 40) {
+            if *active_coordinator.get_or_insert_with(|| has_active_swarm_workers(payload)) {
+                return ("deny".into(), Some(
+                    "[Thin Coordinator] Use the worker's Board summary or owned review slice. Find exact lines with rg/Serena and read up to 40 for direct verification.".into()
+                ), None);
+            }
+            if *over_budget.get_or_insert_with(|| crate::cwg_pre_invocation::orchestrator_needs_checkpoint(payload)) {
+                return ("deny".into(), Some("[Context budget] Checkpoint and resume with fresh context before broad reads.".into()), None);
+            }
+        }
+        if !metadata.is_file() || metadata.len() <= LARGE_ARTIFACT_BYTES {
+            continue;
+        }
+        if is_raw_system_artifact(&path) || is_raw_system_artifact(&canonical) {
+            return ("deny".into(), Some(
+                "[Artifact Read Guard] Системный лог больше 64 КиБ. Используйте rg с коротким выводом или выборку строк по ошибке.".into()
+            ), None);
+        }
+        if extensions.iter().any(|ext| matches!(ext.as_str(), "diff" | "patch" | "json" | "log" | "sql" | "csv")) {
+            if has_narrow_read_window(fields) {
+                continue;
+            }
+            if single_target && std::ptr::eq(args, fields) {
+                overwrite = rewrite_offset_window(args);
+                if overwrite.is_some() {
+                    continue;
+                }
+            }
+            return ("deny".into(), Some(
+                "[Artifact Read Guard] Файл больше 64 КиБ. Сначала найдите строки через rg/Serena, затем укажите StartLine и EndLine (до 250 строк).".into()
+            ), None);
+        }
+        if extensions.iter().any(|ext| matches!(ext.as_str(), "png" | "pdf"))
+            && recently_read_media(payload, cwd, &canonical, &metadata)
+        {
+            return ("deny".into(), Some(
+                "[Artifact Read Guard] PNG/PDF уже прочитан. Используйте предыдущий результат. Повтор уместен для явно запрошенной проверки изображения или PDF.".into()
+            ), None);
+        }
+    }
+    ("allow".into(), None, overwrite)
+}
+
+fn has_active_swarm_workers(payload: &Value) -> bool {
+    let session = rio::session_key(payload);
+    if session == "unknown" {
+        return false;
+    }
+    let brain = resolve_brain_root_for_payload(payload);
+    rio::load_swarm_members(&brain, &session).iter().any(|(name, meta)| {
+        !rio::is_swarm_role_member(name, Some(meta))
+            && !rio::is_swarm_member_killed(Some(meta))
+            && val_to_str(meta.get("wake_mode").or_else(|| meta.get("state"))).eq_ignore_ascii_case("working")
+    })
 }
 
 pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>, Option<Value>) {
@@ -859,7 +1133,18 @@ pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>, Option
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
 
+    let starts_work = match tool_name {
+        "swarm" => args.get("action").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case("add")),
+        "swarm_wait" | "invoke_subagent" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => true,
+        _ => false,
+    };
+    if starts_work && crate::cwg_pre_invocation::orchestrator_needs_checkpoint(payload) {
+        return ("deny".into(), Some(
+            "[Context budget] Checkpoint and resume with fresh context before more autonomous work. Cleanup and required verification remain available.".into()
+        ), None);
+    }
     match tool_name {
+        "read_file" | "view_file" => return guard_artifact_read(payload, &args, &cwd),
         "run_command" => {
             let cmd = val_to_str(args.get("CommandLine"));
             let (dec, reason) = guard_shell_command_with_session(&cmd, &cwd, &session);
@@ -968,6 +1253,142 @@ mod tests {
                 None => unsafe { env::remove_var("CARBON_STACK_HOME") },
             }
         }
+    }
+
+    struct ReadFixture(PathBuf);
+
+    impl ReadFixture {
+        fn new() -> Self {
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = env::temp_dir().join(format!("carbon-read-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn evaluate(&self, tool: &str, args: Value) -> (String, Option<String>, Option<Value>) {
+            evaluate_pre_tool_use(&json!({
+                "cwd": self.0,
+                "toolCall": {"name":tool, "args":args}
+            }))
+        }
+    }
+
+    impl Drop for ReadFixture {
+        fn drop(&mut self) {
+            if self.0.is_absolute() && self.0.parent() == Some(env::temp_dir().as_path()) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_artifact_guard_denies_large_raw_system_artifacts_even_with_a_range() {
+        let fixture = ReadFixture::new();
+        let initial = vec![b'x'; 65_537];
+        let raw = fixture.file("brain/s/.system_generated/logs/transcript_full.jsonl", &initial);
+        let (decision, reason, _) = fixture.evaluate(
+            "read_file",
+            json!({"Path":raw,"StartLine":5,"EndLine":12}),
+        );
+        assert_eq!(decision, "deny");
+        assert!(reason.unwrap().contains("rg"));
+        let step = fixture.file("brain/s/.system_generated/steps/19/output.txt", &initial);
+        assert_eq!(
+            fixture.evaluate("view_file", json!({"AbsolutePath":step})).0,
+            "deny"
+        );
+        let small = fixture.file("brain/small/.system_generated/logs/transcript.jsonl", b"{}\n");
+        assert_eq!(fixture.evaluate("read_file", json!({"Path":small})).0, "allow");
+        assert_eq!(fixture.evaluate("grep_search", json!({"Path":raw})).0, "allow");
+    }
+
+    #[test]
+    fn test_read_artifact_guard_requires_an_effective_bounded_window() {
+        let fixture = ReadFixture::new();
+        let heavy = vec![b'x'; 70_000];
+        let relative = "brain/s/scratch/review_full.diff";
+        fixture.file(relative, &heavy);
+        let sql = fixture.file("fixtures/seed.SQL", &heavy);
+        let ordinary = fixture.file("src/model.rs", &heavy);
+        assert_eq!(fixture.evaluate("read_file", json!({"Path":relative})).0, "deny");
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Path":relative,"ByteOffset": 900})).0,
+            "deny"
+        );
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Path":relative,"StartLine": 1,"EndLine":251})).0,
+            "deny"
+        );
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Path":relative,"StartLine":"15","EndLine":"264"})).0,
+            "allow"
+        );
+        assert_eq!(
+            fixture.evaluate("view_file", json!({"AbsolutePath":sql,"StartLine":2,"EndLine":11})).0,
+            "allow"
+        );
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Paths":[{"Path":ordinary},{"Path":sql}]})).0,
+            "deny"
+        );
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Paths":[
+                {"Path":ordinary},{"Path":sql,"StartLine":6,"EndLine":7}
+            ]})).0,
+            "allow"
+        );
+        let (decision, _, rewritten) = fixture.evaluate(
+            "read_file",
+            json!({"Path":relative,"offset":12,"limit":100}),
+        );
+        assert_eq!(decision, "allow");
+        let rewritten = rewritten.expect("normalize convenience alias into supported native fields");
+        assert_eq!(rewritten["StartLine"], 13);
+        assert_eq!(rewritten["EndLine"], 112);
+        assert!(rewritten.get("offset").is_none());
+        assert_eq!(
+            fixture.evaluate("read_file", json!({"Path":ordinary})).0,
+            "allow",
+            "regular source reads remain untouched"
+        );
+    }
+
+    #[test]
+    fn test_read_artifact_guard_denies_repeated_media_except_explicit_visual_work() {
+        let fixture = ReadFixture::new();
+        let screenshot = fixture.file("brain/s/scratch/screen.png", &vec![b'x'; 70_000]);
+        let previous = json!({
+            "step_index":3, "type":"PLANNER_RESPONSE", "status":"DONE",
+            "tool_calls":[{"name":"read_file","args":{"Path":screenshot}}],
+        });
+        let completed = json!({"step_index":4, "type":"GENERIC", "status":"DONE"});
+        let current = json!({
+            "step_index":5, "type":"PLANNER_RESPONSE", "status":"DONE",
+            "tool_calls":[{"name":"read_file","args":{"Path":screenshot}}],
+        });
+        let tp = fixture.file(
+            ".system_generated/logs/transcript_full.jsonl",
+            format!("{current}\n").as_bytes(),
+        );
+        let mut payload = json!({
+            "cwd":fixture.0,"transcriptPath":tp,"stepIdx":6,
+            "toolCall":{"name":"read_file","args":{"Path":screenshot}}
+        });
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
+        fs::write(&tp, format!("{previous}\n{completed}\n{current}\n")).unwrap();
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "deny");
+        payload["lastUserInput"] = json!("Сравни скриншот с макетом и проверь визуальные отличия.");
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
     }
 
     #[test]
@@ -1084,6 +1505,78 @@ mod tests {
     }
 
     #[test]
+    fn test_quota_active_coordinator_uses_narrow_source_reads() {
+        let fixture = ReadFixture::new();
+        let source = fixture.file("workspace/src/main.rs", b"fn main() {}\n");
+        let tp = fixture.file("brain/coord/.system_generated/logs/transcript.jsonl",
+            b"{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":0}\n");
+        let members = fixture.file("brain/coord/.system_generated/swarm/members.json",
+            br#"{"builder":{"wake_mode":"working","phase":"RUNNING"}}"#);
+        let mut payload = json!({"conversationId":"coord","transcriptPath":tp,
+            "toolCall":{"name":"read_file","args":{"Path":source}}});
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "deny");
+        payload["toolCall"]["args"]["StartLine"] = json!(1);
+        payload["toolCall"]["args"]["EndLine"] = json!(20);
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
+        fs::write(&members, br#"{"builder":{"wake_mode":"mentions","phase":"RUNNING"}}"#).unwrap();
+        payload["toolCall"]["args"] = json!({"Path":source});
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
+    }
+
+    #[test]
+    fn test_quota_long_orchestrator_blocks_launch_until_checkpoint() {
+        let fixture = ReadFixture::new();
+        let initial = concat!(
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":1,\"created_at\":\"2026-12-03T08:00:00Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"step_index\":2,\"created_at\":\"2026-12-03T08:09:10Z\",\"input_tokens\":10000,\"cache_read_tokens\":150000}\n");
+        let tp = fixture.file("brain/coord/.system_generated/logs/transcript.jsonl", initial.as_bytes());
+        let payload = json!({"conversationId":"coord","transcriptPath":tp,"modelName":"Orchestrator (Neon)",
+            "toolCall":{"name":"swarm","args":{"action":"add","name":"codec","brief":"Own src/codec.rs. Run codec tests."}}});
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "deny");
+        fs::write(&tp, format!("{initial}{{\"type\":\"CHECKPOINT\",\"step_index\":5}}\n")).unwrap();
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
+    }
+
+    #[test]
+    fn test_quota_swarm_worker_default_is_hydrogen_and_brief_shares_prefix() {
+        let payload = json!({"modelName":"Gemini 4 Neon (High)"});
+        let launch = |name, brief| {
+            guard_swarm_invocation_with_payload(
+                &json!({"action":"add","name":name,"brief":brief}),
+                Some(&payload),
+            )
+        };
+        let (decision, _, left) = launch("parser", "Own src/parser.rs. Run parser tests.");
+        let (_, _, right) = launch("codec", "Own src/codec.rs. Run codec tests.");
+        assert_eq!(decision, "allow");
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left["model"], "gemini-4-hydrogen-high");
+        let left = left["brief"].as_str().unwrap();
+        let right = right["brief"].as_str().unwrap();
+        assert_eq!(
+            left.strip_suffix("Own src/parser.rs. Run parser tests."),
+            right.strip_suffix("Own src/codec.rs. Run codec tests.")
+        );
+        assert!(left.starts_with("[Swarm worker]"));
+    }
+
+    #[test]
+    fn test_quota_worker_start_checks_parent_and_rejects_nested_orchestration() {
+        let add = json!({"action":"add","name":"codec","model":"gemini-4-hydrogen-medium","brief":"Own src/codec.rs. Run codec tests."});
+        let xhigh = json!({"modelName":"Gemini 4 Neon (XHigh)"});
+        assert_eq!(guard_swarm_invocation_with_payload(&add, Some(&xhigh)).0, "deny");
+        let allowed_parent = json!({"modelName":"Orchestrator (Neon)"});
+        assert_eq!(guard_swarm_invocation_with_payload(&add, Some(&allowed_parent)).0, "allow");
+        let nested = json!({"action":"model","name":"codec","model":"gemini-pro-orchestrator-neon"});
+        assert_eq!(guard_swarm_invocation_with_payload(&nested, Some(&allowed_parent)).0, "deny");
+        let expensive = json!({"action":"model","name":"codec","model":"gemini-4-neon-xhigh"});
+        assert_eq!(guard_swarm_invocation_with_payload(&expensive, Some(&allowed_parent)).0, "deny");
+        let review = json!({"action":"add","name":"review-fixes","brief":"Check codec independently."});
+        assert_eq!(guard_swarm_invocation_with_payload(&review, Some(&xhigh)).0, "deny");
+    }
+
+    #[test]
     fn test_guard_model_policies_swarm_and_subagent() {
         let (dec_flash_sw, reason_flash_sw) = guard_swarm_invocation(&json!({
             "action": "add",
@@ -1096,7 +1589,7 @@ mod tests {
         let (dec_non_flash, _) = guard_swarm_invocation(&json!({
             "action": "add",
             "name": "worker-1",
-            "model": "gemini-4-neon-xhigh",
+            "model": "gemini-4-hydrogen-high",
         }));
         assert_eq!(dec_non_flash, "allow");
 

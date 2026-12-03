@@ -13,6 +13,7 @@ mod cwg_stop;
 mod gate_inbox;
 mod hook_dispatch;
 mod installer;
+mod review_slices;
 mod rio;
 mod safety_guards;
 mod stack_doctor;

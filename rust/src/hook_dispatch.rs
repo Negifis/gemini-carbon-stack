@@ -124,7 +124,15 @@ fn run_unified_hook_inner(resolved_event: &mut String) -> i32 {
             let effective_payload = if let Some(ref ov) = sg_overwrite {
                 let mut cloned = payload.clone();
                 if let Some(tc_obj) = cloned.get_mut("toolCall").and_then(|v| v.as_object_mut()) {
-                    tc_obj.insert("args".to_string(), ov.clone());
+                    // INVARIANT: Antigravity merges overwrite keys into the original tool arguments.
+                    if let Some(changes) = ov.as_object() {
+                        let args = tc_obj.entry("args").or_insert_with(|| json!({}));
+                        if let Some(current) = args.as_object_mut() {
+                            current.extend(changes.clone());
+                        } else {
+                            *args = ov.clone();
+                        }
+                    }
                 }
                 cloned
             } else {

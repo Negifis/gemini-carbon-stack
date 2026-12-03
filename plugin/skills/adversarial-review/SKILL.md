@@ -11,7 +11,7 @@ description: "Pragmatic independent adversarial code review (codex-lane primary,
 
 - Clarify core invariants before editing and keep candidates coherent and reviewable (split oversized cross-cutting changes cleanly before Round 1; `codex-lane` warns non-blockingly on large diffs).
 - Complete local tests/checks first, then run the mandatory single-pass 3-lens `simplify` (`simplify-reuse`, `simplify-quality`, `simplify-efficiency` via `swarm` on `claude-sonnet-5-5-high`, fallback `gemini-4-neon-xhigh` -> `gemini-4-hydrogen-xhigh`, `PreToolUse` injects fixed Claude prompts; kill workers cleanly) **before** Round 1 (`simplify` skill).
-- Use direct **`Gemini 4 Neon (High/XHigh)`** or **`Gemini 4 Carbon (High)`** for complex architecture and Codex review remediation (`R1 -> R4`).
+- Fix scoped Codex findings on Hydrogen High or Medium. Escalate one disputed design to Neon High or Carbon High.
 
 ## 2. Primary Review: OpenAI Codex (`carbon-stack codex-lane`)
 

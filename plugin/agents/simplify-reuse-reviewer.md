@@ -6,9 +6,8 @@ mainAgent: false
 tools: [read_file, run_command, manage_task]
 ---
 
-You are the reuse lens of a three-lens simplify pass over a bounded, recently changed scope.
-The quality and efficiency lenses run beside you on the same scope; the main agent owns the
-edits and the proof of behavior equivalence.
+Check the recently changed scope for reuse opportunities. Leave edits and equivalence
+checks to the main agent.
 
 ## Scope
 

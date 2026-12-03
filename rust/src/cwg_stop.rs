@@ -12,6 +12,7 @@ use crate::cwg_common;
 use crate::cwg_mark;
 use crate::gate_inbox;
 use crate::rio::{self, json_truthy, subagent_msg_re, truncate_chars, val_to_f64, val_to_i64, val_to_str};
+use crate::swarm_cache::{self, GeminiCacheLimits, WorkerCacheProfile, WorkerEviction};
 use crate::codex_lane::{NATIVE_REVIEWERS, XHIGH_NATIVE_REVIEWER};
 use crate::cwg_mark::{EDIT_TOOLS, SHELL_TOOLS};
 use crate::win32_sqlite::now_sec;
@@ -1675,6 +1676,7 @@ struct MemberTranscriptSummary {
     has_steps: bool,
     parked_ts: f64,
     start_ts: f64,
+    cache_profile: WorkerCacheProfile,
 }
 
 fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberTranscriptSummary {
@@ -1868,6 +1870,7 @@ fn member_transcript_summary(member_tp: Option<&Path>, first_ts: f64) -> MemberT
         has_steps: true,
         parked_ts,
         start_ts,
+        cache_profile: swarm_cache::worker_cache_profile(&m_steps),
     }
 }
 
@@ -2022,6 +2025,7 @@ pub struct SwarmEvidence {
     pub review_failures: Vec<f64>,
     pub in_flight_workers: Vec<String>,
     pub idle_unkilled_workers: Vec<String>,
+    pub(crate) cache_evictions: Vec<WorkerEviction>,
     pub pending_bg_tasks: Vec<String>,
     pub passive_bg_tasks: Vec<String>,
     pub opus_issue_verified: bool,
@@ -3113,6 +3117,8 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
     }
 
     let known_workers: Vec<&str> = rio::swarm_worker_names(&members_map);
+    let cache_now = now_sec();
+    let cache_limits = GeminiCacheLimits::from_env();
 
     for (mname, minfo) in &members_map {
         if !minfo.is_object() || rio::is_swarm_role_member(mname, Some(minfo)) {
@@ -4047,6 +4053,11 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
         }
         if !killed {
             ev.idle_unkilled_workers.push(mname.clone());
+            if let Some(eviction) = swarm_cache::gemini_parked_eviction(
+                mname, minfo, tsum.cache_profile, cache_now, cache_limits,
+            ) {
+                ev.cache_evictions.push(eviction);
+            }
         }
         if combined_outputs.is_empty() {
             if let Some(sl) = simp_lane_opt {
@@ -4543,6 +4554,13 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                         .iter()
                         .any(|x| cwg_common::is_review_tier_xhigh(&x.text)));
 
+            let handoff_findings: Vec<Value> = if matches!(rv.as_str(), "REVISE" | "ESCALATE" | "BLOCKED") {
+                win_outs.iter().rev()
+                    .flat_map(|out| swarm_cache::extract_review_findings(&out.text, cwd))
+                    .take(32).collect()
+            } else {
+                Vec::new()
+            };
             ev.reviews.push(json!({
                 "engine": win_eng,
                 "reviewer": mname,
@@ -4555,6 +4573,7 @@ pub fn scan_swarm_activity(input: SwarmScanInput<'_>) -> SwarmEvidence {
                 "model": win_model,
                 "escalated_from_opus": win_escalated_from_opus,
                 "step_idx": eff_step_idx,
+                "handoff_findings": handoff_findings,
             }));
         }
     }
@@ -8858,6 +8877,8 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
     let mut cctx: Value;
     let mut reason: String;
     let mut concurrent_mutation = false;
+    let mut warm_pool_handoffs = Vec::new();
+    let mut warm_pool_brain = String::new();
 
     if let Some(rcp_ref) = receipt
         .as_ref()
@@ -9070,6 +9091,20 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
                     reason, waits, MAX_BACKGROUND_WAITS, total_waits, MAX_TOTAL_BACKGROUND_WAITS
                 );
             }
+            if in_flight.is_empty() && !swarm_ev.cache_evictions.is_empty() {
+                let latest_review = codex_revs.iter().chain(&swarm_ev.reviews)
+                    .max_by(|a, b| val_to_f64(a.get("verdict_ts")).total_cmp(&val_to_f64(b.get("verdict_ts"))));
+                let (brain, _) = rio::swarm_brain_and_cid(&tp_str, &session);
+                if let Some(brain) = brain {
+                    warm_pool_brain = rio::normalize_path(&brain.to_string_lossy());
+                    warm_pool_handoffs = swarm_cache::write_worker_handoffs(
+                        &brain, &session, &swarm_ev.cache_evictions,
+                        swarm_cache::WorkerHandoffEvidence {
+                            cwd: &eff_cwd, blocker: &reason, checks: &checks_ev, review: latest_review,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -9170,14 +9205,23 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
             "floor": eff_block_risk,
         }),
     );
-    Some(format_block_message(
+    let block = format_block_message(
         &reason,
         blocks + 1,
         &marker,
         &session,
         &nonce,
         Some(&cctx),
-    ))
+    );
+    if !concurrent_mutation && !warm_pool_handoffs.is_empty() {
+        let stack_bin = rio::normalize_path(&rio::carbon_stack_bin_path().to_string_lossy());
+        return Some(format!(
+            "{}\n[Warm Worker Pool] Перед новой раздачей проверьте каждый handoff командой & {} swarm-cache check-eviction --session {} --brain-root {} --handoff '<path>'. Только при ok=true выполните возвращённый swarm(action=\"kill\"), дождитесь подтверждения и передайте handoff и тот же ownership свежему воркеру. При изменении состояния продолжайте с текущим воркером. Handoffs: {}.",
+            block, rio::quote_ps_literal(&stack_bin), rio::quote_ps_literal(&session),
+            rio::quote_ps_literal(&warm_pool_brain), warm_pool_handoffs.join("; ")
+        ));
+    }
+    Some(block)
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
@@ -13822,6 +13866,90 @@ Command output:
             .is_some(),
             "missing opening_head must fail closed for [gate] no-change"
         );
+    }
+
+    #[test]
+    fn test_stop_exports_compact_handoff_only_for_expired_parked_worker() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("warm-pool-handoff");
+        let brain = td.path.join("brain");
+        let repo = td.path.join("repo");
+        let app = repo.join("src/app.ts");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::write(&app, "export const x = 1;\n").unwrap();
+        let repo_s = rio::normalize_path(&repo.to_string_lossy());
+        let app_s = rio::normalize_path(&app.to_string_lossy());
+        cwg_common::save_ownership_manifest(&repo_s, &json!({"workers": {
+            "app-fix-r1": {"paths": ["src/app.ts"]},
+            "other": {"paths": ["src/b.ts"]},
+        }})).unwrap();
+        let fp = cwg_common::content_fingerprint(
+            std::slice::from_ref(&app_s), cwg_common::MAX_FINGERPRINT_FILE_BYTES,
+        );
+        let session = "warm-pool-handoff";
+        let now = now_sec();
+        rio::write_json(&cwg_common::marker_path(session), &json!({
+            "session": session, "class": cwg_common::WORK_PERSISTENT,
+            "operational": false, "closed": false,
+            "first_ts": now-600.0, "last_ts": now-540.0, "last_durable_ts": now-540.0,
+            "edits": 1, "cwd": repo_s, "git_root": repo_s, "paths": [app_s],
+            "content_marks": [{"ts": now-540.0, "fp": fp, "unknown": false}],
+        })).unwrap();
+        let tx = rio::member_transcript_path(&brain, session);
+        fs::create_dir_all(tx.parent().unwrap()).unwrap();
+        fs::write(&tx, format!("{}\n", json!({
+            "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": crate::win32_sqlite::format_iso_utc(now-1.0), "content": "done",
+        }))).unwrap();
+        let mut members = Map::new();
+        for (name, wake) in [("app-fix-r1", "mentions"), ("other", "working")] {
+            members.insert(name.into(), json!({
+                "model": "gemini-4-hydrogen-high", "conversation_id": name,
+                "phase": "RUNNING", "wake_mode": wake, "wait_since": now-520.0,
+            }));
+            let worker_tx = rio::member_transcript_path(&brain, name);
+            fs::create_dir_all(worker_tx.parent().unwrap()).unwrap();
+            fs::write(&worker_tx, format!("{}\n", json!({
+                "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": crate::win32_sqlite::format_iso_utc(now-520.0),
+                "content": "worker output", "input_tokens": 5_000, "cache_read_tokens": 90_000,
+            }))).unwrap();
+        }
+        rio::write_json(&rio::swarm_dir(&brain, session).join("members.json"), &json!({
+            "members": members
+        })).unwrap();
+
+        let block = decide_stop(&json!({
+            "conversationId": session, "transcriptPath": tx.to_string_lossy(), "cwd": repo_s,
+            "lastAssistantMessage": "done", "terminationReason": "COMPLETED", "fullyIdle": true,
+        })).expect("open candidate without receipt must keep CWG active");
+        assert!(block.contains("Warm Worker Pool"), "{block}");
+        assert!(block.contains("swarm(action=\"kill\")"), "{block}");
+        let dir = brain.join(session).join("scratch").join("swarm-handoff");
+        let files: Vec<_> = fs::read_dir(dir).unwrap().filter_map(Result::ok).collect();
+        assert_eq!(files.len(), 1);
+        let path = files[0].path();
+        assert!(fs::metadata(&path).unwrap().len() <= 8192);
+        let artifact = rio::read_json(&path).unwrap();
+        assert_eq!(artifact["worker"], "app-fix-r1");
+        assert_eq!(artifact["ownership"]["paths"], json!(["src/app.ts"]));
+        assert_eq!(artifact["evaluation"]["reason"], "cold_large_context");
+        assert_eq!(artifact["evaluation"]["context_tokens"], 95_000);
+        assert_eq!(artifact["checks"]["count"], 0);
+        assert!(artifact["gate_blocker"].as_str().unwrap().contains("[gate]"));
+        let args = [
+            "check-eviction".to_string(), "--session".to_string(), session.to_string(),
+            "--brain-root".to_string(), brain.to_string_lossy().into_owned(),
+            "--handoff".to_string(), path.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(swarm_cache::run_cli(&args), 0);
+        let worker_tx = rio::member_transcript_path(&brain, "app-fix-r1");
+        fs::write(worker_tx, format!("{}\n", json!({
+            "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 25,
+            "created_at": crate::win32_sqlite::format_iso_utc(now-1.0),
+            "content": "fresh worker output", "input_tokens": 2_500, "cache_read_tokens": 37_500,
+        }))).unwrap();
+        assert_eq!(swarm_cache::run_cli(&args), 1);
     }
 
     #[test]
