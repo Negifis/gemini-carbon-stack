@@ -11,9 +11,9 @@ const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 const CRLF_HEADING: &str = "# Working-tree CRLF files (normalized to LF in Git tree):";
 
 type Owner = Option<String>;
-type Ownership = BTreeMap<String, Vec<String>>;
+pub(crate) type Ownership = BTreeMap<String, Vec<String>>;
 
-fn ownership(root: &str) -> Ownership {
+pub(crate) fn ownership(root: &str) -> Ownership {
     let manifest = cwg_common::load_ownership_manifest(root);
     manifest["workers"]
         .as_object()
@@ -418,10 +418,11 @@ pub(crate) struct ReviewInput<'a> {
     pub paths: &'a [String],
     pub diff: &'a Path,
     pub scratch: &'a Path,
+    pub ownership: &'a Ownership,
 }
 
 pub(crate) fn prepare(input: ReviewInput<'_>) -> Result<Option<Value>, String> {
-    let ownership = ownership(input.root);
+    let ownership = input.ownership;
     if ownership.is_empty() {
         return Ok(None);
     }
@@ -450,9 +451,9 @@ pub(crate) fn prepare(input: ReviewInput<'_>) -> Result<Option<Value>, String> {
         return Ok(Some(cached));
     }
     let paths = git_patch_paths(input.root, input.head, input.tree, input.paths);
-    let (ranges, verified) = patch_ranges(&diff, paths.as_deref().unwrap_or_default(), &ownership);
+    let (ranges, verified) = patch_ranges(&diff, paths.as_deref().unwrap_or_default(), ownership);
     let findings = report.and_then(|report| match report {
-        Some(raw) => findings_by_owner(&raw, input.root, &ownership),
+        Some(raw) => findings_by_owner(&raw, input.root, ownership),
         None => Ok(BTreeMap::new()),
     });
     let (findings, findings_error) = match findings {
@@ -464,7 +465,7 @@ pub(crate) fn prepare(input: ReviewInput<'_>) -> Result<Option<Value>, String> {
         &diff,
         ranges,
         findings,
-        &ownership,
+        ownership,
         verified && paths.is_ok(),
         findings_error,
     )

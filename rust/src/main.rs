@@ -20,6 +20,7 @@ mod stack_doctor;
 mod swarm_cache;
 mod swarm_ctl;
 mod win32_sqlite;
+mod worker_packets;
 mod worktree_guard;
 
 use std::env;

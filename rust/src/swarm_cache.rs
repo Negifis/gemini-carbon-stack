@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -265,17 +266,248 @@ fn handoff_file_name(worker: &str, body: &[u8]) -> String {
     format!("handoff-{}-{}.json", key, &tag[..16])
 }
 
-fn reread_eviction(brain: &Path, worker: &str, meta: &Value) -> Option<WorkerEviction> {
-    let id = val_to_str(meta.get("conversation_id").or_else(|| meta.get("conversationId")));
-    if id.is_empty() || rio::safe_key(&id, "worker") != id || !is_parked_worker(meta)
-        || rio::is_swarm_member_killed(Some(meta))
-    {
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PendingKill {
+    conversation_id: String,
+    handoff: String,
+}
+
+type PendingKills = BTreeMap<String, PendingKill>;
+
+fn pending_kills_path(brain: &Path, session: &str) -> PathBuf {
+    brain.join(rio::safe_key(session, "session")).join("scratch").join("swarm-pending-kill.json")
+}
+
+fn has_pending_kills(brain: &Path, session: &str) -> bool {
+    let path = pending_kills_path(brain, session);
+    path.exists() || path.with_extension("lock").exists()
+}
+
+fn with_pending_kills<T>(
+    brain: &Path,
+    session: &str,
+    operation: impl FnOnce(&mut PendingKills) -> T,
+) -> Result<T, String> {
+    let path = pending_kills_path(brain, session);
+    rio::with_file_lock(&path.with_extension("lock"), 0.5, 120.0, |acquired| {
+        if !acquired {
+            return Err("pending_kill_lock_unavailable".into());
+        }
+        let mut pending = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PendingKills::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let original = pending.clone();
+        let result = operation(&mut pending);
+        if pending != original {
+            if pending.is_empty() {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+            } else {
+                rio::write_json(&path, &json!(pending))?;
+            }
+        }
+        Ok(result)
+    })
+}
+
+fn member_cid(meta: &Value) -> &str {
+    meta.get("conversation_id").or_else(|| meta.get("conversationId"))
+        .and_then(Value::as_str).unwrap_or("")
+}
+
+fn member_kill_confirmed(meta: &Value) -> bool {
+    // INVARIANT: desired_state is an intent, not confirmation that the conversation stopped.
+    rio::json_truthy(meta.get("killed"))
+        || meta["phase"].as_str().is_some_and(|phase| phase.eq_ignore_ascii_case("KILLED"))
+}
+
+fn reconcile_pending_kills(pending: &mut PendingKills, members: Option<&Map<String, Value>>) {
+    if let Some(members) = members {
+        pending.retain(|name, state| members.get(name).is_some_and(|meta| {
+            let cid = member_cid(meta);
+            !member_kill_confirmed(meta) && (cid.is_empty() || cid == state.conversation_id)
+        }));
+    }
+}
+
+fn eviction_session(payload: &Value) -> Option<(PathBuf, String)> {
+    let transcript = payload.get("transcriptPath").or_else(|| payload.get("transcript_path"))
+        .and_then(Value::as_str).unwrap_or("");
+    let session = rio::session_key(payload);
+    let (brain, session) = rio::swarm_brain_and_cid(transcript, if session == "unknown" { "" } else { &session });
+    Some((brain?, session))
+}
+
+fn eviction_directive(worker: &str, pending: &PendingKill, brain: &Path, session: &str) -> String {
+    let path = handoff_directory(brain, session).join(&pending.handoff);
+    format!(
+        "swarm kill {worker} (swarm(action=\"kill\", name=\"{worker}\")); после подтверждения запустите нового воркера на Hydrogen с handoff {}.",
+        rio::normalize_path(&path.to_string_lossy())
+    )
+}
+
+pub(crate) fn pending_eviction_notice(payload: &Value) -> Option<String> {
+    let (brain, session) = eviction_session(payload)?;
+    if !has_pending_kills(&brain, &session) {
         return None;
     }
-    let transcript = rio::member_transcript_path(brain, &id);
+    let pending = with_pending_kills(&brain, &session, |pending| {
+        let members = rio::read_swarm_members(&brain, &session);
+        reconcile_pending_kills(pending, members.as_ref());
+        pending.iter().map(|(worker, state)| eviction_directive(worker, state, &brain, &session))
+            .collect::<Vec<_>>()
+    }).ok()?;
+    (!pending.is_empty()).then(|| format!(
+        "[Warm Worker Pool] Сначала завершите воркеров со статусом pending_kill. {}",
+        pending.join("\n")
+    ))
+}
+
+pub(crate) fn observe_swarm_kill(payload: &Value) {
+    if payload.pointer("/toolCall/name").and_then(Value::as_str) != Some("swarm")
+        || payload.pointer("/toolCall/args/action").and_then(Value::as_str) != Some("kill")
+    {
+        return;
+    }
+    if let Some((brain, session)) = eviction_session(payload) {
+        if has_pending_kills(&brain, &session) {
+            let _ = with_pending_kills(&brain, &session, |pending| {
+                reconcile_pending_kills(pending, rio::read_swarm_members(&brain, &session).as_ref());
+            });
+        }
+    }
+}
+
+pub(crate) fn guard_pending_eviction(payload: &Value, tool: &str, args: &Value) -> Option<String> {
+    let arg = |key| args.get(key).and_then(Value::as_str).unwrap_or("");
+    let action = arg("action");
+    let relevant = match tool {
+        "post_message" | "send_message" => true,
+        "swarm" => matches!(action, "add" | "model" | "kill"),
+        _ => false,
+    };
+    if !relevant {
+        return None;
+    }
+    let (brain, mut session) = eviction_session(payload)?;
+    if !has_pending_kills(&brain, &session) && matches!(tool, "post_message" | "send_message") {
+        let transcript = payload.get("transcriptPath").or_else(|| payload.get("transcript_path"))
+            .and_then(Value::as_str).unwrap_or("");
+        let assignment = rio::resolve_swarm_worker_assignment(transcript, None, &session)?;
+        session = assignment["coordinator"].as_str()?.to_owned();
+    }
+    if !has_pending_kills(&brain, &session) {
+        return None;
+    }
+    let name = arg("name");
+    with_pending_kills(&brain, &session, |pending| {
+        let members = rio::read_swarm_members(&brain, &session);
+        let kill_targets = if tool == "swarm" && action == "kill" {
+            pending.iter().filter(|(worker, _)| worker.as_str() == name || name == "all" || args["all"] == true)
+                .map(|(worker, state)| (worker.clone(), state.clone())).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        reconcile_pending_kills(pending, members.as_ref());
+        for (worker, state) in kill_targets {
+            if !pending.contains_key(&worker) {
+                return Some(format!("[Warm Worker Pool] Снимок для swarm kill {worker} больше не совпадает с текущим воркером. Проверьте состав роя."));
+            }
+            let path = handoff_directory(&brain, &session).join(&state.handoff);
+            if let Err(error) = validate_handoff(&brain, &session, &path) {
+                if members.as_ref().and_then(|roster| roster.get(&worker)).is_some_and(|meta| {
+                    pending_worker_is_warm(&brain, &session, &path, &state, meta)
+                }) {
+                    pending.remove(&worker);
+                    return Some(format!(
+                        "[Warm Worker Pool] Воркер {worker} продолжил работу. Устаревший swarm kill отменён, прежний handoff больше не используйте. Проверьте состав роя."
+                    ));
+                }
+                return Some(format!(
+                    "[Warm Worker Pool] Снимок перед swarm kill {worker} не подтверждён ({error}). Сверьте состав роя и обновите handoff через CWG Stop. До этого не отправляйте воркеру работу: {}.",
+                    rio::normalize_path(&path.to_string_lossy())
+                ));
+            }
+        }
+        for (worker, state) in pending {
+            let wakes_on_any_post = members.as_ref().and_then(|roster| roster.get(worker))
+                .and_then(|meta| meta["wake_mode"].as_str()) == Some("anything");
+            let mentioned = |text| rio::text_mentions_swarm_worker(text, worker)
+                || rio::text_contains_mention(text, "all");
+            let targets = match tool {
+                "post_message" => wakes_on_any_post || mentioned(arg("text")),
+                "send_message" => [worker.as_str(), state.conversation_id.as_str()]
+                    .contains(&arg("Recipient")),
+                "swarm" if action == "add" => name == worker
+                    || arg("fork") == worker
+                    || worker.strip_prefix(name).and_then(|suffix| suffix.strip_prefix('-'))
+                        .and_then(|idx| idx.parse::<usize>().ok()).is_some_and(|idx| {
+                            let tasks = args["tasks"].as_array().map_or(0, Vec::len);
+                            let copies = args["n"].as_u64().unwrap_or(1) as usize;
+                            idx > 0 && (idx <= tasks || (copies > 1 && idx <= copies))
+                        })
+                    || wakes_on_any_post
+                    || mentioned(arg("brief"))
+                    || args["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str).any(mentioned),
+                "swarm" if action == "model" => name == worker,
+                _ => false,
+            };
+            if targets {
+                return Some(format!(
+                    "[Warm Worker Pool] {worker} ожидает остановки. {}",
+                    eviction_directive(worker, state, &brain, &session)
+                ));
+            }
+        }
+        None
+    }).unwrap_or_else(|_| Some("[Warm Worker Pool] Состояние pending_kill сейчас недоступно. Повторите проверку состава роя перед новой раздачей.".into()))
+}
+
+fn read_worker_cache_profile(brain: &Path, id: &str) -> Option<WorkerCacheProfile> {
+    if id.is_empty() || rio::safe_key(id, "worker") != id {
+        return None;
+    }
+    let transcript = rio::member_transcript_path(brain, id);
     let resolved = rio::resolve_transcript_path(&transcript.to_string_lossy())?;
-    let profile = worker_cache_profile(&rio::read_jsonl(&resolved, Some(600)));
+    Some(worker_cache_profile(&rio::read_jsonl(&resolved, Some(600))))
+}
+
+fn reread_eviction(brain: &Path, worker: &str, meta: &Value) -> Option<WorkerEviction> {
+    let id = member_cid(meta);
+    if !is_parked_worker(meta) || rio::is_swarm_member_killed(Some(meta)) {
+        return None;
+    }
+    let profile = read_worker_cache_profile(brain, id)?;
     gemini_parked_eviction(worker, meta, profile, now_sec(), GeminiCacheLimits::from_env())
+}
+
+fn pending_worker_is_warm(
+    brain: &Path,
+    session: &str,
+    path: &Path,
+    state: &PendingKill,
+    meta: &Value,
+) -> bool {
+    if member_cid(meta) != state.conversation_id || !is_parked_worker(meta)
+        || rio::is_swarm_member_killed(Some(meta))
+    {
+        return false;
+    }
+    let Ok(handoff) = read_handoff_snapshot(brain, session, path) else { return false };
+    let evaluation = &handoff["evaluation"];
+    let Some(profile) = read_worker_cache_profile(brain, &state.conversation_id) else { return false };
+    let limits = GeminiCacheLimits::from_env();
+    let idle = now_sec() - profile.last_model_ts;
+    if profile.prefix_reset || !(1..=limits.warm_tokens).contains(&profile.context_tokens())
+        || profile.last_model_ts <= 0.0 || !(0.0..limits.idle_seconds as f64).contains(&idle)
+    {
+        return false;
+    }
+    let current_ms = (profile.last_model_ts * 1_000.0).round() as i64;
+    let prior_ms = evaluation["last_active_ms"].as_i64().unwrap_or(0);
+    (prior_ms > 0 && current_ms > prior_ms)
+        || matches!((profile.last_model_step, evaluation["last_model_step"].as_i64()), (Some(new), Some(old)) if new > old)
 }
 
 pub(crate) fn write_worker_handoffs(
@@ -330,8 +562,29 @@ pub(crate) fn write_worker_handoffs(
         if body.len() > 8_192 {
             continue;
         }
-        let path = directory.join(handoff_file_name(&eviction.worker, body.as_bytes()));
-        if rio::write_atomic_bytes(&path, body.as_bytes()).is_ok() {
+        let filename = handoff_file_name(&eviction.worker, body.as_bytes());
+        let published = with_pending_kills(brain, session, |pending| {
+            let members = rio::read_swarm_members(brain, session)?;
+            reconcile_pending_kills(pending, Some(&members));
+            let fresh = reread_eviction(brain, &eviction.worker, members.get(&eviction.worker)?)?;
+            if &fresh != eviction {
+                return None;
+            }
+            if let Some(state) = pending.get(&eviction.worker) {
+                let path = directory.join(&state.handoff);
+                if validate_handoff(brain, session, &path).is_ok() {
+                    return Some(path);
+                }
+            }
+            let path = directory.join(&filename);
+            rio::write_atomic_bytes(&path, body.as_bytes()).ok()?;
+            pending.insert(eviction.worker.clone(), PendingKill {
+                conversation_id: eviction.conversation_id.clone(),
+                handoff: filename,
+            });
+            Some(path)
+        }).ok().flatten();
+        if let Some(path) = published {
             instructions.push(format!(
                 "{} ({}) — {}",
                 eviction.worker,
@@ -343,7 +596,7 @@ pub(crate) fn write_worker_handoffs(
     instructions
 }
 
-fn validate_handoff(brain: &Path, session: &str, path: &Path) -> Result<Value, &'static str> {
+fn read_handoff_snapshot(brain: &Path, session: &str, path: &Path) -> Result<Value, &'static str> {
     let directory = handoff_directory(brain, session).canonicalize()
         .map_err(|_| "handoff_directory_missing")?;
     let path = path.canonicalize().map_err(|_| "handoff_not_found")?;
@@ -363,6 +616,12 @@ fn validate_handoff(brain: &Path, session: &str, path: &Path) -> Result<Value, &
     {
         return Err("invalid_handoff_snapshot");
     }
+    Ok(doc)
+}
+
+fn validate_handoff(brain: &Path, session: &str, path: &Path) -> Result<Value, &'static str> {
+    let doc = read_handoff_snapshot(brain, session, path)?;
+    let worker = val_to_str(doc.get("worker"));
     let members = rio::load_swarm_members(brain, session);
     let fresh = members.get(&worker).and_then(|m| reread_eviction(brain, &worker, m))
         .ok_or("worker_no_longer_eligible")?;
@@ -1613,6 +1872,7 @@ struct PrepareLockedCtx<'a> {
     folded_git_root: &'a str,
     rel_paths: &'a [String],
     skey: &'a str,
+    shared_context: Option<&'a crate::worker_packets::SharedContext>,
 }
 
 fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
@@ -1623,6 +1883,7 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
         folded_git_root,
         rel_paths,
         skey,
+        shared_context,
     } = ctx;
     let mfile = cwg_common::marker_path(skey);
 
@@ -2166,6 +2427,7 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
 
     let overall_action = val_to_str(worker_status.get("overall_action"));
     // Keep ownership-based prompts independent of the authoritative candidate diff and gate state.
+    let ownership = crate::review_slices::ownership(git_root);
     let review_slices = crate::review_slices::prepare(crate::review_slices::ReviewInput {
         root: git_root,
         head: head_oid,
@@ -2173,7 +2435,16 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
         paths: rel_paths,
         diff: Path::new(&diff_res.full_diff_path),
         scratch: scratch_dir.parent().unwrap_or(&scratch_dir),
+        ownership: &ownership,
     }).unwrap_or_else(|error| Some(json!({"error": error})));
+    let worker_packets = shared_context.map(|context| crate::worker_packets::publish(
+        input.brain_root, input.session, git_root, context, &ownership,
+        review_slices.as_ref().unwrap_or(&Value::Null),
+    )).transpose();
+    let worker_packets = match worker_packets {
+        Ok(packets) => packets,
+        Err(error) => return json!({"ok": false, "error": error, "review_slices": review_slices}),
+    };
     json!({
         "ok": true,
         "session": input.session,
@@ -2189,6 +2460,7 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
         "full_diff_path": diff_res.full_diff_path,
         "incremental_diff_path": diff_res.incremental_diff_path,
         "review_slices": review_slices,
+        "worker_packets": worker_packets,
         "incremental_stat": diff_res.incremental_stat,
         "diff_metrics": diff_metrics,
         "overall_action": overall_action,
@@ -2197,7 +2469,15 @@ fn prepare_round_locked(ctx: PrepareLockedCtx<'_>) -> Value {
     })
 }
 
+#[cfg(test)]
 pub fn prepare_round(input: PrepareRoundInput<'_>) -> Value {
+    prepare_round_with_shared(input, None)
+}
+
+fn prepare_round_with_shared(
+    input: PrepareRoundInput<'_>,
+    shared_context: Option<&crate::worker_packets::SharedContext>,
+) -> Value {
     let raw_label = if input.label.is_empty() {
         "review"
     } else {
@@ -2254,6 +2534,7 @@ pub fn prepare_round(input: PrepareRoundInput<'_>) -> Value {
                 folded_git_root: &folded_git_root,
                 rel_paths: &rel_paths,
                 skey: &skey,
+                shared_context,
             })
         },
     )
@@ -2338,6 +2619,7 @@ struct PrepareArgs {
     reset: bool,
     paths: Vec<String>,
     pretty: bool,
+    shared_context: Option<PathBuf>,
 }
 
 fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
@@ -2350,6 +2632,7 @@ fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
         reset: false,
         paths: Vec::new(),
         pretty: false,
+        shared_context: None,
     };
 
     let mut i = 0usize;
@@ -2373,6 +2656,8 @@ fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
                 .map_err(|_| format!("invalid --ttl value: {}", raw))?;
         } else if a == "--brain-root" || a.starts_with("--brain-root=") {
             out.brain_root = take_flag_value(args, &mut i, "--brain-root")?;
+        } else if a == "--shared-context" || a.starts_with("--shared-context=") {
+            out.shared_context = Some(take_flag_value(args, &mut i, "--shared-context")?.into());
         } else if a == "--paths" {
             while i + 1 < args.len() && !args[i + 1].starts_with('-') {
                 i += 1;
@@ -2391,6 +2676,22 @@ fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
         return Err("the following arguments are required: --session".to_string());
     }
     Ok(out)
+}
+
+fn prepare_from_args(args: &PrepareArgs) -> Result<Value, String> {
+    let brain_root = resolve_brain_root(&args.brain_root);
+    let context = args.shared_context.as_deref()
+        .map(crate::worker_packets::SharedContext::from_file).transpose()?;
+    Ok(prepare_round_with_shared(PrepareRoundInput {
+        session: &args.session,
+        cwd: &args.cwd,
+        brain_root: &brain_root,
+        label: &args.label,
+        ttl_seconds: args.ttl,
+        paths: &args.paths,
+        reset: args.reset,
+        now_ts: None,
+    }, context.as_ref()))
 }
 
 fn run_slice_findings(args: &[String]) -> Result<Value, String> {
@@ -2448,16 +2749,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         },
         "prepare" => match parse_prepare_args(&args[1..]) {
             Ok(pargs) => {
-                let broot = resolve_brain_root(&pargs.brain_root);
-                let out = prepare_round(PrepareRoundInput {
-                    session: &pargs.session,
-                    cwd: &pargs.cwd,
-                    brain_root: &broot,
-                    label: &pargs.label,
-                    ttl_seconds: pargs.ttl,
-                    paths: &pargs.paths,
-                    reset: pargs.reset,
-                    now_ts: None,
+                let out = prepare_from_args(&pargs).unwrap_or_else(|error| {
+                    json!({"ok": false, "error": error})
                 });
                 rio::print_cli_json(&out, pargs.pretty);
                 if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
@@ -2705,6 +2998,92 @@ mod tests {
     }
 
     #[test]
+    fn pending_eviction_blocks_wakes_until_native_kill_is_observed() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let brain = make_temp_dir("gemini-pending-kill");
+        let _env = EnvGuard::set("CARBON_STACK_HOME", &brain.join("stack-home"));
+        let session = "coord";
+        let worker = "parser-1";
+        let cid = "child-parser";
+        let coordinator_tp = rio::member_transcript_path(&brain, session);
+        let tp = rio::member_transcript_path(&brain, cid);
+        let members = rio::swarm_dir(&brain, session).join("members.json");
+        let mut meta = json!({"model":"gemini-4-hydrogen-high","conversation_id":cid,
+                             "wake_mode":"mentions","phase":"RUNNING"});
+        fs::create_dir_all(tp.parent().unwrap()).unwrap();
+        fs::create_dir_all(coordinator_tp.parent().unwrap()).unwrap();
+        fs::write(&coordinator_tp, "").unwrap();
+        let write_member = |record: &Value| {
+            rio::write_json(&members, &json!({"members":{"parser-1":record}})).unwrap();
+        };
+        write_member(&meta);
+        let step = json!({"source":"MODEL","created_at":now_sec() - 300.0,"step_index":2,
+                          "input_tokens":40_000,"cache_read_tokens":110_000});
+        fs::write(&tp, format!("{step}\n")).unwrap();
+        let eviction = gemini_parked_eviction(
+            worker, &meta, worker_cache_profile(&[step]), now_sec(), GeminiCacheLimits::from_env(),
+        ).unwrap();
+        let checks = crate::cwg_stop::ChecksEvidence::default();
+        assert_eq!(write_worker_handoffs(&brain, session, &[eviction], WorkerHandoffEvidence {
+            cwd: &brain.to_string_lossy(), blocker: "Check required.", checks: &checks, review: None,
+        }).len(), 1);
+        let call = |name, args| json!({"conversationId":session,"transcriptPath":coordinator_tp,
+                                     "toolCall":{"name":name,"args":args}});
+        let guard = |call: Value| crate::safety_guards::evaluate_pre_tool_use(&call);
+        let post = call("post_message", json!({"text":"@parser Apply the fix"}));
+        let (decision, reason, _) = guard(post.clone());
+        assert_eq!(decision, "deny");
+        let reason = reason.unwrap();
+        assert!(reason.contains("swarm kill parser-1") && reason.contains("handoff-parser-1-"));
+        assert_eq!(guard(call("post_message", json!({"text":"@all Apply the fix"}))).0, "deny");
+        assert_eq!(guard(call("post_message", json!({"text":"@parser-10 Check CI"}))).0, "allow");
+        assert_eq!(guard(call("send_message", json!({"Recipient":cid,"Message":"Apply the fix"}))).0, "deny");
+        assert_eq!(guard(call("swarm", json!({"action":"add","name":"codec","fork":worker}))).0, "deny");
+        let kill = call("swarm", json!({"action":"kill","name":worker}));
+        assert_eq!(guard(kill.clone()).0, "allow");
+        meta["desired_state"] = json!("KILLED");
+        write_member(&meta);
+        let mut failed_kill = kill.clone();
+        failed_kill["toolResponse"] = json!("Error: native kill did not complete");
+        observe_swarm_kill(&failed_kill);
+        assert_eq!(guard(post.clone()).0, "deny", "intent alone must leave the guard armed");
+        fs::write(&members, b"{").unwrap();
+        assert_eq!(guard(post.clone()).0, "deny", "an unreadable roster must not drop pending state");
+        meta["desired_state"] = json!("RUNNING");
+        write_member(&meta);
+        let resumed = json!({"source":"MODEL","created_at":now_sec() - 3.0,"step_index":3,
+                             "input_tokens":40_000,"cache_read_tokens":110_000});
+        fs::write(&tp, format!("{resumed}\n")).unwrap();
+        let (decision, reason, _) = guard(kill.clone());
+        assert_eq!(decision, "deny", "a pending kill from old model activity must not run");
+        assert!(reason.unwrap().contains("обновите handoff через CWG Stop"));
+        assert_eq!(guard(post.clone()).0, "deny", "new activity alone cannot reopen a large worker");
+        let warm = json!({"source":"MODEL","created_at":now_sec() - 2.0,"step_index":4,
+                          "input_tokens":10_000,"cache_read_tokens":30_000});
+        fs::write(&tp, format!("{warm}\n")).unwrap();
+        let (decision, reason, _) = guard(kill.clone());
+        assert_eq!(decision, "deny", "a now-warm worker must not be killed from a stale snapshot");
+        assert!(reason.unwrap().contains("Устаревший swarm kill отменён"));
+        assert_eq!(guard(post.clone()).0, "allow", "fresh warm evidence cancels the outdated plan");
+        let resumed = json!({"source":"MODEL","created_at":now_sec() - 1.0,"step_index":5,
+                             "input_tokens":40_000,"cache_read_tokens":110_000});
+        fs::write(&tp, format!("{resumed}\n")).unwrap();
+        let replacement_plan = gemini_parked_eviction(
+            worker, &meta, worker_cache_profile(&[resumed]), now_sec(), GeminiCacheLimits::from_env(),
+        ).unwrap();
+        assert_eq!(write_worker_handoffs(&brain, session, &[replacement_plan], WorkerHandoffEvidence {
+            cwd: &brain.to_string_lossy(), blocker: "Check required.", checks: &checks, review: None,
+        }).len(), 1);
+        assert_eq!(guard(kill.clone()).0, "allow");
+        meta["phase"] = json!("KILLED");
+        write_member(&meta);
+        observe_swarm_kill(&kill);
+        assert_eq!(guard(post).0, "allow");
+        assert!(!pending_kills_path(&brain, session).exists());
+        let _ = fs::remove_dir_all(&brain);
+    }
+
+    #[test]
     fn gemini_handoff_preserves_owned_line_locations_within_byte_budget() {
         let brain = make_temp_dir("gemini-eviction-byte-budget");
         let repo = brain.join("repo");
@@ -2828,6 +3207,13 @@ mod tests {
     }
 
     #[test]
+    fn test_prepare_worker_packets_shared_context() {
+        let args = ["--session", "session-packets", "--shared-context", "scout.json"]
+            .map(str::to_owned);
+        assert!(parse_prepare_args(&args).is_ok(), "prepare must accept the shared task, scout and checks");
+    }
+
+    #[test]
     fn test_prepare_publishes_lossless_owner_review_slices() {
         let _guard = crate::win32_sqlite::TEST_ENV_LOCK
             .lock()
@@ -2940,6 +3326,64 @@ mod tests {
         let manual_api = rio::read_json(index).unwrap();
         assert_eq!(manual_api["diff"], json!([]));
         assert_eq!(manual_api["findings"].as_array().unwrap().len(), 1);
+
+        let context_file = scratch.join("shared-context.json");
+        let scout = "The interface stays compatible across server and UI. ".repeat(20);
+        rio::write_json(&context_file, &json!({
+            "task": "Make server and UI report the same outcome.",
+            "scout": scout,
+            "checks": ["cargo test --locked", "pnpm test"],
+            "assignments": {"api-worker": "Preserve the server response", "ui-worker": "Preserve UI ordering"},
+        })).unwrap();
+        let mut args = ["--session", "session-slices"].map(str::to_owned).to_vec();
+        for (flag, value) in [("--cwd", repo.as_path()), ("--brain-root", brain.as_path()), ("--shared-context", context_file.as_path())] {
+            args.extend([flag.to_owned(), value.to_string_lossy().into_owned()]);
+        }
+        let packets = prepare_from_args(&parse_prepare_args(&args).unwrap()).unwrap();
+        assert_eq!(packets["ok"], true, "{packets}");
+        let packet_set = &packets["worker_packets"];
+        assert!(packet_set["shared_prefix_bytes"].as_u64().unwrap() > 1_000);
+        let transcript = brain.join("session-slices/.system_generated/logs/transcript.jsonl");
+        let launch = |args: &Value| crate::safety_guards::evaluate_pre_tool_use(&json!({
+            "conversationId": "session-slices",
+            "transcriptPath": transcript,
+            "modelName": "Gemini 4 Neon (High)",
+            "toolCall": {"name": "swarm", "args": args}
+        }));
+        let launch_brief = |worker| {
+            let (decision, reason, changed) = launch(&packet_set["workers"][worker]);
+            assert_eq!(decision, "allow", "{reason:?}");
+            let changed = changed.unwrap();
+            assert_eq!(changed["model"], "gemini-4-hydrogen-high");
+            changed["brief"].as_str().unwrap().to_owned()
+        };
+        let left = launch_brief("api-worker");
+        let right = launch_brief("ui-worker");
+        let boundary = "\n\n[Worker assignment]\n";
+        let (shared, api) = left.split_once(boundary).unwrap();
+        let (shared_again, ui) = right.split_once(boundary).unwrap();
+        assert_eq!(shared.as_bytes(), shared_again.as_bytes());
+        assert_eq!(shared.len(), packet_set["shared_prefix_bytes"].as_u64().unwrap() as usize);
+        assert_eq!(left.bytes().zip(right.bytes()).take_while(|(l, r)| l == r).count(),
+            shared.len() + boundary.len() + "Worker ID: ".len());
+        assert!(shared.contains(&scout) && shared.ends_with("cargo test --locked\npnpm test"));
+        assert!(!shared.contains("api-worker") && !shared.contains("api/**") && !shared.contains("slices_"));
+        assert!(api.contains("api/**") && api.contains("Preserve the server response"));
+        assert!(ui.contains("ui/**") && ui.contains("Preserve UI ordering"));
+        assert!(api.contains(packets["review_slices"]["owners"]["api-worker"].as_str().unwrap()));
+        assert!(ui.contains(packets["review_slices"]["owners"]["ui-worker"].as_str().unwrap()));
+        assert!(!api.contains("ui/**") && !ui.contains("api/**"));
+        let mut wrong_worker = packet_set["workers"]["api-worker"].clone();
+        wrong_worker["name"] = json!("unknown-worker");
+        assert_eq!(launch(&wrong_worker).0, "deny");
+        wrong_worker = packet_set["workers"]["api-worker"].clone();
+        wrong_worker["tasks"] = json!(["one", "two"]);
+        assert_eq!(launch(&wrong_worker).0, "deny");
+        wrong_worker = packet_set["workers"]["api-worker"].clone();
+        wrong_worker["n"] = json!(2);
+        assert_eq!(launch(&wrong_worker).0, "deny", "one ownership packet cannot fan out with n");
+        cwg_common::save_ownership_manifest(&repo_s, &json!({"workers":{"api-worker":{"paths":["elsewhere/**"]}}})).unwrap();
+        assert_eq!(launch(&packet_set["workers"]["api-worker"]).0, "deny");
         for p in [repo, brain, home] {
             let _ = fs::remove_dir_all(p);
         }

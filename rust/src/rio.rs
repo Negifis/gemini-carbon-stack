@@ -1571,6 +1571,10 @@ pub fn member_transcript_path(brain_root: &Path, cid: &str) -> PathBuf {
 }
 
 pub fn load_swarm_members(brain_root: &Path, session: &str) -> Map<String, Value> {
+    read_swarm_members(brain_root, session).unwrap_or_default()
+}
+
+pub(crate) fn read_swarm_members(brain_root: &Path, session: &str) -> Option<Map<String, Value>> {
     let path = swarm_dir(brain_root, session).join("members.json");
     let array_to_map = |arr: &[Value]| -> Map<String, Value> {
         let mut out = Map::new();
@@ -1582,13 +1586,14 @@ pub fn load_swarm_members(brain_root: &Path, session: &str) -> Map<String, Value
         out
     };
     match read_json(&path) {
-        Some(Value::Array(arr)) => array_to_map(&arr),
+        Some(Value::Array(arr)) => Some(array_to_map(&arr)),
         Some(Value::Object(doc)) => match doc.get("members") {
-            Some(Value::Object(members)) => members.clone(),
-            Some(Value::Array(arr)) => array_to_map(arr),
-            _ => doc,
+            Some(Value::Object(members)) => Some(members.clone()),
+            Some(Value::Array(arr)) => Some(array_to_map(arr)),
+            None => Some(doc),
+            _ => None,
         },
-        _ => Map::new(),
+        _ => None,
     }
 }
 

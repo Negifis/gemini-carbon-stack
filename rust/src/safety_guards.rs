@@ -407,10 +407,11 @@ pub fn guard_shell_command(cmd: &str, cwd: &str) -> (String, Option<String>) {
 }
 
 const MIN_DELEGATION_PROMPT_CHARS: usize = 16;
-const WORKER_PREFIX: &str = "[Swarm worker]\nStay inside the assigned ownership paths. Search symbols or text before reading a narrow range. Verify the requested outcome with the supplied check. Post only the result, file and line pointers, and verification status to the Board.\n\n[Assignment]\n";
 
-fn direct_worker_brief(brief: &str) -> Option<String> {
-    (!brief.is_empty() && !brief.starts_with(WORKER_PREFIX)).then(|| format!("{WORKER_PREFIX}{brief}"))
+fn direct_worker_brief(brief: &str, sharded: bool) -> Option<String> {
+    let prefix = format!("{}\n\n[Assignment]\n", crate::worker_packets::WORKER_RULES);
+    ((!brief.is_empty() || sharded) && !brief.starts_with(&prefix))
+        .then(|| format!("{prefix}{brief}"))
 }
 
 fn neon_xhigh(model: &str) -> bool {
@@ -436,13 +437,19 @@ pub fn guard_swarm_invocation_with_payload(
     let wname = val_to_str(args.get("name"));
     let wname_low = wname.trim().to_ascii_lowercase();
     let brief = val_to_str(args.get("brief"));
+    let prepared = crate::worker_packets::is_reference(&brief);
+    let review_worker = cwg_common::is_review_swarm_worker_with_brief(&wname, Some(args), &brief);
     let sess = payload.map(rio::session_key).unwrap_or_default();
     let tp = payload
         .and_then(|p| p.get("transcriptPath").or_else(|| p.get("transcript_path")))
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if cwg_common::is_simplify_worker_name(&wname_low) {
+    let simplify_worker = cwg_common::is_simplify_worker_name(&wname_low);
+    if prepared && (simplify_worker || review_worker) {
+        return ("deny".to_string(), Some("[Swarm] Use the dedicated CWG review brief for this worker.".into()), None);
+    }
+    if simplify_worker {
         let Some(lane) = cwg_common::canonical_simplify_lane_for_worker(&wname) else {
             return (
                 "deny".to_string(),
@@ -482,7 +489,6 @@ pub fn guard_swarm_invocation_with_payload(
         return ("allow".to_string(), None, None);
     }
 
-    let review_worker = cwg_common::is_review_swarm_worker_with_brief(&wname, Some(args), &brief);
     if !review_worker && neon_xhigh(&model) {
         return ("deny".to_string(), Some("[Swarm] Use Hydrogen High or Medium for an ownership slice. Use the CWG route for independent review.".into()), None);
     }
@@ -511,10 +517,24 @@ pub fn guard_swarm_invocation_with_payload(
             if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
                 changes.insert("model".into(), json!("gemini-4-hydrogen-high"));
             }
-            if let Some(aligned) = direct_worker_brief(&brief) {
+            let sharded = args.get("tasks").and_then(Value::as_array).is_some_and(|tasks| !tasks.is_empty());
+            let aligned = if prepared {
+                let result = if sharded || val_to_i64(args.get("n")) > 1 {
+                    Err("each prepared packet has exactly one worker".to_owned())
+                } else if let Some(payload) = payload {
+                    crate::worker_packets::resolve(&resolve_brain_root_for_payload(payload), &sess, &wname, &brief)
+                } else {
+                    Err("worker packet requires the prepare session".to_owned())
+                };
+                match result {
+                    Ok(rendered) => Some(rendered),
+                    Err(error) => return ("deny".to_string(), Some(format!("[Swarm packet] {error}. Run swarm-cache prepare --shared-context again.")), None),
+                }
+            } else {
+                direct_worker_brief(&brief, sharded)
+            };
+            if let Some(aligned) = aligned {
                 changes.insert("brief".into(), json!(aligned));
-            } else if brief.is_empty() && args.get("tasks").and_then(Value::as_array).is_some_and(|v| !v.is_empty()) {
-                changes.insert("brief".into(), json!(WORKER_PREFIX));
             }
             if !changes.is_empty() {
                 return ("allow".to_string(), None, Some(Value::Object(changes)));
@@ -1133,6 +1153,10 @@ pub fn evaluate_pre_tool_use(payload: &Value) -> (String, Option<String>, Option
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
 
+    if let Some(reason) = crate::swarm_cache::guard_pending_eviction(payload, tool_name, &args) {
+        return ("deny".into(), Some(reason), None);
+    }
+
     let starts_work = match tool_name {
         "swarm" => args.get("action").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case("add")),
         "swarm_wait" | "invoke_subagent" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => true,
@@ -1524,16 +1548,32 @@ mod tests {
     }
 
     #[test]
-    fn test_quota_long_orchestrator_blocks_launch_until_checkpoint() {
+    fn test_quota_orchestrator_blocks_cold_work_and_preserves_a_hot_loop() {
         let fixture = ReadFixture::new();
-        let initial = concat!(
-            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":1,\"created_at\":\"2026-12-03T08:00:00Z\"}\n",
-            "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"step_index\":2,\"created_at\":\"2026-12-03T08:09:10Z\",\"input_tokens\":10000,\"cache_read_tokens\":150000}\n");
-        let tp = fixture.file("brain/coord/.system_generated/logs/transcript.jsonl", initial.as_bytes());
+        let now = crate::win32_sqlite::now_sec();
+        let trajectory = |start_age, model_ages: &[f64], cached| {
+            let ts = |age| crate::win32_sqlite::format_iso_utc(now - age);
+            let mut rows = vec![json!({
+                "type":"USER_INPUT", "source":"USER_EXPLICIT", "step_index":1, "created_at":ts(start_age)
+            })];
+            rows.extend(model_ages.iter().enumerate().map(|(i, age)| json!({
+                "type":"PLANNER_RESPONSE", "source":"MODEL", "step_index":i+2,
+                "created_at":ts(*age), "input_tokens":160000-cached, "cache_read_tokens":cached
+            })));
+            rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n"
+        };
+        let hot = trajectory(700.0, &[600.0, 490.0, 380.0, 270.0, 160.0, 40.0], 150_000);
+        let tp = fixture.file("brain/coord/.system_generated/logs/transcript.jsonl", hot.as_bytes());
         let payload = json!({"conversationId":"coord","transcriptPath":tp,"modelName":"Orchestrator (Neon)",
             "toolCall":{"name":"swarm","args":{"action":"add","name":"codec","brief":"Own src/codec.rs. Run codec tests."}}});
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "allow", "a hot loop can run for over ten minutes");
+        let idle = trajectory(400.0, &[320.0, 280.0], 150_000);
+        fs::write(&tp, idle).unwrap();
+        assert_eq!(evaluate_pre_tool_use(&payload).0, "deny", "a large context after an idle gap needs a checkpoint");
+        let cold = trajectory(130.0, &[90.0, 10.0], 79_999);
+        fs::write(&tp, &cold).unwrap();
         assert_eq!(evaluate_pre_tool_use(&payload).0, "deny");
-        fs::write(&tp, format!("{initial}{{\"type\":\"CHECKPOINT\",\"step_index\":5}}\n")).unwrap();
+        fs::write(&tp, format!("{cold}{{\"type\":\"CHECKPOINT\",\"step_index\":4}}\n")).unwrap();
         assert_eq!(evaluate_pre_tool_use(&payload).0, "allow");
     }
 

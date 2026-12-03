@@ -138,6 +138,14 @@ fn run_unified_hook_inner(resolved_event: &mut String) -> i32 {
             } else {
                 payload.clone()
             };
+            if sg_overwrite.is_some() && effective_payload.pointer("/toolCall/name").and_then(serde_json::Value::as_str) == Some("swarm") {
+                if let Some(reason) = effective_payload.pointer("/toolCall/args")
+                    .and_then(|args| crate::swarm_cache::guard_pending_eviction(&effective_payload, "swarm", args))
+                {
+                    rio::emit_pre_tool("deny", Some(&reason), None);
+                    return 0;
+                }
+            }
             let (cdg_dec, cdg_reason) = comment_density_guard::evaluate_pre_tool_use(&effective_payload);
             if cdg_dec != "allow" {
                 rio::emit_pre_tool(&cdg_dec, cdg_reason.as_deref(), None);
@@ -152,6 +160,7 @@ fn run_unified_hook_inner(resolved_event: &mut String) -> i32 {
             rio::emit_pre_tool("allow", None, sg_overwrite);
         }
         "PostToolUse" => {
+            crate::swarm_cache::observe_swarm_kill(&payload);
             return cwg_mark::evaluate_post_tool_use(&payload);
         }
         "Stop" => {

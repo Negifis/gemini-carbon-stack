@@ -8878,7 +8878,6 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
     let mut reason: String;
     let mut concurrent_mutation = false;
     let mut warm_pool_handoffs = Vec::new();
-    let mut warm_pool_brain = String::new();
 
     if let Some(rcp_ref) = receipt
         .as_ref()
@@ -9096,7 +9095,6 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
                     .max_by(|a, b| val_to_f64(a.get("verdict_ts")).total_cmp(&val_to_f64(b.get("verdict_ts"))));
                 let (brain, _) = rio::swarm_brain_and_cid(&tp_str, &session);
                 if let Some(brain) = brain {
-                    warm_pool_brain = rio::normalize_path(&brain.to_string_lossy());
                     warm_pool_handoffs = swarm_cache::write_worker_handoffs(
                         &brain, &session, &swarm_ev.cache_evictions,
                         swarm_cache::WorkerHandoffEvidence {
@@ -9214,11 +9212,9 @@ pub fn decide_stop(payload: &Value) -> Option<String> {
         Some(&cctx),
     );
     if !concurrent_mutation && !warm_pool_handoffs.is_empty() {
-        let stack_bin = rio::normalize_path(&rio::carbon_stack_bin_path().to_string_lossy());
         return Some(format!(
-            "{}\n[Warm Worker Pool] Перед новой раздачей проверьте каждый handoff командой & {} swarm-cache check-eviction --session {} --brain-root {} --handoff '<path>'. Только при ok=true выполните возвращённый swarm(action=\"kill\"), дождитесь подтверждения и передайте handoff и тот же ownership свежему воркеру. При изменении состояния продолжайте с текущим воркером. Handoffs: {}.",
-            block, rio::quote_ps_literal(&stack_bin), rio::quote_ps_literal(&session),
-            rio::quote_ps_literal(&warm_pool_brain), warm_pool_handoffs.join("; ")
+            "{}\n[Warm Worker Pool] Перед новой раздачей завершите каждого pending_kill через swarm(action=\"kill\", name=<worker>). PreToolUse проверит тот же снимок, что и check-eviction. После подтверждения остановки запустите свежего воркера на Hydrogen с тем же ownership и его handoff. Handoffs: {}.",
+            block, warm_pool_handoffs.join("; ")
         ));
     }
     Some(block)
@@ -13924,7 +13920,8 @@ Command output:
             "lastAssistantMessage": "done", "terminationReason": "COMPLETED", "fullyIdle": true,
         })).expect("open candidate without receipt must keep CWG active");
         assert!(block.contains("Warm Worker Pool"), "{block}");
-        assert!(block.contains("swarm(action=\"kill\")"), "{block}");
+        assert!(block.contains("swarm(action=\"kill\", name=<worker>)"), "{block}");
+        assert!(block.contains("PreToolUse"), "{block}");
         let dir = brain.join(session).join("scratch").join("swarm-handoff");
         let files: Vec<_> = fs::read_dir(dir).unwrap().filter_map(Result::ok).collect();
         assert_eq!(files.len(), 1);

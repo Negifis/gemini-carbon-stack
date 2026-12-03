@@ -1,9 +1,10 @@
 use serde_json::{json, Map, Value};
 use std::fs;
-use crate::{cwg_common as cc, gate_inbox as gi, rio, win32_sqlite::format_iso_utc};
+use crate::{cwg_common as cc, gate_inbox as gi, rio, win32_sqlite::{format_iso_utc, now_sec}};
 
 const COORDINATOR_NOTE: &str = "[Thin Coordinator] Keep 30–40k context. Use ownership and short Board reports. Delegate source, diff, and raw log reads. Before a bulk start, switch a Neon XHigh parent to Neon High or Hydrogen. Start independent slices together on Hydrogen. Wait once at a phase barrier, process unseen posts, and act on a blocked wait before waiting again.";
-const ORCHESTRATOR_NOTE: &str = "[Context budget] Orchestrator has spent at least nine minutes in this segment and its last input exceeded 150k tokens. Checkpoint the pending work and resume with fresh context before more autonomous tool calls.";
+const ORCHESTRATOR_COLD_NOTE: &str = "[Context budget] Orchestrator has at least 150k input tokens and an idle gap of 270s or cache reads below 50%. Checkpoint the pending work and resume with fresh context.";
+const ORCHESTRATOR_HOT_NOTE: &str = "[Context budget] The warm Orchestrator context is over 200k tokens. Save a compact checkpoint when convenient.";
 
 fn swarm_command(input: &str) -> bool {
     rio::strip_user_request_wrapper(input).split_whitespace().next() == Some("/swarm")
@@ -13,8 +14,7 @@ fn quota_guidance(payload: &Value, session: &str, tp: &str) -> Option<String> {
     if session == "unknown" || tp.is_empty() {
         return None;
     }
-    let active_model = payload.get("modelName").and_then(Value::as_str).unwrap_or("");
-    let orchestrator = active_model.to_ascii_lowercase().contains("orchestrator");
+    let orchestrator = is_orchestrator(payload);
     let steps = rio::read_transcript_steps(tp, if orchestrator { 192 } else { 12 });
     let fresh_input = payload.get("lastUserInput").and_then(Value::as_str).unwrap_or("");
     let last_user = steps.iter().rev().find(|step| {
@@ -27,15 +27,18 @@ fn quota_guidance(payload: &Value, session: &str, tp: &str) -> Option<String> {
     let roster = rio::swarm_dir(&brain, session).join("members.json").is_file()
         && rio::load_swarm_members(&brain, session).iter()
             .any(|(name, meta)| !rio::is_swarm_role_member(name, Some(meta)) && !rio::is_swarm_member_killed(Some(meta)));
-    let over_budget = orchestrator.then(|| over_budget_segment(&steps)).flatten();
-    if !(explicit_swarm || roster || over_budget.is_some()) || rio::is_subagent_session(tp, None) {
+    let pressure = orchestrator.then(|| context_pressure(&steps, now_sec())).flatten();
+    let eviction = crate::swarm_cache::pending_eviction_notice(payload);
+    if !(explicit_swarm || roster || pressure.is_some() || eviction.is_some()) || rio::is_subagent_session(tp, None) {
         return None;
     }
+    let eviction_digest = eviction.as_ref().map(|message| rio::sha256_hex(message.as_bytes()));
     let sp = cc::gate_dir().join("pre_inv").join(format!("{}-quota.json", rio::safe_key(session, "default")));
     if let Some(state) = rio::read_json(&sp) {
         let swarm_done = !(explicit_swarm || roster) || state["swarm_guidance"] == true;
-        let budget_done = over_budget.is_none() || state["budget_segment"].as_i64() == over_budget;
-        if swarm_done && budget_done {
+        let budget_done = pressure.and_then(|risk| risk.notice(&state)).is_none();
+        let eviction_done = state["pending_kill_notice"].as_str() == eviction_digest.as_deref();
+        if swarm_done && budget_done && eviction_done {
             return None;
         }
     }
@@ -48,55 +51,104 @@ fn quota_guidance(payload: &Value, session: &str, tp: &str) -> Option<String> {
             state = json!({});
         }
         let mut notes = Vec::new();
+        let eviction_changed = state["pending_kill_notice"].as_str() != eviction_digest.as_deref();
+        if eviction_changed {
+            notes.extend(eviction.as_deref());
+            state["pending_kill_notice"] = json!(eviction_digest);
+        }
         if (explicit_swarm || roster) && state.get("swarm_guidance") != Some(&json!(true)) {
             notes.push(COORDINATOR_NOTE);
             state["swarm_guidance"] = json!(true);
         }
-        if let Some(segment) = over_budget {
-            if state.get("budget_segment").and_then(Value::as_i64) != Some(segment) {
-                notes.push(ORCHESTRATOR_NOTE);
-                state["budget_segment"] = json!(segment);
-            }
+        if let Some((note, key, step)) = pressure.and_then(|risk| risk.notice(&state)) {
+            notes.push(note);
+            state[key] = json!(step);
         }
-        if notes.is_empty() || rio::write_json(&sp, &state).is_err() {
-            None
-        } else {
-            Some(notes.join("\n"))
+        if (!notes.is_empty() || eviction_changed) && rio::write_json(&sp, &state).is_err() {
+            return None;
         }
+        (!notes.is_empty()).then(|| notes.join("\n"))
     })
 }
 
-fn over_budget_segment(steps: &[Value]) -> Option<i64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTemperature {
+    Cold,
+    HotLarge,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContextPressure {
+    temperature: ContextTemperature,
+    request_step: i64,
+    checkpoint_step: Option<i64>,
+}
+
+impl ContextPressure {
+    fn notice(self, state: &Value) -> Option<(&'static str, &'static str, i64)> {
+        let (note, key, epoch) = match self.temperature {
+            ContextTemperature::Cold => (ORCHESTRATOR_COLD_NOTE, "orchestrator_cold_step", Some(self.request_step)),
+            ContextTemperature::HotLarge => (ORCHESTRATOR_HOT_NOTE, "orchestrator_hot_step", self.checkpoint_step),
+        };
+        let seen = state[key].as_i64();
+        if seen.is_none() || matches!((epoch, seen), (Some(current), Some(previous)) if current > previous) {
+            Some((note, key, self.request_step))
+        } else {
+            None
+        }
+    }
+}
+
+fn is_orchestrator(payload: &Value) -> bool {
+    payload.get("modelName").and_then(Value::as_str)
+        .is_some_and(|model| model.to_ascii_lowercase().contains("orchestrator"))
+}
+
+fn context_pressure(steps: &[Value], now: f64) -> Option<ContextPressure> {
     let consecutive = steps.windows(2).rposition(|pair| {
         let left = pair[0].get("step_index").and_then(Value::as_i64);
         let right = pair[1].get("step_index").and_then(Value::as_i64);
         matches!((left, right), (Some(a), Some(b)) if b.saturating_sub(a) > 1)
     }).map_or(0, |i| i + 1);
     let steps = &steps[consecutive..];
-    let boundary = steps.iter().rposition(|step| {
-        matches!(step.get("type").and_then(Value::as_str), Some("USER_INPUT" | "CHECKPOINT"))
-    });
-    let segment = &steps[boundary.unwrap_or(0)..];
-    let last_request = segment.iter().rev().find(|step| step.get("input_tokens").is_some())?;
-    let input: u64 = ["input_tokens","cache_read_tokens","cache_write_tokens"].into_iter()
-        .map(|key| last_request.get(key).and_then(Value::as_u64).unwrap_or(0))
-        .fold(0, u64::saturating_add);
-    let created = |step: &Value| rio::parse_iso_ts(step.get("created_at").and_then(Value::as_str).unwrap_or(""));
-    let start = created(&segment[0]);
-    if input > 150_000 && start > 0.0 && created(last_request) - start >= 540.0 {
-        // INVARIANT: A clipped tail can prove elapsed work, but cannot identify its original boundary.
-        Some(boundary.and_then(|_| segment[0].get("step_index").and_then(Value::as_i64)).unwrap_or(-1))
+    let checkpoint = steps.iter().rposition(|step| step["type"] == "CHECKPOINT");
+    let segment = &steps[checkpoint.map_or(0, |i| i + 1)..];
+    let last_request = segment.iter().rev().find(|step| {
+        step["type"] == "PLANNER_RESPONSE"
+            && ["input_tokens", "cache_read_tokens", "cache_write_tokens"].into_iter()
+                .any(|key| step[key].as_u64().unwrap_or_default() > 0)
+    })?;
+    let cached = last_request["cache_read_tokens"].as_u64();
+    let input = last_request["input_tokens"].as_u64().unwrap_or_default()
+        .saturating_add(last_request["cache_write_tokens"].as_u64().unwrap_or_default())
+        .saturating_add(cached.unwrap_or_default());
+    let last_activity = ["completed_at", "finished_at", "created_at"].into_iter()
+        .filter_map(|key| last_request[key].as_str())
+        .map(rio::parse_iso_ts)
+        .fold(0.0, f64::max);
+    // INVARIANT: Turn duration says nothing about cache residency. Use idle time since the last model response.
+    let idle = (last_activity > 0.0 && last_activity <= now).then_some(now - last_activity);
+    let cache_cold = cached.map(|read| read < input.saturating_sub(read));
+    let temperature = if input >= 150_000 && (idle.is_some_and(|gap| gap >= 270.0) || cache_cold == Some(true)) {
+        ContextTemperature::Cold
+    } else if input > 200_000 && idle.is_some_and(|gap| gap < 270.0) && cache_cold == Some(false) {
+        ContextTemperature::HotLarge
     } else {
-        None
-    }
+        return None;
+    };
+    Some(ContextPressure {
+        temperature,
+        request_step: last_request["step_index"].as_i64()?,
+        checkpoint_step: checkpoint.and_then(|i| steps[i]["step_index"].as_i64()),
+    })
 }
 
 pub(crate) fn orchestrator_needs_checkpoint(payload: &Value) -> bool {
-    payload.get("modelName").and_then(Value::as_str)
-        .is_some_and(|model| model.to_ascii_lowercase().contains("orchestrator"))
+    is_orchestrator(payload)
         && payload.get("transcriptPath").or_else(|| payload.get("transcript_path"))
             .and_then(Value::as_str)
-            .is_some_and(|path| over_budget_segment(&rio::read_transcript_steps(path, 192)).is_some())
+            .and_then(|path| context_pressure(&rio::read_transcript_steps(path, 192), now_sec()))
+            .is_some_and(|pressure| pressure.temperature == ContextTemperature::Cold)
 }
 
 pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
@@ -223,16 +275,74 @@ mod tests {
     use crate::{cwg_common, gate_inbox};
 
     #[test]
-    fn test_quota_context_budget_counts_full_input_and_resets_at_checkpoint() {
-        let start = json!({"step_index":1,"type":"USER_INPUT","created_at":"2026-12-03T08:00:00Z"});
-        let request = json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-03T08:09:00Z",
-            "input_tokens":8000,"cache_read_tokens":143000});
-        assert_eq!(over_budget_segment(&[start.clone(), request.clone()]), Some(1));
-        let mut later = request;
-        later["step_index"] = json!(22);
-        assert_eq!(over_budget_segment(&[start.clone(), later.clone()]), None);
-        let checkpoint = json!({"step_index":21,"type":"CHECKPOINT","created_at":"2026-12-03T08:08:55Z"});
-        assert_eq!(over_budget_segment(&[start, checkpoint, later]), None);
+    fn test_quota_context_budget_thresholds_and_checkpoint() {
+        let ts = "2026-12-03T08:00:00Z";
+        let start = rio::parse_iso_ts(ts);
+        let mut request = json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":ts,
+            "input_tokens":74000,"cache_read_tokens":75000,"cache_write_tokens":1000});
+        assert!(context_pressure(&[request.clone()], start + 269.9).is_none());
+        assert_eq!(context_pressure(&[request.clone()], start + 270.0).unwrap().temperature,
+            ContextTemperature::Cold);
+        request["input_tokens"] = json!(73_999);
+        assert!(context_pressure(&[request.clone()], start + 270.0).is_none());
+        request["input_tokens"] = json!(74_001);
+        assert_eq!(context_pressure(&[request.clone()], start + 1.0).unwrap().temperature,
+            ContextTemperature::Cold);
+        let empty_response = json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":ts,
+            "input_tokens":0,"cache_read_tokens":0});
+        assert_eq!(context_pressure(&[request.clone(), empty_response.clone()], start + 1.0)
+            .unwrap().temperature, ContextTemperature::Cold);
+        let checkpoint = json!({"step_index":3,"type":"CHECKPOINT"});
+        assert!(context_pressure(&[request, empty_response, checkpoint], start + 271.0).is_none());
+    }
+
+    #[test]
+    fn test_quota_warm_hint_only_above_200k_and_once_until_checkpoint() {
+        let ts = "2026-12-03T08:00:00Z";
+        let now = rio::parse_iso_ts(ts) + 60.0;
+        let mut request = json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":ts,
+            "input_tokens":10000,"cache_read_tokens":190000});
+        assert!(context_pressure(&[request.clone()], now).is_none());
+        request["cache_read_tokens"] = json!(190_001);
+        let hot = context_pressure(&[request.clone()], now).unwrap();
+        assert_eq!(hot.temperature, ContextTemperature::HotLarge);
+        let (_, key, step) = hot.notice(&json!({})).unwrap();
+        let mut state = json!({});
+        state[key] = json!(step);
+        assert!(hot.notice(&state).is_none());
+        request["step_index"] = json!(40);
+        assert!(context_pressure(&[request.clone()], now).unwrap().notice(&state).is_none());
+        let checkpoint = json!({"step_index":39,"type":"CHECKPOINT"});
+        assert!(context_pressure(&[checkpoint, request], now).unwrap().notice(&state).is_some());
+    }
+
+    #[test]
+    fn test_pending_worker_receives_a_pre_invocation_kill_directive() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("cwg-eviction-pre-inv-{}", std::process::id()));
+        let previous = std::env::var_os("CARBON_STACK_HOME");
+        std::env::set_var("CARBON_STACK_HOME", &home);
+        let conversation = home.join("brain/eviction-coordinator");
+        let tp = conversation.join(".system_generated/logs/transcript.jsonl");
+        let roster = conversation.join(".system_generated/swarm/members.json");
+        let pending = conversation.join("scratch/swarm-pending-kill.json");
+        for path in [&tp, &roster, &pending] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&tp, "{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"Continue work\"}\n").unwrap();
+        fs::write(roster, r#"{"old":{"conversation_id":"old-cid","phase":"RUNNING","wake_mode":"mentions"}}"#).unwrap();
+        fs::write(pending, r#"{"old":{"conversation_id":"old-cid","handoff":"old-handoff.json"}}"#).unwrap();
+        let payload = json!({"conversationId":"eviction-coordinator", "transcriptPath":tp});
+        let first = evaluate_pre_invocation(&payload);
+        let second = evaluate_pre_invocation(&payload);
+        match previous {
+            Some(path) => std::env::set_var("CARBON_STACK_HOME", path),
+            None => std::env::remove_var("CARBON_STACK_HOME"),
+        }
+        fs::remove_dir_all(&home).unwrap();
+        let note = first.unwrap_or_default();
+        assert!(note.contains("swarm kill old") && note.contains("old-handoff.json") && note.contains("Hydrogen"));
+        assert!(second.is_none());
     }
 
     #[test]
