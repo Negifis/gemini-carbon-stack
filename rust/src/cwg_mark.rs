@@ -44,6 +44,10 @@ const NON_GIT_SKIP_DIRS: &[&str] = &[
     ".ruff_cache",
     ".venv",
     "venv",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+    ".playwright",
 ];
 
 const PS_BOOL_SWITCHES: &[&str] = &[
@@ -145,6 +149,7 @@ const CHIP_MUT_TAIL: &str = r"[^\r\n;|&]*--merge\b";
 fn cache_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // INVARIANT: Playwright output dirs (`test-results`, `playwright-report`, `blob-report`, `.playwright`) are intentionally omitted here and filtered untracked-only (`??`) via `cwg_common::is_untracked_test_output_path` so tracked/committed files under those directories stay gated.
         Regex::new(
             r"(?i)(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.coverage|node_modules/\.cache|\.swarm)(/|$)|\.(?:pyc|tokenade-original)$",
         )
@@ -265,7 +270,7 @@ fn validation_non_runner_re() -> &'static Regex {
             r"(?:test[-_][A-Za-z0-9_.-]*|[A-Za-z0-9_][A-Za-z0-9_.-]*[-_.]tests?|[A-Za-z0-9_][A-Za-z0-9_.-]*\.spec)\.(?:c?js|mjs)",
         );
         let pat = format!(
-            r#"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?(?:{ruff}\s+check\b|{py}\s+(?:-(?:X\s+utf8|[uBEsSO])\s+)*(?:-m\s+(?:pytest|unittest|py_compile|compileall|mypy|ruff|flake8)\b|{inst}\s+(?:[^\r\n|;&]*\s)?(?:--diagnose|--dry-run)(?:\z|[\s|;&])|{mcp}\s+--semgrep-scan\b)|{cs}\s+install\s+(?:[^\r\n|;&]*\s)?(?:--diagnose|--dry-run)(?:\z|[\s|;&])|(?:uvx(?:\.exe)?\s+(?:--offline\s+)?--from\s+semgrep\s+)?semgrep(?:\.exe)?\s+(?:--legacy\s+)?scan\b|{node}\s+(?:(?:--no-warnings|--experimental-[A-Za-z0-9_-]+)\s+)*(?:(?:--test|--check)(?:\z|[\s|;&])|{node_test_arg})|deno(?:\.exe)?\s+(?:test|check|lint)(?:\z|[\s|;&])|(?:flutter|dart)(?:\.bat|\.exe)?\s+(?:test|analyze)\b|cargo(?:\.exe)?\s+(?:\+[A-Za-z0-9._-]+\s+)?(?:test|check|clippy)\b|go(?:\.exe)?\s+(?:test|vet)\b|dotnet(?:\.exe)?\s+(?:test|build)\b|{agy}\s+plugin\s+validate\b)"#,
+            r#"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?(?:{ruff}\s+check\b|{py}\s+(?:-(?:X\s+utf8|[uBEsSO])\s+)*(?:-m\s+(?:pytest|unittest|py_compile|compileall|mypy|ruff|flake8)\b|{inst}\s+(?:[^\r\n|;&]*\s)?(?:--diagnose|--dry-run)(?:\z|[\s|;&])|{mcp}\s+--semgrep-scan\b)|{cs}\s+install\s+(?:[^\r\n|;&]*\s)?(?:--diagnose|--dry-run)(?:\z|[\s|;&])|(?:uvx(?:\.exe)?\s+(?:--offline\s+)?--from\s+semgrep\s+)?semgrep(?:\.exe)?\s+(?:--legacy\s+)?scan\b|{node}\s+(?:(?:--no-warnings|--(?:no-)?experimental-[A-Za-z0-9_-]+)\s+)*(?:(?:--test|--check)(?:\z|[\s|;&])|{node_test_arg})|deno(?:\.exe)?\s+(?:test|check|lint)(?:\z|[\s|;&])|(?:flutter|dart)(?:\.bat|\.exe)?\s+(?:test|analyze)\b|cargo(?:\.exe)?\s+(?:\+[A-Za-z0-9._-]+\s+)?(?:test|check|clippy)\b|go(?:\.exe)?\s+(?:test|vet)\b|dotnet(?:\.exe)?\s+(?:test|build)\b|{agy}\s+plugin\s+validate\b)"#,
             ruff = ruff,
             py = py,
             inst = install,
@@ -292,7 +297,7 @@ fn extended_gate_validation_re() -> &'static Regex {
             nv = node_verbs,
         ));
         let pat = format!(
-            r#"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?{node}\s+(?:(?:--no-warnings|--experimental-[A-Za-z0-9_-]+)\s+)*{node_val_arg}"#,
+            r#"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?{node}\s+(?:(?:--no-warnings|--(?:no-)?experimental-[A-Za-z0-9_-]+)\s+)*{node_val_arg}"#,
             node = node,
             node_val_arg = node_val_arg,
         );
@@ -670,10 +675,47 @@ fn benign_ps_env_assign_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\A\s*\$(?:env:(?P<env>[A-Za-z_][A-Za-z0-9_]*)|(?P<pref>ErrorActionPreference|ProgressPreference|WarningPreference|VerbosePreference|InformationPreference|PSNativeCommandUseErrorActionPreference))\s*=\s*(?:'(?:''|[^'])*'|"(?:""|[^"$`\r\n])*"|\$true|\$false|\$null|[A-Za-z0-9_./:\\;-]+)\s*\z"#,
+            r#"(?i)\A\s*\$(?:env:(?P<env>[A-Za-z_][A-Za-z0-9_]*)|(?P<pref>ErrorActionPreference|ProgressPreference|WarningPreference|VerbosePreference|InformationPreference|PSNativeCommandUseErrorActionPreference))\s*=\s*(?P<val>'(?:''|[^'])*'|"(?:""|[^"$`\r\n])*"|\$true|\$false|\$null|[A-Za-z0-9_./:\\;-]+)\s*\z"#,
         )
         .expect("benign_ps_env_assign_re")
     })
+}
+
+fn is_bounded_uint_flag(tok: &str, prefix: &str, range: std::ops::RangeInclusive<u32>) -> bool {
+    tok.strip_prefix(prefix).is_some_and(|raw| {
+        raw.bytes().all(|b| b.is_ascii_digit())
+            && raw.parse::<u32>().is_ok_and(|n| range.contains(&n))
+    })
+}
+
+fn is_safe_node_option_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--no-experimental-webstorage"
+            | "--experimental-vm-modules"
+            | "--no-warnings"
+            | "--no-deprecation"
+    ) || is_bounded_uint_flag(tok, "--max-old-space-size=", 128..=131_072)
+        || is_bounded_uint_flag(tok, "--max-semi-space-size=", 1..=4096)
+}
+
+fn is_safe_node_options_val(raw_rhs: &str) -> bool {
+    // SAFETY: Allow only strictly non-code-executing, non-hook `NODE_OPTIONS` tokens (needed for Vitest under Node 26 `--no-experimental-webstorage`); block `-r`/`--require`/`--import`/`--loader`/`--eval`/`--inspect`/`--env-file` and all unknown flags.
+    let trimmed = raw_rhs.trim();
+    if trimmed.eq_ignore_ascii_case("$null") {
+        return true;
+    }
+    let unq = if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("''", "'")
+    } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+    } else {
+        trimmed.to_string()
+    };
+    if unq.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
+        return false;
+    }
+    unq.split_ascii_whitespace().all(is_safe_node_option_token)
 }
 
 fn is_benign_ps_env_assign(seg: &str) -> bool {
@@ -688,6 +730,11 @@ fn is_benign_ps_env_assign(seg: &str) -> bool {
         return false;
     };
     let up = env_m.as_str().to_ascii_uppercase();
+    if up == "NODE_OPTIONS" {
+        return caps
+            .name("val")
+            .is_some_and(|m| is_safe_node_options_val(m.as_str()));
+    }
     !matches!(
         up.as_str(),
         "PATH"
@@ -698,7 +745,6 @@ fn is_benign_ps_env_assign(seg: &str) -> bool {
             | "LD_LIBRARY_PATH"
             | "DYLD_INSERT_LIBRARIES"
             | "DYLD_LIBRARY_PATH"
-            | "NODE_OPTIONS"
             | "PYTHONSTARTUP"
             | "PYTHONPATH"
             | "PYTHONHOME"
@@ -829,6 +875,40 @@ fn match_js_validation_runner(tokens: &[String], i: usize) -> Option<(&'static s
     }
 }
 
+const NPM_VALUE_FLAGS: &[&str] = &["--prefix", "-w", "--workspace"];
+const NPM_VALUE_FLAGS_EQ: &[&str] = &["--prefix=", "-w=", "--workspace="];
+
+fn runner_has_explicit_target_flag(runner: &str, args: &[String]) -> bool {
+    let (exact, eq): (&[&str], &[&str]) = match runner {
+        "playwright" | "jest" | "eslint" => (&["-c", "--config"], &["--config="]),
+        "vitest" => (&["-c", "--config", "--root"], &["--config=", "--root="]),
+        "tsc" => (&["-p", "--project"], &["--project="]),
+        _ => return false,
+    };
+    let mut j = 0usize;
+    let mut saw_valid = false;
+    while j < args.len() {
+        if args[j] == "--" {
+            break;
+        }
+        match consume_flag_value(args, &mut j, exact, eq) {
+            FlagScan::Consumed => saw_valid = true,
+            FlagScan::Malformed => return false,
+            FlagScan::NotValueFlag => j += 1,
+        }
+    }
+    saw_valid
+}
+
+fn prefix_lacks_explicit_target(
+    counts: &NpmFlagCounts,
+    runner: &str,
+    args: &[String],
+) -> bool {
+    // INVARIANT (R1 #1): `--prefix <dir>` without `-w`/`--workspace` requires an explicit config/project/root target flag before `--` on `npx` and `npm exec`.
+    counts.prefix > 0 && counts.ws == 0 && !runner_has_explicit_target_flag(runner, args)
+}
+
 fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static str, usize)> {
     // INVARIANT: Single unified parser for `npx`/`bunx` validation admission AND runner-specific argument filtering so the admitted runner name (rejecting `@version`, unknown pre-flags, or empty workspaces) can never diverge from the non-executing flag filter.
     let head = tokens.first()?.to_ascii_lowercase();
@@ -838,30 +918,24 @@ fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static st
     }
     let allow_npx_flags = !is_bunx;
     let mut i = 1usize;
-    let mut ws_count = 0usize;
+    let mut counts = NpmFlagCounts::default();
     while i < tokens.len() {
-        let t = tokens[i].to_ascii_lowercase();
+        let raw = tokens[i].as_str();
+        let t = raw.to_ascii_lowercase();
         if allow_npx_flags && matches!(t.as_str(), "--no" | "--no-install") {
             i += 1;
             continue;
         }
-        if allow_npx_flags && (t == "-w" || t == "--workspace") {
-            let ws = tokens.get(i + 1)?;
-            if !is_flag_value(ws) || ws_count >= 1 {
-                return None;
-            }
-            ws_count += 1;
-            i += 2;
-            continue;
-        }
         if allow_npx_flags {
-            if let Some(ws) = t.strip_prefix("-w=").or_else(|| t.strip_prefix("--workspace=")) {
-                if !is_flag_value(ws) || ws_count >= 1 {
-                    return None;
+            match consume_flag_value(tokens, &mut i, NPM_VALUE_FLAGS, NPM_VALUE_FLAGS_EQ) {
+                FlagScan::Consumed => {
+                    if !count_npm_flag_within_limit(raw, &mut counts) {
+                        return None;
+                    }
+                    continue;
                 }
-                ws_count += 1;
-                i += 1;
-                continue;
+                FlagScan::Malformed => return None,
+                FlagScan::NotValueFlag => {}
             }
         }
         if t == "--" {
@@ -873,7 +947,11 @@ fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static st
         }
         break;
     }
-    match_js_validation_runner(tokens, i)
+    let (runner, arg_start) = match_js_validation_runner(tokens, i)?;
+    if prefix_lacks_explicit_target(&counts, runner, &tokens[arg_start..]) {
+        return None;
+    }
+    Some((runner, arg_start))
 }
 
 fn pkg_script_name_re() -> &'static Regex {
@@ -986,9 +1064,7 @@ struct NpmFlagCounts {
 type FlagSpecs = (&'static [&'static str], &'static [&'static str], &'static [&'static str]);
 
 fn pkg_mgr_flag_specs(mgr: PkgMgr, npm_mode: NpmFlagMode) -> FlagSpecs {
-    // SAFETY: `npm --prefix <dir> exec` only switches child CWD when paired with a single workspace selector (`-w`/`--workspace`), enforced via `NpmFlagCounts` in `parse_js_exec_validation_runner`.
-    const NPM_VALUE_FLAGS: &[&str] = &["--prefix", "-w", "--workspace"];
-    const NPM_VALUE_FLAGS_EQ: &[&str] = &["--prefix=", "-w=", "--workspace="];
+    // SAFETY: `npm --prefix <dir> exec` requires either a single `-w`/`--workspace` selector OR an explicit runner target flag (`-c`/`--config`/`-p`/`--project`/`--root`), enforced via `prefix_lacks_explicit_target`.
     match mgr {
         PkgMgr::Npm => match npm_mode {
             NpmFlagMode::Exec => (
@@ -1154,7 +1230,7 @@ fn parse_js_exec_validation_runner(tokens: &[String]) -> Option<(&'static str, u
     if needs_npm_trailing_check && !npm_trailing_flags_safe(tokens, arg_start, specs, &mut counts) {
         return None;
     }
-    if matches!(mgr, PkgMgr::Npm) && counts.prefix > 0 && counts.ws == 0 {
+    if matches!(mgr, PkgMgr::Npm) && prefix_lacks_explicit_target(&counts, runner, &tokens[arg_start..]) {
         return None;
     }
     Some((runner, arg_start))
@@ -2744,9 +2820,10 @@ fn shell_scan_surfaces(
     )
 }
 
+const DYNAMIC_CLAUSE_CHARS: [char; 5] = ['(', ')', '{', '}', '`'];
+
 fn is_unverified_mutating_pkg_clause(cl: &str, strip: fn(&str) -> String) -> bool {
     // SAFETY: Exempt only static verified validation clauses from `mutating_pkg_re` (e.g. `--no-install` or `install.test.ts`); clauses containing dynamic shell syntax are never exempt.
-    const DYNAMIC_CLAUSE_CHARS: [char; 5] = ['(', ')', '{', '}', '`'];
     let cl_surf = strip(cl);
     mutating_pkg_re().is_match(&cl_surf)
         && (cl_surf.contains(DYNAMIC_CLAUSE_CHARS) || !is_validation_segment(cl))
@@ -2795,8 +2872,144 @@ fn has_non_cmdlet_mutation(
         .any(|cl| is_install_py_mut(cl) || is_mutating_stack_seg(cl) || is_mutating_phpcs_clause(cl))
 }
 
+/// Skips leading `-R`/`--repo` flags; returns `false` only when malformed.
+fn skip_forge_repo_flags_ok(tokens: &[String], i: &mut usize) -> bool {
+    while *i < tokens.len() {
+        match consume_flag_value(tokens, i, &["-R", "--repo"], &["--repo="]) {
+            FlagScan::Consumed => continue,
+            FlagScan::Malformed => return false,
+            FlagScan::NotValueFlag => break,
+        }
+    }
+    true
+}
+
+fn forge_subcommand_allowed(is_glab: bool, group: &str, sub: &str) -> bool {
+    if is_glab {
+        matches!(
+            (group, sub),
+            ("auth", "status")
+                | ("ci", "get" | "list" | "ls" | "status" | "trace" | "lint")
+                | ("mr", "view" | "list" | "ls" | "diff" | "issues" | "approvers")
+                | ("issue", "view" | "list" | "ls")
+                | ("repo", "view" | "list" | "ls" | "search" | "contributors")
+                | ("release", "view" | "list" | "ls")
+                | ("label", "list" | "ls")
+        )
+    } else {
+        matches!(
+            (group, sub),
+            ("auth", "status")
+                | ("pr", "view" | "list" | "status" | "checks" | "diff")
+                | ("issue", "view" | "list" | "status")
+                | ("run", "view" | "list" | "watch")
+                | ("workflow", "view" | "list")
+                | ("repo", "view" | "list")
+                | ("release", "view" | "list")
+        )
+    }
+}
+
+fn is_glab_output_format(s: &str) -> bool {
+    s.eq_ignore_ascii_case("json") || s.eq_ignore_ascii_case("text")
+}
+
+fn forge_tail_flags_safe(tokens: &[String], mut k: usize, is_glab: bool) -> bool {
+    while k < tokens.len() {
+        let low = tokens[k].to_ascii_lowercase();
+        if low.starts_with("-o") {
+            return false;
+        }
+        if low == "--output" {
+            let Some(fmt) = tokens.get(k + 1) else {
+                return false;
+            };
+            if !is_glab || !is_glab_output_format(fmt) {
+                return false;
+            }
+            k += 2;
+            continue;
+        }
+        if let Some(fmt) = low.strip_prefix("--output=") {
+            if !is_glab || !is_glab_output_format(fmt) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+fn is_read_only_forge_cli(seg: &str) -> bool {
+    // SAFETY: Strict allowlist for read-only `glab` and `gh` CLI queries so concurrent edits in shared repos are never attributed to remote API reads; excludes mutating subcommands, `api`, `ci view`, artifact downloads, and file-writing output flags.
+    let Some((bin_base, tokens)) =
+        tokenize_standalone_ps_cmd(seg, Some(&["glab", "glab.exe", "gh", "gh.exe"]))
+    else {
+        return false;
+    };
+    let is_glab = matches!(bin_base.as_str(), "glab" | "glab.exe");
+    let mut i = 1usize;
+    if !skip_forge_repo_flags_ok(&tokens, &mut i) {
+        return false;
+    }
+    let Some(t1_raw) = tokens.get(i) else {
+        return false;
+    };
+    let t1 = t1_raw.to_ascii_lowercase();
+    let tail_start = if matches!(
+        t1.as_str(),
+        "version" | "--version" | "-v" | "help" | "--help" | "-h"
+    ) || (!is_glab && t1 == "status")
+    {
+        i + 1
+    } else {
+        let mut sub_i = i + 1;
+        if !skip_forge_repo_flags_ok(&tokens, &mut sub_i) {
+            return false;
+        }
+        let Some(sub_raw) = tokens.get(sub_i) else {
+            return false;
+        };
+        let sub = sub_raw.to_ascii_lowercase();
+        if !forge_subcommand_allowed(is_glab, t1.as_str(), sub.as_str()) {
+            return false;
+        }
+        sub_i + 1
+    };
+    forge_tail_flags_safe(&tokens, tail_start, is_glab)
+}
+
+fn is_read_only_segment(seg: &str) -> bool {
+    read_only_cmd_re().is_match(seg) || is_read_only_forge_cli(seg)
+}
+
 fn has_output_flag(seg: &str, seg_unq: &str) -> bool {
-    !is_validation_segment(seg) && output_flag_re().is_match(seg_unq)
+    !is_validation_segment(seg)
+        && output_flag_re().is_match(seg_unq)
+        && !is_read_only_forge_cli(seg)
+}
+
+fn is_unverified_mutating_cmdlet_clause(cl: &str) -> bool {
+    // SAFETY: Exempt only static verified read-only forge CLI clauses (e.g. `glab ci get`, where `ci` is a `glab` subcommand rather than PowerShell's `Copy-Item` alias); clauses with dynamic shell syntax or subexpressions are never exempt.
+    let cl_surf = strip_quoted(cl);
+    mutating_cmdlet_re().is_match(&cl_surf)
+        && (cl_surf.contains(DYNAMIC_CLAUSE_CHARS) || !is_read_only_forge_cli(cl))
+}
+
+fn has_unverified_mutating_cmdlet(
+    core: &str,
+    scan_surface: &str,
+    subexprs: &[String],
+) -> bool {
+    mutating_cmdlet_re().is_match(scan_surface)
+        && (split_ps_clauses(core)
+            .iter()
+            .any(|cl| is_unverified_mutating_cmdlet_clause(cl))
+            || subexprs.iter().any(|sub| {
+                split_ps_clauses(sub)
+                    .iter()
+                    .any(|cl| mutating_cmdlet_re().is_match(&strip_single_quoted(cl)))
+            }))
 }
 
 fn has_mutating_shell_pattern(
@@ -2812,7 +3025,7 @@ fn has_mutating_shell_pattern(
     let (unquoted_surface, scan_surface, no_single_surface) =
         shell_scan_surfaces(no_single, unquoted, subexprs);
     if has_non_null_file_redirect(&unquoted_surface)
-        || mutating_cmdlet_re().is_match(&scan_surface)
+        || has_unverified_mutating_cmdlet(core, &scan_surface, subexprs)
         || has_non_cmdlet_mutation(
             core,
             &unquoted_surface,
@@ -2908,7 +3121,7 @@ fn classify_non_mutating_segments(
             }
             continue;
         }
-        if read_only_cmd_re().is_match(seg)
+        if is_read_only_segment(seg)
             || ((op.is_empty() || op == ";" || op == "&&") && is_benign_ps_env_assign(seg))
         {
             continue;
@@ -3299,7 +3512,9 @@ fn parse_porcelain_v1_z_entries(status_bytes: &[u8]) -> Vec<(String, String)> {
             && i < records.len() {
                 i += 1;
             }
-        if cache_path_re().is_match(&rel.replace('\\', "/")) {
+        if (xy == "??" && cwg_common::is_untracked_test_output_path(&rel))
+            || cache_path_re().is_match(&rel.replace('\\', "/"))
+        {
             continue;
         }
         out.push((xy, rel));
@@ -5453,7 +5668,7 @@ pub fn is_ephemeral_only_shell_mutation(
             return false;
         }
 
-        if read_only_cmd_re().is_match(&seg) {
+        if is_read_only_segment(&seg) {
             continue;
         }
 
@@ -9261,5 +9476,336 @@ mod tests {
                 mut_py
             );
         }
+    }
+
+    #[test]
+    fn test_anom_9f11e743_read_only_forge_cli_and_concurrent_edit() {
+        for ro in [
+            "$null | glab ci get -R charon/charon --pipeline-id 7204 --with-job-details",
+            "$null | glab ci trace 12345 -R charon/charon",
+            "$null | glab ci list -R charon/charon --per-page 5",
+            "$null | glab ci status -b wa-tg-tun -R charon/charon",
+            "$null | glab ci get -R charon/charon --output json",
+            "$null | glab ci get -R charon/charon --output=text",
+            "$null | glab ci -R charon/charon get -p 7204",
+            "$null | glab -R charon/charon ci get -p 7204",
+            "$null | glab mr view 1591 -R charon/charon",
+            "$null | glab mr list --state opened -R charon/charon",
+            "$null | glab auth status",
+            "$null | glab ci get -p 7204 | Select-Object -First 20",
+            r#"& "C:\Users\in\AppData\Local\Programs\glab\glab.exe" ci get -p 7204"#,
+            "$null | gh pr view 42",
+            "$null | gh run view 99 --log-failed",
+            "$null | gh auth status",
+            "$null | gh status",
+        ] {
+            assert_eq!(
+                classify_shell_command(ro),
+                "READ_ONLY",
+                "forge query must be READ_ONLY: {}",
+                ro
+            );
+        }
+
+        struct StackHomeGuard {
+            base: PathBuf,
+            prev_home: Option<std::ffi::OsString>,
+        }
+        impl Drop for StackHomeGuard {
+            fn drop(&mut self) {
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("CARBON_STACK_HOME", v),
+                    None => std::env::remove_var("CARBON_STACK_HOME"),
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        for (bad, expected) in [
+            ("glab mr merge 1591", "UNCERTAIN"),
+            ("glab mr create --title x", "UNCERTAIN"),
+            ("glab mr checkout 1591", "UNCERTAIN"),
+            ("glab ci run", "MUTATING"),
+            ("glab ci retry 123", "MUTATING"),
+            ("glab ci cancel 123", "MUTATING"),
+            ("glab ci artifact main build", "MUTATING"),
+            ("glab ci view", "MUTATING"),
+            ("glab issue close 1", "UNCERTAIN"),
+            ("glab repo clone a/b", "UNCERTAIN"),
+            ("glab release download v1", "UNCERTAIN"),
+            ("glab api projects/1", "UNCERTAIN"),
+            ("glab auth login", "UNCERTAIN"),
+            ("gh pr merge 1", "UNCERTAIN"),
+            ("gh run download 1", "UNCERTAIN"),
+            ("glab ci get --output evil.json", "MUTATING"),
+            ("glab ci get -o evil.json", "MUTATING"),
+            ("glab ci get -ofile", "MUTATING"),
+            ("glab ci get --output json --output evil.json", "MUTATING"),
+            ("glab ci get -- --output evil.json", "MUTATING"),
+            ("glab ci get -p 7204 > out.txt", "MUTATING"),
+            ("glab ci get -p 7204; Copy-Item a b", "MUTATING"),
+            ("glab ci get -p 7204 & Copy-Item a b", "MUTATING"),
+            ("glab ci get -p $(Copy-Item a b)", "MUTATING"),
+            ("glab ci -r charon/charon get -p 7204", "MUTATING"),
+            (r#"glab ci get -p "$env:ID""#, "MUTATING"),
+            (r#"glab mr view "$env:ID""#, "UNCERTAIN"),
+            ("gh pr view --output json", "MUTATING"),
+        ] {
+            assert_eq!(
+                classify_shell_command(bad),
+                expected,
+                "mutating/non-allowlisted forge command must stay {}: {}",
+                expected,
+                bad
+            );
+        }
+
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "cwg-anom-9f11e743-{}-{}",
+            std::process::id(),
+            (now_sec() * 1000.0) as u64
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let shome = base.join("stack_home");
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("backend/src/ai")).unwrap();
+        let _home_guard = StackHomeGuard {
+            base: base.clone(),
+            prev_home: std::env::var_os("CARBON_STACK_HOME"),
+        };
+        std::env::set_var("CARBON_STACK_HOME", &shome);
+
+        let run_g = |args: &[&str]| {
+            let (rc, out, err) = rio::run_git(&repo.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} failed: {} {}", args, out, err);
+        };
+        run_g(&["init", "-b", "main"]);
+        run_g(&["config", "user.email", "t@example.com"]);
+        run_g(&["config", "user.name", "Tester"]);
+        let target = repo.join("backend/src/ai/AIProviderRegistry.ts");
+        fs::write(&target, "export const v = 1;\n").unwrap();
+        run_g(&["add", "backend/src/ai/AIProviderRegistry.ts"]);
+        run_g(&["commit", "-m", "init"]);
+
+        let sess = "sess-anom-9f11e743-ro";
+        let repo_s = repo.to_string_lossy().into_owned();
+        let cmd = "$null | glab ci get -R charon/charon --pipeline-id 7204 --with-job-details";
+        let pre = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "workspacePaths": [repo_s],
+            "toolCall": {"id": "call-glab-1", "name": "run_command", "args": {"CommandLine": cmd}}
+        });
+        record_pre_tool_use(&pre);
+        // Simulate concurrent edit by another process during the remote API call.
+        fs::write(&target, "export const v = 2;\n").unwrap();
+        let post = json!({
+            "conversationId": sess,
+            "cwd": repo_s,
+            "workspacePaths": [repo_s],
+            "toolCall": {"id": "call-glab-1", "name": "run_command", "args": {"CommandLine": cmd}},
+            "result": "Command exited with code 0.\n\nCommand output:\nsuccess"
+        });
+        record_post_tool_use(&post).unwrap();
+        assert!(
+            cwg_common::read_marker_with_pending(sess).is_none(),
+            "read-only `glab ci get` must not open a PERSISTENT candidate on concurrent repo edits"
+        );
+    }
+
+    #[test]
+    fn test_anom_ec21c2e9_node_options_npx_prefix_and_test_results() {
+        for safe in [
+            r#"$env:NODE_OPTIONS="--no-experimental-webstorage"; npm test -w messenger"#,
+            "$env:NODE_OPTIONS='--no-experimental-webstorage'; npm test -w panel",
+            "$env:NODE_OPTIONS=--no-experimental-webstorage; npm test -w messenger -- src/foo.test.tsx",
+            r#"$env:NODE_OPTIONS="--max-old-space-size=4096 --no-experimental-webstorage"; npm test"#,
+            r#"$env:NODE_OPTIONS="--experimental-vm-modules --no-warnings"; npm test"#,
+            "$env:NODE_OPTIONS=$null; npm test",
+            r#"$env:NODE_OPTIONS=""; npm test"#,
+            "node --no-experimental-webstorage --test",
+            "npx --prefix messenger playwright test -c messenger/playwright.config.ts messenger/e2e/ai-panel-composer.spec.ts",
+            "npx --prefix panel playwright test -c panel/playwright.config.ts --project=desktop --project=mobile panel/e2e/workspace-shell.spec.ts",
+            r#"npx --prefix "C:\wt\app" -w backend jest src/a.test.ts"#,
+            "npx --prefix messenger vitest run --root messenger",
+            "npx --prefix=messenger tsc -p messenger/tsconfig.json --noEmit",
+            "npm --prefix messenger exec -- playwright test -c messenger/playwright.config.ts",
+        ] {
+            let core = rio::unwrap_tokenade_command(safe);
+            assert_eq!(
+                classify_shell_command(&core),
+                "VALIDATION",
+                "expected VALIDATION for: {}",
+                safe
+            );
+            assert_eq!(
+                classify_gate_check_with_val(&core, None),
+                ("VALIDATION", true),
+                "expected gate check (VALIDATION, true) for: {}",
+                safe
+            );
+        }
+
+        for unsafe_or_ambiguous in [
+            r#"$env:NODE_OPTIONS="--require ./evil.js"; npm test"#,
+            "$env:NODE_OPTIONS='-r ./evil.js'; npm test",
+            r#"$env:NODE_OPTIONS="--import ./evil.mjs"; npm test"#,
+            r#"$env:NODE_OPTIONS="--loader ./evil.mjs"; npm test"#,
+            r#"$env:NODE_OPTIONS="--no-experimental-webstorage --require=./evil.js"; npm test"#,
+            r#"$env:NODE_OPTIONS="--eval=process.exit(0)"; npm test"#,
+            r#"$env:NODE_OPTIONS="--inspect=0.0.0.0:9229"; npm test"#,
+            r#"$env:NODE_OPTIONS="--env-file=.env"; npm test"#,
+            r#"$env:NODE_OPTIONS="--test-name-pattern=^$"; npm test"#,
+            r#"$env:NODE_OPTIONS="--max-old-space-size=0"; npm test"#,
+            r#"$env:NODE_OPTIONS="--max-old-space-size=9999999"; npm test"#,
+            "$env:NODE_OPTIONS=$true; npm test",
+            r#"$env:NODE_OPTIONS="--no-experimental-webstorage"; npm test -- --listTests"#,
+            "npx --prefix messenger playwright test",
+            "npx --prefix messenger tsc --noEmit",
+            "npx --prefix messenger playwright test -- -c messenger/playwright.config.ts",
+            "npx --prefix messenger playwright test -c messenger/playwright.config.ts --list",
+            "npx --prefix a --prefix b playwright test -c messenger/playwright.config.ts",
+            r#"npx --prefix "" playwright test -c cfg"#,
+            "npx --prefix messenger playwright test -c",
+        ] {
+            assert_eq!(
+                classify_shell_command(unsafe_or_ambiguous),
+                "UNCERTAIN",
+                "unsafe NODE_OPTIONS or ambiguous npx --prefix must stay UNCERTAIN: {}",
+                unsafe_or_ambiguous
+            );
+            let (pol, _) = classify_gate_check_with_val(unsafe_or_ambiguous, None);
+            assert_ne!(
+                pol, "VALIDATION",
+                "must never reach VALIDATION: {}",
+                unsafe_or_ambiguous
+            );
+        }
+
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "cwg-anom-ec21c2e9-snap-{}-{}",
+            std::process::id(),
+            (now_sec() * 1000.0) as u64
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("test-results")).unwrap();
+
+        let run_g = |args: &[&str]| {
+            let (rc, out, err) = rio::run_git(&repo.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} failed: {} {}", args, out, err);
+        };
+        run_g(&["init", "-b", "main"]);
+        run_g(&["config", "user.email", "t@example.com"]);
+        run_g(&["config", "user.name", "Tester"]);
+        run_g(&["config", "core.quotePath", "true"]);
+        let golden = repo.join("test-results/golden.json");
+        let tracked_report = repo.join("playwright-report/index.html");
+        fs::create_dir_all(tracked_report.parent().unwrap()).unwrap();
+        fs::write(&golden, "{\"v\":1}\n").unwrap();
+        fs::write(&tracked_report, "<html>v1</html>\n").unwrap();
+        run_g(&["add", "test-results/golden.json", "playwright-report/index.html"]);
+        run_g(&["commit", "-m", "init tracked golden and report"]);
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        let snap0 = take_git_snapshot(&repo_s, "", &[], None);
+
+        // Untracked Playwright artifacts (including non-ASCII path under `core.quotePath=true`) MUST produce 0 changed paths.
+        let last_run = repo.join("messenger/test-results/.last-run.json");
+        let err_ctx = repo.join("messenger/test-results/smoke/error-context.md");
+        let report = repo.join("messenger/playwright-report/index.html");
+        let non_ascii_shot = repo.join("test-results/доставка.png");
+        fs::create_dir_all(err_ctx.parent().unwrap()).unwrap();
+        fs::create_dir_all(report.parent().unwrap()).unwrap();
+        fs::write(&last_run, "{\"status\":\"passed\"}\n").unwrap();
+        fs::write(&err_ctx, "# context\n").unwrap();
+        fs::write(&report, "<html></html>\n").unwrap();
+        fs::write(&non_ascii_shot, b"PNG").unwrap();
+
+        let snap1 = take_git_snapshot(&repo_s, "", &[], None);
+        let (chg_create, unm_create) =
+            diff_git_snapshots_for_cmd(Some(&snap0), Some(&snap1), "npx --prefix messenger playwright test -c messenger/playwright.config.ts");
+        assert!(!unm_create);
+        assert!(
+            chg_create.is_empty(),
+            "untracked Playwright outputs must not open/bump marker: {:?}",
+            chg_create
+        );
+
+        let metrics = cwg_common::compute_diff_metrics(&json!({}), &repo_s, None);
+        assert_eq!(
+            metrics.get("files_count").and_then(Value::as_i64).unwrap_or(-1),
+            0,
+            "compute_diff_metrics must ignore untracked test-results/playwright-report (including non-ASCII under quotePath): {:?}",
+            metrics
+        );
+
+        // Deleting untracked `messenger/test-results` via Remove-Item MUST also produce 0 changed paths.
+        fs::remove_dir_all(repo.join("messenger/test-results")).unwrap();
+        let snap2 = take_git_snapshot(&repo_s, "", &[], None);
+        let (chg_del, unm_del) = diff_git_snapshots_for_cmd(
+            Some(&snap1),
+            Some(&snap2),
+            "Remove-Item -Recurse -Force messenger/test-results",
+        );
+        assert!(!unm_del);
+        assert!(
+            chg_del.is_empty(),
+            "removing untracked test-results must not count as durable change: {:?}",
+            chg_del
+        );
+
+        // Editing/staging TRACKED files inside `test-results/` and `playwright-report/` MUST still be attributed!
+        fs::write(&golden, "{\"v\":2}\n").unwrap();
+        fs::write(&tracked_report, "<html>v2</html>\n").unwrap();
+        let staged = repo.join("test-results/staged.ts");
+        fs::write(&staged, "export const x = 1;\n").unwrap();
+        run_g(&["add", "test-results/staged.ts"]);
+        let snap3 = take_git_snapshot(&repo_s, "", &[], None);
+        let (chg_tracked, _) = diff_git_snapshots_for_cmd(Some(&snap2), Some(&snap3), "echo edit");
+        assert!(
+            chg_tracked.iter().any(|p| p.ends_with("/test-results/golden.json"))
+                && chg_tracked.iter().any(|p| p.ends_with("/test-results/staged.ts"))
+                && chg_tracked.iter().any(|p| p.ends_with("/playwright-report/index.html")),
+            "tracked/staged files inside test-results/ and playwright-report/ must remain gated: {:?}",
+            chg_tracked
+        );
+        let metrics_tracked = cwg_common::compute_diff_metrics(&json!({}), &repo_s, None);
+        assert_eq!(
+            metrics_tracked
+                .get("files_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
+            3,
+            "compute_diff_metrics must still count tracked changes inside test-results/ and playwright-report/: {:?}",
+            metrics_tracked
+        );
+
+        // Committing a tracked `playwright-report/` change across snapshots must remain visible in `diff-tree`.
+        run_g(&["add", "test-results/golden.json", "playwright-report/index.html"]);
+        run_g(&["commit", "-m", "checkpoint tracked"]);
+        let snap_pre_commit = take_git_snapshot(&repo_s, "", &[], None);
+        fs::write(&tracked_report, "<html>v3</html>\n").unwrap();
+        run_g(&["commit", "-am", "update report"]);
+        let snap_post_commit = take_git_snapshot(&repo_s, "", &[], None);
+        let (chg_commit, unm_commit) = diff_git_snapshots_for_cmd(
+            Some(&snap_pre_commit),
+            Some(&snap_post_commit),
+            "npm run update-report",
+        );
+        assert!(!unm_commit);
+        assert!(
+            chg_commit.iter().any(|p| p.ends_with("/playwright-report/index.html")),
+            "committed changes to tracked playwright-report/ must remain gated across diff-tree: {:?}",
+            chg_commit
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -17827,6 +17827,7 @@ Command output:
         }
 
         // Verify TTL pruning & promotion for `confirmed`, `bg_launched` (clean completed / dirty completed / cancelled / still running), and `pre`.
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let td = TempEnvDir::new("anom-82399eef-ttl");
         let existing_wt = td.path.join("still-here");
         fs::create_dir_all(&existing_wt).unwrap();
@@ -18916,5 +18917,148 @@ Command output:
         );
         assert_eq!(dec_14_ok, "allow", "retry once state file is writable must persist stall proof and allow switch, denied: {:?}", why_14_ok);
         assert!(sfile_14.is_file(), "enforcement_state.json must exist after admitted fallback");
+    }
+
+    #[test]
+    fn test_anom_ec21c2e9_playwright_test_results_and_node_options_stop_pass() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let td = TempEnvDir::new("anom-ec21c2e9-stop");
+        let repo = td.path.join("repo");
+        let app_ts = repo.join("messenger/src/app.ts");
+        fs::create_dir_all(app_ts.parent().unwrap()).unwrap();
+
+        let run_g = |args: &[&str]| {
+            let (rc, out, err) = rio::run_git(&repo.to_string_lossy(), args, 10.0);
+            assert_eq!(rc, 0, "git {:?} failed: {} {}", args, out, err);
+        };
+        run_g(&["init", "-b", "main"]);
+        run_g(&["config", "user.email", "t@example.com"]);
+        run_g(&["config", "user.name", "Tester"]);
+        fs::write(&app_ts, "export const x = 1;\n").unwrap();
+        run_g(&["add", "messenger/src/app.ts"]);
+        run_g(&["commit", "-m", "init"]);
+
+        let sess = "sess-anom-ec21c2e9-stop";
+        let repo_norm = rio::normalize_path(&repo.to_string_lossy());
+        let app_ts_s = app_ts.to_string_lossy().into_owned();
+        fs::write(&app_ts, "export const x = 2;\n").unwrap();
+
+        cwg_mark::record_post_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {
+                "id": "call-edit-1",
+                "name": "edit_file",
+                "args": {
+                    "Path": app_ts_s,
+                    "Target": "export const x = 1;",
+                    "Replacement": "export const x = 2;"
+                }
+            },
+            "result": "ok"
+        }))
+        .unwrap();
+
+        let m_after_edit = cwg_common::read_marker_with_pending(sess).unwrap();
+        let edit_durable_ts = rio::val_to_f64(m_after_edit.get("last_durable_ts"));
+        let first_ts = rio::val_to_f64(m_after_edit.get("first_ts"));
+        assert!(edit_durable_ts > 0.0);
+
+        let vitest_cmd = r#"$env:NODE_OPTIONS="--no-experimental-webstorage"; npm test -w messenger"#;
+        cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-vitest", "name": "run_command", "args": {"CommandLine": vitest_cmd}}
+        }));
+        cwg_mark::record_post_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-vitest", "name": "run_command", "args": {"CommandLine": vitest_cmd}},
+            "result": "Command exited with code 0.\n\nCommand output:\n202 passed"
+        }))
+        .unwrap();
+
+        let pw_cmd = "npx --prefix messenger playwright test -c messenger/playwright.config.ts messenger/e2e/smoke.spec.ts";
+        cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-pw", "name": "run_command", "args": {"CommandLine": pw_cmd}}
+        }));
+        let last_run = repo.join("messenger/test-results/.last-run.json");
+        fs::create_dir_all(last_run.parent().unwrap()).unwrap();
+        fs::write(&last_run, "{\"status\":\"passed\"}\n").unwrap();
+        cwg_mark::record_post_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-pw", "name": "run_command", "args": {"CommandLine": pw_cmd}},
+            "result": "Command exited with code 0.\n\nCommand output:\n34 passed"
+        }))
+        .unwrap();
+
+        let rm_cmd = "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue messenger/test-results";
+        cwg_mark::record_pre_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-rm", "name": "run_command", "args": {"CommandLine": rm_cmd}}
+        }));
+        fs::remove_dir_all(repo.join("messenger/test-results")).unwrap();
+        cwg_mark::record_post_tool_use(&json!({
+            "conversationId": sess,
+            "cwd": repo_norm,
+            "workspacePaths": [repo_norm],
+            "toolCall": {"id": "call-rm", "name": "run_command", "args": {"CommandLine": rm_cmd}},
+            "result": "Command exited with code 0.\n\nCommand output:\n"
+        }))
+        .unwrap();
+
+        let m_final = cwg_common::read_marker_with_pending(sess).unwrap();
+        assert_eq!(
+            rio::val_to_f64(m_final.get("last_durable_ts")),
+            edit_durable_ts,
+            "Playwright .last-run.json and cleanup must NOT bump marker last_durable_ts"
+        );
+        let paths_arr = m_final
+            .get("paths")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !paths_arr.iter().any(|p| p.as_str().unwrap_or("").contains("test-results")),
+            "marker.paths must never include untracked test-results/: {:?}",
+            paths_arr
+        );
+
+        let ev = read_checks_evidence_with_steps_in_cwd(sess, first_ts, &[], &repo_norm);
+        assert!(
+            ev.passed_count >= 2 && ev.latest_pass_ts >= edit_durable_ts,
+            "expected passing checks from $env:NODE_OPTIONS vitest and npx --prefix playwright: {:?}",
+            ev
+        );
+        let rcp_std =
+            cwg_common::parse_terminal_receipt("[gate] verified: STANDARD; vitest + playwright")
+                .unwrap();
+        let std_simp_sw = completed_swarm_simplify_ev(&[cwg_common::SIMPLIFY_LANE], edit_durable_ts + 5.0);
+        let (ok_pass, why_pass) = validate_candidate_closure(CandidateClosureInput {
+            receipt: Some(&rcp_std),
+            marker_in: &m_final,
+            checks_ev: &ev,
+            sub_ev: &SubagentEvidence::default(),
+            swarm_ev: &std_simp_sw,
+            codex_reviews: &[],
+            ctx: None,
+            steps: None,
+            transcript_path: None,
+        });
+        assert!(
+            ok_pass,
+            "Stop gate must allow completion cleanly after Playwright + NODE_OPTIONS runs: {}",
+            why_pass
+        );
     }
 }

@@ -499,6 +499,21 @@ pub(crate) fn extract_workspace_paths(payload: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn untracked_test_output_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[/\\])(?:test-results|playwright-report|blob-report|\.playwright)(?:[/\\]|$)",
+        )
+        .expect("untracked_test_output_re")
+    })
+}
+
+pub(crate) fn is_untracked_test_output_path(rel: &str) -> bool {
+    // INVARIANT: Match ephemeral Playwright/test-runner output directories (`test-results`, `playwright-report`, `blob-report`, `.playwright`) for UNTRACKED files only so tracked fixtures/reports/snapshots under those directories stay gated.
+    untracked_test_output_re().is_match(rel)
+}
+
 fn always_ephemeral_patterns() -> &'static [Regex] {
     static RE: OnceLock<Vec<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
@@ -2217,7 +2232,13 @@ pub fn compute_diff_metrics(marker: &Value, repo_root: &str, diff_stats: Option<
             &["diff", "--numstat"]
         };
         let (rc_d, out_d, _) = rio::run_git(repo_root, diff_args, 5.0);
-        let (rc_u, out_u, _) = rio::run_git(repo_root, &["ls-files", "--others", "--exclude-standard"], 5.0);
+        let (rc_u, out_u_bytes, _) = rio::run_git_raw(
+            repo_root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            5.0,
+            None,
+            &[],
+        );
         let mut git_files: HashSet<String> = HashSet::new();
         let mut adds: i64 = 0;
         let mut dels: i64 = 0;
@@ -2238,11 +2259,15 @@ pub fn compute_diff_metrics(marker: &Value, repo_root: &str, diff_stats: Option<
                 }
             }
         }
-        if rc_u == 0 && !out_u.is_empty() {
+        if rc_u == 0 && !out_u_bytes.is_empty() {
             let root_path = Path::new(repo_root);
-            for raw_rel in out_u.lines() {
-                let rel = raw_rel.trim();
-                if rel.is_empty() || is_scratch_or_ephemeral(rel, "", &[], repo_root) {
+            for raw_rec in out_u_bytes.split(|&b| b == 0).filter(|rec| !rec.is_empty()) {
+                let rel_lossy = String::from_utf8_lossy(raw_rec);
+                let rel = rel_lossy.as_ref();
+                if rel.is_empty()
+                    || is_scratch_or_ephemeral(rel, "", &[], repo_root)
+                    || is_untracked_test_output_path(rel)
+                {
                     continue;
                 }
                 let norm_rel = rel.replace('\\', "/").trim_start_matches("./").to_string();
