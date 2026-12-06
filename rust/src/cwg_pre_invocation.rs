@@ -7,7 +7,12 @@ const ORCHESTRATOR_COLD_NOTE: &str = "[Context budget] Orchestrator has at least
 const ORCHESTRATOR_HOT_NOTE: &str = "[Context budget] The warm Orchestrator context is over 200k tokens. Save a compact checkpoint when convenient.";
 
 fn swarm_command(input: &str) -> bool {
-    rio::strip_user_request_wrapper(input).split_whitespace().next() == Some("/swarm")
+    let mut words = rio::strip_user_request_wrapper(input).split_whitespace();
+    match words.next() {
+        Some("/swarm") => true,
+        Some("/goal") => words.next() == Some("/swarm"),
+        _ => false,
+    }
 }
 
 fn quota_guidance(payload: &Value, session: &str, tp: &str) -> Option<String> {
@@ -368,6 +373,41 @@ mod tests {
         let note = first.expect("inject coordinator policy on the first invocation");
         assert!(note.contains("30–40k") && note.contains("phase barrier"));
         assert_eq!(second, None);
+    }
+
+    #[test]
+    fn test_quota_goal_swarm_guidance_on_first_invocation() {
+        let _lock = crate::win32_sqlite::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("cwg-goal-swarm-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prev = std::env::var_os("CARBON_STACK_HOME");
+        std::env::set_var("CARBON_STACK_HOME", &tmp);
+        let tp = tmp.join("transcript.jsonl");
+        let cases = [
+            ("/goal /swarm Implement independent changes", "", true),
+            ("", "<USER_REQUEST>\n/goal /swarm Implement independent changes\n</USER_REQUEST>", true),
+            ("/goal Explain how /swarm works", "", false),
+            ("/goal /swarm-other Implement independent changes", "", false),
+        ];
+        let results: Vec<_> = cases.iter().enumerate().map(|(i, (input, content, _))| {
+            let step = json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": content});
+            fs::write(&tp, format!("{step}\n")).unwrap();
+            let mut payload = json!({"conversationId": format!("goal-swarm-{i}"), "transcriptPath": tp,
+                "invocationNum": 0, "lastUserInput": input});
+            let first = evaluate_pre_invocation(&payload);
+            payload["invocationNum"] = json!(1);
+            (first, evaluate_pre_invocation(&payload))
+        }).collect();
+        match prev {
+            Some(path) => std::env::set_var("CARBON_STACK_HOME", path),
+            None => std::env::remove_var("CARBON_STACK_HOME"),
+        }
+        fs::remove_dir_all(&tmp).unwrap();
+
+        for ((input, content, expected), (first, second)) in cases.into_iter().zip(results) {
+            assert_eq!(first.as_deref(), expected.then_some(COORDINATOR_NOTE), "{input} {content}");
+            assert_eq!(second, None, "{input} {content}");
+        }
     }
 
     #[test]
