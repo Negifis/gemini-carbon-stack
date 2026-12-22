@@ -1,6 +1,6 @@
 ---
 name: simplify
-description: "Single-pass code simplification with fixed Claude lens prompts via swarm (claude-sonnet-5-5-high -> gemini-4-neon-xhigh -> gemini-4-hydrogen-xhigh): 1x on STANDARD (policy-configurable), 3 parallel lenses on HIGH/XHIGH before review."
+description: "Single-pass code simplification with fixed Claude lens prompts via swarm (claude-sonnet-5-5-high -> gemini-4-neon-xhigh -> gemini-helium-xhigh): 1x on STANDARD (policy-configurable), 3 parallel lenses on HIGH/XHIGH before review."
 ---
 
 # Code Simplification (`/simplify`)
@@ -23,19 +23,20 @@ This skill explicitly authorizes invoking the native `swarm` tool for simplifica
 
 1. **Primary (mandatory first try):** `claude-sonnet-5-5-high` (`Claude Sonnet 5.5 (High)`).
 2. **Fallback #1 (ONLY after verified Sonnet error / 0% quota / unavailability):** `gemini-4-neon-xhigh` (`Gemini 4 Neon (XHigh)`).
-3. **Fallback #2 (ONLY after verified Sonnet AND Neon failures):** `gemini-4-hydrogen-xhigh` (`Gemini 4 Hydrogen (XHigh)`).
+3. **Fallback #2 (ONLY after verified Sonnet AND Neon failures):** `gemini-helium-xhigh` (`Gemini Helium (XHigh)`).
 4. **Last-resort native fallback (ONLY when all 3 swarm tiers fail):** `invoke_subagent(TypeName="simplify-reviewer" | "simplify-{reuse,quality,efficiency}-reviewer", Model="inherit", Prompt="<scope packet>")`.
 5. **Disallowed:** legacy `flash`/`flash_lite`, `claude-opus-*`, `gemini-4-carbon-*`, empty model, or skipping Sonnet without verified failure evidence.
+6. **Switching via `swarm(action="model")`:** Antigravity notifies and resumes the worker on the new model automatically; avoid posting extra re-brief `post_message` nudges after switching (any scope-narrowing or ad-hoc follow-up invalidates the fixed prompt).
 
 ## 3. Fixed Prompts Only (Auto-Injected via `PreToolUse`)
 
-- Lens instructions are **fixed** verbatim from `plugin/agents/simplify-*.md`. `PreToolUse` (`safety_guards.rs`) deterministically rewrites `brief` via `overwrite` to prepend `[FIXED_SIMPLIFY_LENS: <lane>]`, the verbatim lens prompt, and the swarm board reporting rule.
+- Lens instructions are **fixed** verbatim from `plugin/agents/simplify-*.md`. `PreToolUse` (`safety_guards.rs`) deterministically rewrites `brief` via `overwrite` to prepend `[FIXED_SIMPLIFY_LENS: <lane>]`, the verbatim lens prompt, the swarm board reporting rule, and any active `SCOPED BASELINE` hint (post-blocker or post-approval changed paths so untouched already-approved files stay excluded).
 - Use canonical lens names (`simplify-reviewer`, `simplify-reuse`, `simplify-quality`, `simplify-efficiency`, with optional `-<suffix>` such as `-2` or `-r1` when retrying in a long swarm).
 - Pass **only the bounded candidate packet** in `brief` (repo/cwd, changed files/diff range, core invariants, nearby helpers).
 
 ## 4. Collect, Apply, Kill & Verify
 
-1. Run **once** after local tests pass (and **before** Round 1 independent review on `HIGH`/`XHIGH`). Never repeat after review approval or during `REVISE` / `--closure` rounds.
+1. Run **once** per gate cycle after local tests pass (and **before** Round 1 independent review on `HIGH`/`XHIGH`). Never repeat after `VERDICT: APPROVED` or during same-cycle `REVISE`/`--closure` rounds; on a fresh recovery cycle after gate blockage (`--fresh-cycle`), run fresh suffixed workers (e.g., `simplify-reuse-c2`, `simplify-quality-c2`, `simplify-efficiency-c2`, or `simplify-reviewer-c2`) over the changed/unclosed scope with no memory of prior rounds.
 2. Use one phase wait for worker posts, read unseen findings from the Board cursor, then kill all simplify workers via `swarm(action="kill", name="...")`.
 3. Apply only concrete, behavior-preserving improvements; if edits were applied, rerun affected tests/checks.
-4. If a required simplify lens fails across retries, record `SIMPLIFY_UNAVAILABLE` and finish finitely with `[gate] draft-blocked`.
+4. If required simplify lenses fail across all 3 swarm tiers and native fallback (an objective external blocker), record `SIMPLIFY_UNAVAILABLE` and finish with `[gate] draft-blocked`.

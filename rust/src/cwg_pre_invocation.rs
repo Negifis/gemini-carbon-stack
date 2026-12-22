@@ -1,8 +1,8 @@
 use serde_json::{json, Map, Value};
 use std::fs;
-use crate::{cwg_common as cc, gate_inbox as gi, rio, win32_sqlite::{format_iso_utc, now_sec}};
+use crate::{cwg_common as cc, gate_inbox as gi, rio, win32_sqlite::now_sec};
 
-const COORDINATOR_NOTE: &str = "[Thin Coordinator] Keep 30–40k context. Use ownership and short Board reports. Delegate source, diff, and raw log reads. Before a bulk start, switch a Neon XHigh parent to Neon High or Hydrogen. Start independent slices together on Hydrogen. Wait once at a phase barrier, process unseen posts, and act on a blocked wait before waiting again.";
+const COORDINATOR_NOTE: &str = "[Thin Coordinator] Keep 30–40k context. Use ownership and short Board reports. Delegate source, diff, and raw log reads. Before a bulk start, switch a Neon XHigh parent to Neon High or Helium. Start independent slices together on Helium. Wait once at a phase barrier, process unseen posts, and act on a blocked wait before waiting again.";
 const ORCHESTRATOR_COLD_NOTE: &str = "[Context budget] Orchestrator has at least 150k input tokens and an idle gap of 270s or cache reads below 50%. Checkpoint the pending work and resume with fresh context.";
 const ORCHESTRATOR_HOT_NOTE: &str = "[Context budget] The warm Orchestrator context is over 200k tokens. Save a compact checkpoint when convenient.";
 
@@ -184,14 +184,27 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
         if let Some(m) = cc::read_active_marker_with_pending(&s).filter(|m| cc::candidate_class(m) == cc::WORK_PERSISTENT) {
             let c = cc::resolve_candidate_context(&m, true);
             let fl = rio::val_to_str(c.get("floor"));
+            let eff_risk = crate::cwg_stop::effective_candidate_risk_from_transcript(&m, &fl, tp);
             let dp = cc::durable_paths_from_val(c.get("dpaths"));
             let (n, pol) = (dp.len(), c.get("policy"));
-            let ht = c.get("require_tests").and_then(|v| v.as_bool()).unwrap_or_else(|| cc::requires_tests(&fl, &rio::val_to_str(c.get("cwd")), &dp, pol, &rio::val_to_str(c.get("git_root"))));
-            let reqs = cc::receipt_requirements_summary(&fl, pol, ht);
+            // Cached require_tests reflects only path floor `fl`, not escalated cycle risk.
+            let cached_ht = (eff_risk == fl)
+                .then(|| c.get("require_tests").and_then(|v| v.as_bool()))
+                .flatten();
+            let ht = cached_ht.unwrap_or_else(|| {
+                cc::requires_tests(&eff_risk, &rio::val_to_str(c.get("cwd")), &dp, pol, &rio::val_to_str(c.get("git_root")))
+            });
+            let reqs = cc::receipt_requirements_summary(&eff_risk, pol, ht);
             let ts = rio::val_to_f64(m.get("first_ts"));
-            let since = (ts > 0.0).then(|| format_iso_utc(ts)).filter(|x| x.len() >= 16).map_or_else(String::new, |x| format!(", open since {}", &x[11..16]));
+            let since = crate::cwg_stop::marker_open_utc_hhmm(ts)
+                .map_or_else(String::new, |hhmm| format!(", open since {}", hhmm));
             let first_ts_ms: i64 = if ts.is_finite() && ts > 0.0 { (ts * 1000.0).round() as i64 } else { 0 };
-            let cand_key = format!("{}|{}", first_ts_ms, fl);
+            let cand_key = format!("{}|{}", first_ts_ms, eff_risk);
+            let risk_desc = if eff_risk != fl {
+                format!("path floor {}, escalated cycle risk {}", fl, eff_risk)
+            } else {
+                format!("path floor {}", fl)
+            };
             let ui = rio::strip_user_request_wrapper(
                 payload.get("lastUserInput").and_then(|v| v.as_str()).unwrap_or(""),
             );
@@ -239,7 +252,7 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Option<String> {
                 }
             };
             if !same_turn {
-                notes.push(format!("[gate] Open candidate: PERSISTENT, path floor {} ({} lasting file{}{}). Requires {}. End the final message with `[gate] verified: {}; <candidate and decisive checks>` (or pr-ready/draft-blocked after autonomous closure); a closing message without a receipt is blocked.", fl, n, if n == 1 { "" } else { "s" }, since, reqs, fl));
+                notes.push(format!("[gate] Open candidate: PERSISTENT, {} ({} lasting file{}{}). Requires {}. End the final message with `[gate] verified: {}; <candidate and decisive checks>` (or pr-ready after closure; draft-blocked ONLY for objective external blockers); a closing message without a receipt is blocked.", risk_desc, n, if n == 1 { "" } else { "s" }, since, reqs, eff_risk));
                 st.insert("last_open_reminder_cand".into(), json!(cand_key));
                 match cur_step {
                     Some(cs) => {
@@ -346,7 +359,7 @@ mod tests {
         }
         fs::remove_dir_all(&home).unwrap();
         let note = first.unwrap_or_default();
-        assert!(note.contains("swarm kill old") && note.contains("old-handoff.json") && note.contains("Hydrogen"));
+        assert!(note.contains("swarm kill old") && note.contains("old-handoff.json") && note.contains("Helium"));
         assert!(second.is_none());
     }
 

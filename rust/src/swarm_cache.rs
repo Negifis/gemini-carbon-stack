@@ -342,7 +342,7 @@ fn eviction_session(payload: &Value) -> Option<(PathBuf, String)> {
 fn eviction_directive(worker: &str, pending: &PendingKill, brain: &Path, session: &str) -> String {
     let path = handoff_directory(brain, session).join(&pending.handoff);
     format!(
-        "swarm kill {worker} (swarm(action=\"kill\", name=\"{worker}\")); после подтверждения запустите нового воркера на Hydrogen с handoff {}.",
+        "swarm kill {worker} (swarm(action=\"kill\", name=\"{worker}\")); после подтверждения запустите нового воркера на Helium с handoff {}.",
         rio::normalize_path(&path.to_string_lossy())
     )
 }
@@ -2928,7 +2928,7 @@ mod tests {
         ] {
             let now = 1_800_000_000.0;
             members.insert(name.into(), json!({
-                "model": "gemini-4-hydrogen-high",
+                "model": "gemini-helium-high",
                 "conversation_id": name,
                 "phase": "RUNNING",
                 "desired_state": "RUNNING",
@@ -2974,7 +2974,7 @@ mod tests {
         let session = "eviction-race";
         let worker = "parked";
         let tp = rio::member_transcript_path(&brain, worker);
-        let meta = json!({"model": "gemini-4-hydrogen-high", "conversation_id": worker, "wake_mode": "mentions"});
+        let meta = json!({"model": "gemini-helium-high", "conversation_id": worker, "wake_mode": "mentions"});
         fs::create_dir_all(tp.parent().unwrap()).unwrap();
         rio::write_json(&rio::swarm_dir(&brain, session).join("members.json"), &json!({
             "members": {"parked": meta},
@@ -3008,7 +3008,7 @@ mod tests {
         let coordinator_tp = rio::member_transcript_path(&brain, session);
         let tp = rio::member_transcript_path(&brain, cid);
         let members = rio::swarm_dir(&brain, session).join("members.json");
-        let mut meta = json!({"model":"gemini-4-hydrogen-high","conversation_id":cid,
+        let mut meta = json!({"model":"gemini-helium-high","conversation_id":cid,
                              "wake_mode":"mentions","phase":"RUNNING"});
         fs::create_dir_all(tp.parent().unwrap()).unwrap();
         fs::create_dir_all(coordinator_tp.parent().unwrap()).unwrap();
@@ -3095,7 +3095,7 @@ mod tests {
         let session = "eviction-budget";
         let worker = "planner-r2";
         let tp = rio::member_transcript_path(&brain, worker);
-        let meta = json!({"model": "gemini-4-hydrogen-high", "conversation_id": worker, "wake_mode": "mentions"});
+        let meta = json!({"model": "gemini-helium-high", "conversation_id": worker, "wake_mode": "mentions"});
         fs::create_dir_all(tp.parent().unwrap()).unwrap();
         rio::write_json(&rio::swarm_dir(&brain, session).join("members.json"), &json!({
             "members": {"planner-r2": meta},
@@ -3355,7 +3355,7 @@ mod tests {
             let (decision, reason, changed) = launch(&packet_set["workers"][worker]);
             assert_eq!(decision, "allow", "{reason:?}");
             let changed = changed.unwrap();
-            assert_eq!(changed["model"], "gemini-4-hydrogen-high");
+            assert_eq!(changed["model"], "gemini-helium-high");
             changed["brief"].as_str().unwrap().to_owned()
         };
         let left = launch_brief("api-worker");

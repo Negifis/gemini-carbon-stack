@@ -20,6 +20,7 @@ Apply for any bug, failing/flaky test, lint/type regression, unclear failure, or
    - Which invariant failed, why here, and why did existing checks miss it?
    - For a failing test, lint, or type check: determine whether code or check is wrong from requirements, contracts, and `git log` / `git blame`. **Suspect the code first** when a previously passing check turns red.
    - On `REVISE` rounds, **never** add symptom branches/regex tweaks under an already-bypassed heuristic — replace the mechanism structurally at the owning layer.
+   - When a gate blocks or review rounds exhaust, investigate current docs, GitHub discussions, engineering practices, and proven production solutions online; then either fix unclosed parts cleanly or replace the problematic component outright instead of accumulating crutches (`development-verification` §5).
 5. **Fix the cause cleanly:**
    - Enforce invariants in types, validation, data flow, lifecycle, or storage ownership rather than caller patches or broad `except`/fallback masks.
    - Fix regressions and lint/type errors in source code; only fix check config when its resolver/path/version is factually broken (never silence or exclude rules).

@@ -15,7 +15,7 @@ use std::collections::HashSet;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -233,8 +233,53 @@ mod win_ffi {
     pub const TH32CS_SNAPPROCESS: Dword = 0x00000002;
     pub const PROCESS_TERMINATE: Dword = 0x0001;
     pub const PROCESS_SET_QUOTA: Dword = 0x0100;
+    pub const FILE_ATTRIBUTE_READONLY: Dword = 0x00000001;
+    pub const FILE_ATTRIBUTE_DIRECTORY: Dword = 0x00000010;
+    pub const FILE_ATTRIBUTE_NORMAL: Dword = 0x00000080;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x00000400;
     pub const INVALID_FILE_ATTRIBUTES: Dword = 0xFFFFFFFF;
+    pub const GENERIC_READ: Dword = 0x80000000;
+    pub const FILE_WRITE_ATTRIBUTES: Dword = 0x00000100;
+    pub const DELETE_ACCESS: Dword = 0x00010000;
+    pub const FILE_SHARE_READ: Dword = 0x0000_0001;
+    pub const FILE_SHARE_ALL: Dword = 0x0000_0007;
+    pub const OPEN_EXISTING: Dword = 3;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x00200000;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x02000000;
+    pub const FILE_BASIC_INFO_CLASS: Dword = 0;
+    pub const FILE_ATTRIBUTE_TAG_INFO_CLASS: Dword = 9;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub struct FileAttributeTagInfo {
+        pub file_attributes: Dword,
+        pub reparse_tag: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub struct ByHandleFileInformation {
+        pub dw_file_attributes: Dword,
+        pub ft_creation_time: [Dword; 2],
+        pub ft_last_access_time: [Dword; 2],
+        pub ft_last_write_time: [Dword; 2],
+        pub dw_volume_serial_number: Dword,
+        pub n_file_size_high: Dword,
+        pub n_file_size_low: Dword,
+        pub n_number_of_links: Dword,
+        pub n_file_index_high: Dword,
+        pub n_file_index_low: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub struct FileBasicInfo {
+        pub creation_time: i64,
+        pub last_access_time: i64,
+        pub last_write_time: i64,
+        pub change_time: i64,
+        pub file_attributes: Dword,
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -308,6 +353,31 @@ mod win_ffi {
         pub fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
         pub fn GetFileAttributesW(lp_file_name: *const u16) -> Dword;
         pub fn RemoveDirectoryW(lp_path_name: *const u16) -> Bool;
+        pub fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: Dword,
+            dw_share_mode: Dword,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: Dword,
+            dw_flags_and_attributes: Dword,
+            h_template_file: Handle,
+        ) -> Handle;
+        pub fn GetFileInformationByHandle(
+            h_file: Handle,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> Bool;
+        pub fn GetFileInformationByHandleEx(
+            h_file: Handle,
+            file_information_class: Dword,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: Dword,
+        ) -> Bool;
+        pub fn SetFileInformationByHandle(
+            h_file: Handle,
+            file_information_class: Dword,
+            lp_file_information: *const c_void,
+            dw_buffer_size: Dword,
+        ) -> Bool;
         pub fn TzSpecificLocalTimeToSystemTime(
             lp_time_zone_information: *const c_void,
             lp_local_time: *const WinSystemTime,
@@ -470,35 +540,269 @@ mod win_ffi {
     }
 }
 
-pub fn is_link_or_junction(path: &Path) -> bool {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return true;
-        }
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+
+#[cfg(windows)]
+fn encode_win32_wide(path: &Path) -> Vec<u16> {
+    crate::rio::win32_fs_path(path)
+        .as_ref()
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    tag == IO_REPARSE_TAG_SYMLINK
+        || tag == IO_REPARSE_TAG_MOUNT_POINT
+        || (tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+}
+
+pub fn classify_open_file_reparse_tag(
+    is_reparse: bool,
+    tag: Option<u32>,
+) -> Result<bool, &'static str> {
+    if !is_reparse {
+        return Ok(false);
+    }
+    match tag {
+        Some(t) if !is_name_surrogate_reparse_tag(t) => Ok(true),
+        Some(_) => Err("not_plain_file"),
+        None => Err("get_reparse_tag_failed"),
+    }
+}
+
+#[cfg(windows)]
+fn reparse_tag_for_handle(file: &fs::File) -> Option<u32> {
+    let mut tag_info = win_ffi::FileAttributeTagInfo::default();
+    // SAFETY: `tag_info` matches `FILE_ATTRIBUTE_TAG_INFO` (`FileAttributeTagInfo` = 9).
+    let ok = unsafe {
+        win_ffi::GetFileInformationByHandleEx(
+            file.as_raw_handle() as win_ffi::Handle,
+            win_ffi::FILE_ATTRIBUTE_TAG_INFO_CLASS,
+            (&mut tag_info as *mut win_ffi::FileAttributeTagInfo).cast(),
+            std::mem::size_of::<win_ffi::FileAttributeTagInfo>() as win_ffi::Dword,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    if (tag_info.file_attributes & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        Some(tag_info.reparse_tag)
+    } else {
+        Some(0)
+    }
+}
+
+#[cfg(windows)]
+pub fn reparse_tag_for_path(path: &Path) -> Option<u32> {
+    let wide = encode_win32_wide(path);
+    // SAFETY: Open metadata-only handle without hydrating cloud placeholders or traversing reparse points.
+    let h = unsafe {
+        win_ffi::CreateFileW(
+            wide.as_ptr(),
+            0,
+            win_ffi::FILE_SHARE_ALL,
+            ptr::null(),
+            win_ffi::OPEN_EXISTING,
+            win_ffi::FILE_FLAG_BACKUP_SEMANTICS | win_ffi::FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if h == win_ffi::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `h` is a newly opened Win32 handle owned by `file`.
+    let file = unsafe { fs::File::from_raw_handle(h as RawHandle) };
+    reparse_tag_for_handle(&file)
+}
+
+pub fn is_meta_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
     }
     #[cfg(windows)]
     {
-        let wide = win_ffi::to_wide(&path.to_string_lossy());
-        // SAFETY: GetFileAttributesW reads NTFS attributes on NUL-terminated UTF-16 path.
-        let attrs = unsafe { win_ffi::GetFileAttributesW(wide.as_ptr()) };
-        if attrs != win_ffi::INVALID_FILE_ATTRIBUTES && (attrs & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return true;
         }
     }
     false
 }
 
-pub fn remove_junction_dir(path: &Path) -> Result<(), String> {
+pub fn is_path_link_or_junction(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
     #[cfg(windows)]
     {
-        let wide = win_ffi::to_wide(&path.to_string_lossy());
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+        reparse_tag_for_path(path).is_none_or(is_name_surrogate_reparse_tag)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn is_link_or_junction(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let wide = encode_win32_wide(path);
+        // SAFETY: GetFileAttributesW reads NTFS attributes on NUL-terminated UTF-16 path without traversing reparse points.
+        let attrs = unsafe { win_ffi::GetFileAttributesW(wide.as_ptr()) };
+        if attrs == win_ffi::INVALID_FILE_ATTRIBUTES
+            || (attrs & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        {
+            return false;
+        }
+        reparse_tag_for_path(path).is_none_or(is_name_surrogate_reparse_tag)
+    }
+    #[cfg(not(windows))]
+    {
+        let fs_path = crate::rio::win32_fs_path(path);
+        fs::symlink_metadata(fs_path.as_ref()).is_ok_and(|m| m.file_type().is_symlink())
+    }
+}
+
+pub fn remove_junction_dir(path: &Path) -> Result<(), String> {
+    let fs_path = crate::rio::win32_fs_path(path);
+    let p = fs_path.as_ref();
+    #[cfg(windows)]
+    {
+        let wide = encode_win32_wide(path);
         // SAFETY: RemoveDirectoryW detaches NTFS junction/reparse point without deleting target contents.
         let ok = unsafe { win_ffi::RemoveDirectoryW(wide.as_ptr()) };
         if ok != 0 {
             return Ok(());
         }
     }
-    fs::remove_dir(path).map_err(|e| e.to_string())
+    fs::remove_dir(p).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub fn open_exclusive_plain_file_for_delete(path: &Path) -> Result<(fs::File, u64, u32), String> {
+    let wide = encode_win32_wide(path);
+    // SAFETY: Open existing entry forbidding concurrent writers/deleters (omit `FILE_SHARE_WRITE | FILE_SHARE_DELETE`) while still allowing read-only opens so `git hash-object` can inspect `.gitattributes` before unlinking.
+    let h = unsafe {
+        win_ffi::CreateFileW(
+            wide.as_ptr(),
+            win_ffi::GENERIC_READ | win_ffi::FILE_WRITE_ATTRIBUTES | win_ffi::DELETE_ACCESS,
+            win_ffi::FILE_SHARE_READ,
+            ptr::null(),
+            win_ffi::OPEN_EXISTING,
+            win_ffi::FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if h == win_ffi::INVALID_HANDLE_VALUE {
+        return Err("open_exclusive_failed".into());
+    }
+    // SAFETY: `h` is a newly opened valid Win32 file handle owned exclusively by `file`.
+    let file = unsafe { fs::File::from_raw_handle(h as RawHandle) };
+    let mut info = win_ffi::ByHandleFileInformation::default();
+    // SAFETY: `info` is valid `BY_HANDLE_FILE_INFORMATION` out-buffer for open `file` handle.
+    if unsafe { win_ffi::GetFileInformationByHandle(file.as_raw_handle() as win_ffi::Handle, &mut info) } == 0 {
+        return Err("get_file_info_failed".into());
+    }
+    if (info.dw_file_attributes & win_ffi::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err("not_plain_file".into());
+    }
+    let is_reparse = (info.dw_file_attributes & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let needs_reopen = classify_open_file_reparse_tag(
+        is_reparse,
+        if is_reparse {
+            reparse_tag_for_handle(&file)
+        } else {
+            None
+        },
+    )
+    .map_err(str::to_string)?;
+    if !needs_reopen {
+        let size = ((info.n_file_size_high as u64) << 32) | (info.n_file_size_low as u64);
+        return Ok((file, size, info.dw_file_attributes));
+    }
+    drop(file);
+    // SAFETY: Non-surrogate reparse point (e.g. OneDrive `IO_REPARSE_TAG_CLOUD`); reopen without `FILE_FLAG_OPEN_REPARSE_POINT` to read hydrated logical bytes while pinning NTFS file ID against swaps.
+    let h2 = unsafe {
+        win_ffi::CreateFileW(
+            wide.as_ptr(),
+            win_ffi::GENERIC_READ | win_ffi::FILE_WRITE_ATTRIBUTES | win_ffi::DELETE_ACCESS,
+            win_ffi::FILE_SHARE_READ,
+            ptr::null(),
+            win_ffi::OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if h2 == win_ffi::INVALID_HANDLE_VALUE {
+        return Err("reopen_cloud_file_failed".into());
+    }
+    // SAFETY: `h2` is a newly opened Win32 file handle owned by `file2`.
+    let file2 = unsafe { fs::File::from_raw_handle(h2 as RawHandle) };
+    let mut info2 = win_ffi::ByHandleFileInformation::default();
+    // SAFETY: `info2` is valid `BY_HANDLE_FILE_INFORMATION` out-buffer for `file2`.
+    if unsafe { win_ffi::GetFileInformationByHandle(file2.as_raw_handle() as win_ffi::Handle, &mut info2) } == 0 {
+        return Err("get_file_info_failed".into());
+    }
+    if (info2.dw_file_attributes & win_ffi::FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info2.dw_volume_serial_number != info.dw_volume_serial_number
+        || info2.n_file_index_high != info.n_file_index_high
+        || info2.n_file_index_low != info.n_file_index_low
+    {
+        return Err("not_plain_file".into());
+    }
+    if (info2.dw_file_attributes & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && reparse_tag_for_handle(&file2).is_none_or(is_name_surrogate_reparse_tag)
+    {
+        return Err("not_plain_file".into());
+    }
+    let size2 = ((info2.n_file_size_high as u64) << 32) | (info2.n_file_size_low as u64);
+    Ok((file2, size2, info2.dw_file_attributes))
+}
+
+#[cfg(windows)]
+pub fn mark_open_file_for_delete(file: &fs::File, file_attrs: u32) -> Result<(), String> {
+    let h = file.as_raw_handle() as win_ffi::Handle;
+    if (file_attrs & win_ffi::FILE_ATTRIBUTE_READONLY) != 0 {
+        let next = file_attrs & !win_ffi::FILE_ATTRIBUTE_READONLY;
+        let next = if next == 0 {
+            win_ffi::FILE_ATTRIBUTE_NORMAL
+        } else {
+            next
+        };
+        let basic = win_ffi::FileBasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes: next,
+        };
+        // SAFETY: `basic` matches Win32 `FILE_BASIC_INFO` for open handle `h`.
+        let ok = unsafe {
+            win_ffi::SetFileInformationByHandle(
+                h,
+                win_ffi::FILE_BASIC_INFO_CLASS,
+                (&basic as *const win_ffi::FileBasicInfo).cast(),
+                std::mem::size_of::<win_ffi::FileBasicInfo>() as win_ffi::Dword,
+            )
+        };
+        if ok == 0 {
+            return Err("clear_readonly_handle_failed".into());
+        }
+    }
+    if delete_open_file_by_handle(file) {
+        Ok(())
+    } else {
+        Err("set_delete_disposition_failed".into())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1183,20 +1487,11 @@ pub fn delete_open_file_by_handle(file: &fs::File) -> bool {
     struct FileDispositionInfo {
         delete_file: u8,
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetFileInformationByHandle(
-            hFile: *mut c_void,
-            FileInformationClass: u32,
-            lpFileInformation: *const c_void,
-            dwBufferSize: u32,
-        ) -> c_int;
-    }
     let raw = file.as_raw_handle();
     let info_ex = FileDispositionInfoEx { flags: 0x0000_0003 };
     // SAFETY: `raw` is a valid open Win32 file handle with `DELETE` access; `FileDispositionInfoEx` (`21`, `DELETE | POSIX_SEMANTICS`) and fallback `FileDispositionInfo` (`4`) mark only this exact kernel `FILE_OBJECT` for unlink on handle close, never resolving by path name.
     let ok_ex = unsafe {
-        SetFileInformationByHandle(
+        win_ffi::SetFileInformationByHandle(
             raw,
             21,
             &info_ex as *const FileDispositionInfoEx as *const c_void,
@@ -1209,7 +1504,7 @@ pub fn delete_open_file_by_handle(file: &fs::File) -> bool {
     let info_v1 = FileDispositionInfo { delete_file: 1 };
     // SAFETY: Fallback `FileDispositionInfo` (`4`) on the same valid open file handle.
     let ok_v1 = unsafe {
-        SetFileInformationByHandle(
+        win_ffi::SetFileInformationByHandle(
             raw,
             4,
             &info_v1 as *const FileDispositionInfo as *const c_void,
@@ -2170,6 +2465,136 @@ mod tests {
         assert_eq!(res.code, 124);
         assert!(t0.elapsed() < Duration::from_secs(3));
         assert!(res.stdout_str().contains("started"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_exclusive_open_blocks_concurrent_writer_and_deletes_readonly_nul() {
+        struct NulDirGuard {
+            base: PathBuf,
+            nul: PathBuf,
+        }
+        impl Drop for NulDirGuard {
+            fn drop(&mut self) {
+                let fs_n = crate::rio::win32_fs_path(&self.nul);
+                if let Ok(m) = fs::symlink_metadata(fs_n.as_ref()) {
+                    if let Ok((f, _, a)) = open_exclusive_plain_file_for_delete(&self.nul) {
+                        let _ = mark_open_file_for_delete(&f, a);
+                    } else if !m.permissions().readonly() {
+                        let _ = fs::remove_file(fs_n.as_ref());
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let base = env::temp_dir().join(format!(
+            "win32-sqlite-excl-nul-{}-{}",
+            std::process::id(),
+            now_sec() as u64
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let nul_path = base.join("NUL");
+        let _guard = NulDirGuard {
+            base: base.clone(),
+            nul: nul_path.clone(),
+        };
+        let fs_nul = crate::rio::win32_fs_path(&nul_path);
+        {
+            let mut fh = fs::File::create(fs_nul.as_ref()).unwrap();
+            fh.write_all(b"readonly-nul-content\n").unwrap();
+        }
+        let mut perms = fs::symlink_metadata(fs_nul.as_ref()).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(fs_nul.as_ref(), perms).unwrap();
+
+        {
+            let (_file, size, attrs) = open_exclusive_plain_file_for_delete(&nul_path).unwrap();
+            assert_eq!(size, b"readonly-nul-content\n".len() as u64);
+            assert_ne!(attrs & win_ffi::FILE_ATTRIBUTE_READONLY, 0);
+            assert!(
+                fs::OpenOptions::new().write(true).open(fs_nul.as_ref()).is_err(),
+                "handle omitting FILE_SHARE_WRITE must block concurrent writer"
+            );
+            assert!(
+                fs::remove_file(fs_nul.as_ref()).is_err(),
+                "handle omitting FILE_SHARE_DELETE must block concurrent delete"
+            );
+        }
+        assert!(
+            fs::symlink_metadata(fs_nul.as_ref()).unwrap().permissions().readonly(),
+            "dropping handle without delete disposition must leave readonly NUL intact"
+        );
+
+        let (file, _, attrs) = open_exclusive_plain_file_for_delete(&nul_path).unwrap();
+        mark_open_file_for_delete(&file, attrs).unwrap();
+        drop(file);
+        assert!(
+            fs::symlink_metadata(fs_nul.as_ref()).is_err(),
+            "closing handle with FILE_DISPOSITION_INFO must remove readonly NUL"
+        );
+    }
+
+    #[test]
+    fn test_reparse_tag_classification_distinguishes_junctions_from_cloud_placeholders() {
+        assert!(is_name_surrogate_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(is_name_surrogate_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_name_surrogate_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(!is_name_surrogate_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+        assert!(!is_name_surrogate_reparse_tag(0x9000_F01A)); // IO_REPARSE_TAG_CLOUD_F
+        assert!(!is_name_surrogate_reparse_tag(0x9000_001C)); // IO_REPARSE_TAG_PROJFS
+        assert!(!is_name_surrogate_reparse_tag(0x8000_0013)); // IO_REPARSE_TAG_DEDUP
+        assert!(!is_name_surrogate_reparse_tag(0x8000_0008)); // IO_REPARSE_TAG_WIM
+        assert!(!is_name_surrogate_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+
+        assert_eq!(classify_open_file_reparse_tag(false, None), Ok(false));
+        assert_eq!(classify_open_file_reparse_tag(true, Some(0x9000_001A)), Ok(true));
+        assert_eq!(classify_open_file_reparse_tag(true, Some(0x9000_F01A)), Ok(true));
+        assert_eq!(classify_open_file_reparse_tag(true, Some(0xA000_000C)), Err("not_plain_file"));
+        assert_eq!(classify_open_file_reparse_tag(true, Some(0xA000_0003)), Err("not_plain_file"));
+        assert_eq!(classify_open_file_reparse_tag(true, None), Err("get_reparse_tag_failed"));
+
+        #[cfg(windows)]
+        {
+            struct DirCleanup(PathBuf, PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = remove_junction_dir(&self.1);
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let base = env::temp_dir().join(format!(
+                "win32-sqlite-reparse-tag-{}-{}",
+                std::process::id(),
+                now_sec() as u64
+            ));
+            let _ = fs::remove_dir_all(&base);
+            let target_dir = base.join("target_dir");
+            let junc_dir = base.join("junc_dir");
+            fs::create_dir_all(&target_dir).unwrap();
+            let _cleanup = DirCleanup(base.clone(), junc_dir.clone());
+            let st = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st.success(), "mklink /J must succeed unprivileged");
+
+            let norm_meta = fs::symlink_metadata(&target_dir).unwrap();
+            assert_eq!(reparse_tag_for_path(&target_dir), Some(0));
+            assert!(!is_path_link_or_junction(&target_dir, &norm_meta));
+            assert!(!is_link_or_junction(&target_dir));
+
+            let junc_meta = fs::symlink_metadata(&junc_dir).unwrap();
+            assert_eq!(reparse_tag_for_path(&junc_dir), Some(0xA000_0003));
+            assert!(is_path_link_or_junction(&junc_dir, &junc_meta));
+            assert!(is_link_or_junction(&junc_dir));
+        }
     }
 
 }

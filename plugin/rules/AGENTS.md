@@ -20,7 +20,7 @@
 ## 3. Оркестрация и делегирование
 
 - Основной поток владеет интеграцией; делегируйте подзадачи по реальной сложности, независимости или ускорению (не по формальному порогу числа файлов). **Evidence, not authority:** проверяйте выводы субагентов по реальному коду, диффу и выводу команд.
-- `Hydrogen (High/Medium)` — базовая модель разведки, правок и CWG-фидбэка. `Neon (High)` — планирование, `Carbon (High)` — точечная эскалация. `Orchestrator` доступен в основном потоке. Для роя загрузите `swarm-orchestration`.
+- `Helium (High/Medium)` — базовая модель разведки, правок и CWG-фидбэка. `Neon (High)` — планирование, `Carbon (High)` — точечная эскалация. `Orchestrator` доступен в основном потоке. Для роя загрузите `swarm-orchestration`.
 
 ## 4. Code Work Gate и конечное ревью
 
@@ -28,12 +28,13 @@
 - `PERSISTENT` (`[gate] verified: <RISK>; <кандидат и проверки>`):
   - `LOW`: детерминированная проверка; без simplify и ревью.
   - `STANDARD`: целевые тесты + 1× `simplify-reviewer` (или 3-линзовый прогон; обратимо настраивается политикой `.agents/carbon-gate.json`).
-  - `HIGH` / `XHIGH`: тесты → 1× 3-линзовый `simplify` (`claude-sonnet-5-5-high` → `gemini-4-neon-xhigh` → `gemini-4-hydrogen-xhigh`, воркеры убиваются через `swarm kill`) → независимое ревью `carbon-stack codex-lane review` (`HIGH`: `gpt-6.2-sol / medium`, `XHIGH`: `gpt-6.2-astra / ultra`; `1..4` раунда, `APPROVED` закрывает сразу; `Round 4: ESCALATE` → 1 исследование → `<= 2` `--closure` → `pr-ready` / `draft-blocked`). Детали и протоколы — в `development-verification` и `simplify`.
+  - `HIGH` / `XHIGH`: тесты → 1× 3-линзовый `simplify` (`claude-sonnet-5-5-high` → `gemini-4-neon-xhigh` → `gemini-helium-xhigh`, воркеры убиваются через `swarm kill`) → независимое ревью `carbon-stack codex-lane review` (`HIGH`: `gpt-6.2-sol / medium`, `XHIGH`: `gpt-6.3-astra / ultra`; `1..4` раунда, `APPROVED` закрывает сразу; `Round 4: ESCALATE` → 1 исследование → `<= 2` `--closure` → `verified` / `pr-ready`). Детали и протоколы — в `development-verification` и `simplify`.
 - **Anti-Overengineering (`REVISE`):** перед правкой замечания проверьте владеющий слой и потребителей; если фикс раздувает код или вводит новую подсистему ради редкого/синтетического edge-case — используйте `carbon-stack codex-lane dispose` вместо переусложнения.
+- **Восстановление при блокировке гейта (постоянная директива):** `draft-blocked` или исчерпание раундов ревью не считается завершением задачи. При блокировке: (1) изучите корень проблемы по актуальным докам, обсуждениям на GitHub и production-решениям в вебе; (2) точечно исправьте незакрытое либо полностью переработайте проблемный компонент (удалив устаревшую реализацию и не накапливая костыли) с сохранением совместимости; (3) прогоните новый цикл гейтов по изменённым и незакрытым частям (QA/UX, свежий `simplify`, `--fresh-cycle`) в свежих независимых сессиях без памяти прошлых раундов, передавая только актуальные требования, код и критерии приёмки (инструментально скоуп в `codex-lane` и `PreToolUse` для `simplify` сужается монотонно: `--fresh-cycle` и переделка с нуля отбрасывают уже принятый нетронутый код от базового слепка, проверяя лишь изменения после блока/апрува и затронутые контракты, а `approved_baseline` сбрасывается при сдвиге `HEAD`); повторяйте до прохождения обязательных гейтов без их обхода или ослабления. Стоп через `[gate] draft-blocked` допустим только при подтверждённом объективном внешнем блокере (`review_unavailable`, `simplify_unavailable` или свежий вердикт ревьюера с `EXTERNAL_BLOCKER:`; исчерпание раундов таким блокером не является).
 
 ## 5. Скиллы и память
 
-- Подключайте по задаче `engineering-workflow`, `root-cause-engineering`, `development-verification`, `engineering-tool-routing.md` и (только для UI) `uiux-design.md`.
+- Подключайте по задаче `engineering-workflow`, `root-cause-engineering`, `development-verification`, модульные маршруты (`~/.gemini/config/rules/route-*.md`, `frontend-ui-files.md` из `templates/rules/`, если установлены) и (только для UI) `uiux-design.md`.
 - Долговременная межмодельная память: `nlm-memory recall`/`remember` (локальное офлайн-зеркало — `carbon-stack carbon-memory`; живой код и тесты всегда главнее памяти).
 
 ## 6. Общение с пользователем

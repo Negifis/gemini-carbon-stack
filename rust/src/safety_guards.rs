@@ -10,13 +10,13 @@ use crate::cwg_common;
 use crate::cwg_stop;
 use crate::rio::{self, json_truthy, resolve_command_cwd, val_to_i64, val_to_str};
 
-fn hydrogen_policy_msg() -> String {
+fn helium_policy_msg() -> String {
     format!(
-        "[Model Policy Guard] Модели Gemini Flash отключены. Используйте `Gemini 4 Hydrogen` с уровнем размышления по сложности задачи: `{}` (атомарный smoke-check, <=150 строк перевода), `{}` (стандартный UI/перевод/разведка), `{}` (сложные многошаговые сценарии и спецификации) или `{}` (тяжёлая отладка состояний и гонок).",
-        cwg_common::HYDROGEN_LOW_MODEL,
-        cwg_common::HYDROGEN_MEDIUM_MODEL,
-        cwg_common::HYDROGEN_HIGH_MODEL,
-        cwg_common::HYDROGEN_XHIGH_MODEL,
+        "[Model Policy Guard] Модели Gemini Flash отключены. Используйте `Gemini Helium` с уровнем размышления по сложности задачи: `{}` (атомарный smoke-check, <=150 строк перевода), `{}` (стандартный UI/перевод/разведка), `{}` (сложные многошаговые сценарии и спецификации) или `{}` (тяжёлая отладка состояний и гонок).",
+        cwg_common::HELIUM_LOW_MODEL,
+        cwg_common::HELIUM_MEDIUM_MODEL,
+        cwg_common::HELIUM_HIGH_MODEL,
+        cwg_common::HELIUM_XHIGH_MODEL,
     )
 }
 
@@ -430,10 +430,10 @@ pub fn guard_swarm_invocation_with_payload(
     }
     let model = val_to_str(args.get("model")).trim().to_string();
     if !model.is_empty() && cwg_common::is_flash_model(&model) {
-        return ("deny".to_string(), Some(hydrogen_policy_msg()), None);
+        return ("deny".to_string(), Some(helium_policy_msg()), None);
     }
     if model.to_ascii_lowercase().contains("orchestrator") {
-        return ("deny".to_string(), Some("[Swarm] Use a direct worker model, typically Gemini 4 Hydrogen High or Medium.".into()), None);
+        return ("deny".to_string(), Some("[Swarm] Use a direct worker model, typically Gemini Helium High or Medium.".into()), None);
     }
     let wname = val_to_str(args.get("name"));
     let wname_low = wname.trim().to_ascii_lowercase();
@@ -464,6 +464,9 @@ pub fn guard_swarm_invocation_with_payload(
                 None,
             );
         };
+        if let Some(err) = cwg_stop::simplify_lane_risk_error_for_session(&sess, tp, lane) {
+            return ("deny".to_string(), Some(format!("[Code Work Gate] {}", err)), None);
+        }
         if let Some(err) =
             cwg_stop::simplify_model_priority_error_for_session(&sess, tp, &model, lane)
         {
@@ -481,8 +484,9 @@ pub fn guard_swarm_invocation_with_payload(
                 );
             }
             // INVARIANT: `Stop` independently verifies `[FIXED_SIMPLIFY_LENS: <lane>]` (`has_fixed_prompt`) as backstop.
+            let scoped_brief = prepend_scoped_baseline_hint(&sess, tp, &brief);
             if let Some(fixed_brief) =
-                cwg_common::build_fixed_simplify_brief(lane, &brief).filter(|b| b != &brief)
+                cwg_common::build_fixed_simplify_brief(lane, &scoped_brief).filter(|b| b != &brief)
             {
                 return ("allow".to_string(), None, Some(json!({"brief": fixed_brief})));
             }
@@ -491,7 +495,7 @@ pub fn guard_swarm_invocation_with_payload(
     }
 
     if !review_worker && neon_xhigh(&model) {
-        return ("deny".to_string(), Some("[Swarm] Use Hydrogen High or Medium for an ownership slice. Use the CWG route for independent review.".into()), None);
+        return ("deny".to_string(), Some("[Swarm] Use Helium High or Medium for an ownership slice. Use the CWG route for independent review.".into()), None);
     }
     if action == "add" {
         if payload.is_some() && review_worker {
@@ -512,11 +516,11 @@ pub fn guard_swarm_invocation_with_payload(
         }
         if !review_worker {
             if payload.and_then(|p| p.get("modelName")).and_then(Value::as_str).is_some_and(neon_xhigh) {
-                return ("deny".to_string(), Some("[Swarm preflight] Switch the parent from Neon XHigh to Neon High or Hydrogen, then resume the phase once.".into()), None);
+                return ("deny".to_string(), Some("[Swarm preflight] Switch the parent from Neon XHigh to Neon High or Helium, then resume the phase once.".into()), None);
             }
             let mut changes = Map::new();
             if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
-                changes.insert("model".into(), json!("gemini-4-hydrogen-high"));
+                changes.insert("model".into(), json!(cwg_common::HELIUM_HIGH_MODEL));
             }
             let sharded = args.get("tasks").and_then(Value::as_array).is_some_and(|tasks| !tasks.is_empty());
             let aligned = if prepared {
@@ -555,6 +559,19 @@ fn active_constraints(cwd: &str, workspace_paths: &[String], session: &str) -> (
     crate::continuity_hook::active_constraints(cwd, workspace_paths, None, session)
 }
 
+fn prepend_scoped_baseline_hint<'a>(
+    sess: &str,
+    tp: &str,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if !text.contains(crate::codex_lane::SCOPED_BASELINE_HINT_PREFIX) {
+        if let Some(hint) = crate::codex_lane::active_scoped_baseline_hint_for_session(sess, tp) {
+            return std::borrow::Cow::Owned(format!("{}\n\n{}", hint, text));
+        }
+    }
+    std::borrow::Cow::Borrowed(text)
+}
+
 pub fn guard_subagent_invocation_with_payload(
     payload: &Value,
     args: &Value,
@@ -570,13 +587,13 @@ pub fn guard_subagent_invocation_with_payload(
 
     if !req_model.is_empty() && cwg_common::is_flash_model(&req_model) {
         let suffix = if base_sub_type == "browser" {
-            "Для `browser` запустите swarm-воркера на `gemini-4-hydrogen-<low|medium|high|xhigh>`, который вызовет `invoke_subagent(TypeName='browser', Model='inherit')` (либо передайте `Model='inherit'` внутри Hydrogen-сессии)."
+            "Для `browser` запустите swarm-воркера на `gemini-helium-<low|medium|high|xhigh>`, который вызовет `invoke_subagent(TypeName='browser', Model='inherit')` (либо передайте `Model='inherit'` внутри Helium-сессии)."
         } else {
-            "Запустите задачу через `swarm(action='add', model='gemini-4-hydrogen-<low|medium|high|xhigh>')` или передайте `Model='inherit'` внутри Hydrogen-сессии."
+            "Запустите задачу через `swarm(action='add', model='gemini-helium-<low|medium|high|xhigh>')` или передайте `Model='inherit'` внутри Helium-сессии."
         };
         return (
             "deny".to_string(),
-            Some(format!("{} {}", hydrogen_policy_msg(), suffix)),
+            Some(format!("{} {}", helium_policy_msg(), suffix)),
             None,
         );
     }
@@ -619,8 +636,20 @@ pub fn guard_subagent_invocation_with_payload(
         );
     }
 
+    let mut eff_prompt = prompt.to_string();
+    let mut prompt_changed = false;
+
     if cwg_common::SIMPLIFY_REVIEWERS.contains(&base_sub_type) {
         let sess = rio::session_key(payload);
+        if let Some(err) =
+            cwg_stop::simplify_lane_risk_error_for_session(&sess, transcript_path, base_sub_type)
+        {
+            return (
+                "deny".to_string(),
+                Some(format!("[Code Work Gate] {}", err)),
+                None,
+            );
+        }
         if let Some(err) =
             cwg_stop::simplify_native_fallback_error_for_session(&sess, transcript_path, base_sub_type)
         {
@@ -629,6 +658,12 @@ pub fn guard_subagent_invocation_with_payload(
                 Some(format!("[Code Work Gate] {}", err)),
                 None,
             );
+        }
+        if let std::borrow::Cow::Owned(scoped) =
+            prepend_scoped_baseline_hint(&sess, transcript_path, &eff_prompt)
+        {
+            eff_prompt = scoped;
+            prompt_changed = true;
         }
     }
 
@@ -650,7 +685,7 @@ pub fn guard_subagent_invocation_with_payload(
         }
     }
 
-    if !prompt.contains("[Canonical Constraints]") {
+    if !eff_prompt.contains("[Canonical Constraints]") {
         let eff_cwd = rio::effective_cwd(payload);
         let wps: Vec<String> = payload
             .get("workspacePaths")
@@ -671,15 +706,18 @@ pub fn guard_subagent_invocation_with_payload(
             extra_lines.push(format!("- Cancelled / Do NOT Reintroduce: {}", cancelled_req));
         }
         if !extra_lines.is_empty() {
-            let enriched = format!(
+            eff_prompt = format!(
                 "{}\n\n[Canonical Constraints]\n{}",
-                prompt,
+                eff_prompt,
                 extra_lines.join("\n")
             );
-            return ("allow".to_string(), None, Some(json!({"Prompt": enriched})));
+            prompt_changed = true;
         }
     }
 
+    if prompt_changed {
+        return ("allow".to_string(), None, Some(json!({"Prompt": eff_prompt})));
+    }
     ("allow".to_string(), None, None)
 }
 
@@ -1579,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn test_quota_swarm_worker_default_is_hydrogen_and_brief_shares_prefix() {
+    fn test_quota_swarm_worker_default_is_helium_and_brief_shares_prefix() {
         let payload = json!({"modelName":"Gemini 4 Neon (High)"});
         let launch = |name, brief| {
             guard_swarm_invocation_with_payload(
@@ -1592,7 +1630,7 @@ mod tests {
         assert_eq!(decision, "allow");
         let left = left.unwrap();
         let right = right.unwrap();
-        assert_eq!(left["model"], "gemini-4-hydrogen-high");
+        assert_eq!(left["model"], "gemini-helium-high");
         let left = left["brief"].as_str().unwrap();
         let right = right["brief"].as_str().unwrap();
         assert_eq!(
@@ -1604,7 +1642,7 @@ mod tests {
 
     #[test]
     fn test_quota_worker_start_checks_parent_and_rejects_nested_orchestration() {
-        let add = json!({"action":"add","name":"codec","model":"gemini-4-hydrogen-medium","brief":"Own src/codec.rs. Run codec tests."});
+        let add = json!({"action":"add","name":"codec","model":"gemini-helium-medium","brief":"Own src/codec.rs. Run codec tests."});
         let xhigh = json!({"modelName":"Gemini 4 Neon (XHigh)"});
         assert_eq!(guard_swarm_invocation_with_payload(&add, Some(&xhigh)).0, "deny");
         let allowed_parent = json!({"modelName":"Orchestrator (Neon)"});
@@ -1630,7 +1668,7 @@ mod tests {
         let (dec_non_flash, _) = guard_swarm_invocation(&json!({
             "action": "add",
             "name": "worker-1",
-            "model": "gemini-4-hydrogen-high",
+            "model": "gemini-helium-high",
         }));
         assert_eq!(dec_non_flash, "allow");
 
@@ -1913,7 +1951,7 @@ mod tests {
             injected
         );
 
-        // 2. Reject unknown simplify-* worker name, short brief, disallowed models (Opus/Carbon/Flash/empty), and unverified Neon/Hydrogen fallbacks.
+        // 2. Reject unknown simplify-* worker name, short brief, disallowed models (Opus/Carbon/Flash/empty), and unverified Neon/Helium fallbacks.
         assert_eq!(
             evaluate_pre_tool_use(&make_sw_payload(json!({
                 "action": "add", "name": "simplify-custom", "model": cwg_common::SONNET_HIGH_MODEL, "brief": "Repo C:/repo changed files"
@@ -1926,7 +1964,7 @@ mod tests {
             }))).0,
             "deny"
         );
-        for bad_model in ["", cwg_common::OPUS_HIGH_MODEL, cwg_common::CARBON_HIGH_MODEL, "gemini-3-flash", cwg_common::NEON_XHIGH_MODEL, cwg_common::HYDROGEN_XHIGH_MODEL] {
+        for bad_model in ["", cwg_common::OPUS_HIGH_MODEL, cwg_common::CARBON_HIGH_MODEL, "gemini-3-flash", cwg_common::NEON_XHIGH_MODEL, cwg_common::HELIUM_XHIGH_MODEL] {
             let (d, _, _) = evaluate_pre_tool_use(&make_sw_payload(json!({
                 "action": "add", "name": "simplify-reuse", "model": bad_model, "brief": "Repo C:/repo changed rust/src/a.rs"
             })));
@@ -1941,12 +1979,12 @@ mod tests {
         });
         assert_eq!(evaluate_pre_tool_use(&native_payload).0, "deny");
 
-        // 3. After verified Sonnet 0% quota via `swarm(models)` -> Neon allowed (with fixed prompt overwrite), Hydrogen still denied!
+        // 3. After verified Sonnet 0% quota via `swarm(models)` -> Neon allowed (with fixed prompt overwrite), Helium still denied!
         let models_tx = |quotas: Value| -> String {
             format!(
                 "{}\n{}\n",
                 json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": now_iso, "tool_calls": [{"name": "swarm", "args": {"action": "models", "all": true}}]}),
-                json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": now_iso, "content": json!({"models": [cwg_common::SONNET_HIGH_MODEL, cwg_common::NEON_XHIGH_MODEL, cwg_common::HYDROGEN_XHIGH_MODEL], "quotas": quotas}).to_string()})
+                json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": now_iso, "content": json!({"models": [cwg_common::SONNET_HIGH_MODEL, cwg_common::NEON_XHIGH_MODEL, cwg_common::HELIUM_XHIGH_MODEL], "quotas": quotas}).to_string()})
             )
         };
         fs::write(&tp, models_tx(json!({cwg_common::SONNET_HIGH_MODEL: {"quota_remaining": "0%"}}))).unwrap();
@@ -1957,19 +1995,19 @@ mod tests {
         assert!(ov_neon.and_then(|v| v.get("brief").and_then(|s| s.as_str()).map(|s| s.contains("[FIXED_SIMPLIFY_LENS: simplify-quality-reviewer]"))).unwrap_or(false));
         assert_eq!(
             evaluate_pre_tool_use(&make_sw_payload(json!({
-                "action": "add", "name": "simplify-quality", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Repo C:/repo changed rust/src/a.rs"
+                "action": "add", "name": "simplify-quality", "model": cwg_common::HELIUM_XHIGH_MODEL, "brief": "Repo C:/repo changed rust/src/a.rs"
             }))).0,
             "deny"
         );
 
-        // 4. After Sonnet + Neon 0% quota -> Hydrogen allowed, native invoke_subagent still denied.
+        // 4. After Sonnet + Neon 0% quota -> Helium allowed, native invoke_subagent still denied.
         fs::write(&tp, models_tx(json!({
             cwg_common::SONNET_HIGH_MODEL: {"quota_remaining": "0%"},
             cwg_common::NEON_XHIGH_MODEL: {"quota_remaining": "0%"}
         }))).unwrap();
         assert_eq!(
             evaluate_pre_tool_use(&make_sw_payload(json!({
-                "action": "add", "name": "simplify-efficiency", "model": cwg_common::HYDROGEN_XHIGH_MODEL, "brief": "Repo C:/repo changed rust/src/a.rs"
+                "action": "add", "name": "simplify-efficiency", "model": cwg_common::HELIUM_XHIGH_MODEL, "brief": "Repo C:/repo changed rust/src/a.rs"
             }))).0,
             "allow"
         );
@@ -1979,9 +2017,206 @@ mod tests {
         fs::write(&tp, models_tx(json!({
             cwg_common::SONNET_HIGH_MODEL: {"quota_remaining": "0%"},
             cwg_common::NEON_XHIGH_MODEL: {"quota_remaining": "0%"},
-            cwg_common::HYDROGEN_XHIGH_MODEL: {"quota_remaining": "0%"}
+            cwg_common::HELIUM_XHIGH_MODEL: {"quota_remaining": "0%"}
         }))).unwrap();
         assert_eq!(evaluate_pre_tool_use(&native_payload).0, "allow");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_simplify_pretooluse_injects_scoped_baseline_into_packet() {
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = env::temp_dir().join(format!("carbon-simp-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _home_guard = HomeGuard::enter(&root.join("carbon-home"));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(rio::run_git(&repo_s, &["init"], 5.0).0, 0);
+        assert_eq!(rio::run_git(&repo_s, &["config", "user.email", "test@example.com"], 5.0).0, 0);
+        assert_eq!(rio::run_git(&repo_s, &["config", "user.name", "Test"], 5.0).0, 0);
+
+        let settled = repo.join("settled.rs");
+        let old_f = repo.join("old_impl.rs");
+        fs::write(&settled, "pub fn settled_v0() {}\n").unwrap();
+        fs::write(&old_f, "pub fn old_v0() {}\n").unwrap();
+        assert_eq!(rio::run_git(&repo_s, &["add", "."], 5.0).0, 0);
+        assert_eq!(rio::run_git(&repo_s, &["commit", "-m", "init"], 5.0).0, 0);
+        let head1 = rio::run_git(&repo_s, &["rev-parse", "HEAD"], 5.0).1.trim().to_string();
+
+        // Cycle 1 dirty modifications in both `settled.rs` and `old_impl.rs`.
+        fs::write(&settled, "pub fn settled_v1() {}\n").unwrap();
+        fs::write(&old_f, "pub fn old_v1() {}\n").unwrap();
+        let blocked_tree = rio::capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(cwg_common::is_git_oid(&blocked_tree));
+
+        let sid = format!("test-simp-scope-{}", std::process::id());
+        let tp = root.join("brain").join(&sid).join(".system_generated").join("logs").join("transcript.jsonl");
+        fs::create_dir_all(tp.parent().unwrap()).unwrap();
+        let now = crate::win32_sqlite::now_sec();
+        fs::write(
+            &tp,
+            format!("{}\n", json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": crate::win32_sqlite::format_iso_utc(now), "content": "fix"})),
+        )
+        .unwrap();
+        let norm_repo = rio::normalize_path(&repo_s);
+        let norm_settled = rio::normalize_path(&settled.to_string_lossy());
+        let norm_old = rio::normalize_path(&old_f.to_string_lossy());
+        rio::write_json(&cwg_common::marker_path(&sid), &json!({
+            "session": sid, "first_ts": now - 100.0, "last_durable_ts": now - 5.0,
+            "cwd": norm_repo, "git_root": norm_repo,
+            "paths": [norm_settled, norm_old],
+            "declared_risk": "HIGH", "gate_max_review_rounds": 4, "closed": false,
+        })).unwrap();
+        let m_cur = rio::read_json(&cwg_common::marker_path(&sid)).unwrap();
+        assert!(cwg_common::latch_marker_recovery_reset_for_marker_with_base(&sid, &m_cur, now - 10.0, &blocked_tree));
+
+        // Clean redesign post-blocker: remove `old_impl.rs`, create `new_design.rs`, leave `settled.rs` untouched.
+        fs::remove_file(&old_f).unwrap();
+        let new_f = repo.join("new_design.rs");
+        fs::write(&new_f, "pub fn redesigned_v2() {}\n").unwrap();
+
+        let make_sw = |brief: &str| json!({
+            "conversationId": sid,
+            "transcriptPath": tp.to_string_lossy(),
+            "toolCall": {"name": "swarm", "args": {
+                "action": "add", "name": "simplify-reuse-c2",
+                "model": cwg_common::SONNET_HIGH_MODEL, "brief": brief
+            }}
+        });
+        let (dec, why, ov) = evaluate_pre_tool_use(&make_sw("Repo change packet for redesign verification"));
+        assert_eq!(dec, "allow", "unexpected deny: {:?}", why);
+        let injected = ov.as_ref().and_then(|v| v.get("brief")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            injected.contains("[FIXED_SIMPLIFY_LENS: simplify-reuse-reviewer]")
+                && injected.contains("SCOPED BASELINE (recovery ")
+                && injected.contains("old_impl.rs")
+                && injected.contains("new_design.rs")
+                && !injected.contains("settled.rs"),
+            "post-blocker recovery simplify must scope to redesign files and exclude settled.rs: {}",
+            injected
+        );
+
+        // Next, verify ordinary approved baseline narrowing on dirty uncommitted repo + HEAD commit invalidation.
+        let mut clean_m = rio::read_json(&cwg_common::marker_path(&sid)).unwrap();
+        clean_m.as_object_mut().unwrap().remove("recovery_cycle_reset");
+        rio::write_json(&cwg_common::marker_path(&sid), &clean_m).unwrap();
+        crate::codex_lane::save_approved_baseline(&repo_s, &head1, &blocked_tree, &std::collections::HashMap::new(), false);
+        let (dec_app, _, ov_app) = evaluate_pre_tool_use(&make_sw("Repo incremental follow-up change packet"));
+        assert_eq!(dec_app, "allow");
+        let inj_app = ov_app.as_ref().and_then(|v| v.get("brief")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            inj_app.contains("SCOPED BASELINE (approved ")
+                && inj_app.contains("new_design.rs")
+                && !inj_app.contains("settled.rs"),
+            "approved baseline must scope simplify to post-approval delta: {}",
+            inj_app
+        );
+
+        // Finding 4: Escalating via cycle_declared_risk to XHIGH must stop reusing a HIGH-only approved_baseline.
+        let mut esc_m = rio::read_json(&cwg_common::marker_path(&sid)).unwrap();
+        esc_m["cycle_declared_risk"] = json!({"candidate_first_ts": now - 100.0, "risk": "XHIGH"});
+        rio::write_json(&cwg_common::marker_path(&sid), &esc_m).unwrap();
+        let (dec_esc, _, ov_esc) = evaluate_pre_tool_use(&make_sw("Escalated XHIGH change packet"));
+        assert_eq!(dec_esc, "allow");
+        let inj_esc = ov_esc.as_ref().and_then(|v| v.get("brief")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            !inj_esc.contains("SCOPED BASELINE ("),
+            "XHIGH cycle escalation must not reuse HIGH-only approved_baseline: {}",
+            inj_esc
+        );
+        esc_m.as_object_mut().unwrap().remove("cycle_declared_risk");
+        rio::write_json(&cwg_common::marker_path(&sid), &esc_m).unwrap();
+
+        // Finding 5: >24 changed files marks preview truncated and emits full-scope `--no-renames` git diff commands without dropping pathspecs on 9+ secondary files.
+        for idx in 0..26 {
+            fs::write(repo.join(format!("extra_bulk_{:02}.rs", idx)), format!("pub fn b{}() {{}}\n", idx)).unwrap();
+        }
+        let sec_repo = root.join("sec_repo");
+        fs::create_dir_all(&sec_repo).unwrap();
+        let sec_s = sec_repo.to_string_lossy().into_owned();
+        assert_eq!(rio::run_git(&sec_s, &["init"], 5.0).0, 0);
+        assert_eq!(rio::run_git(&sec_s, &["config", "user.name", "Test"], 5.0).0, 0);
+        assert_eq!(rio::run_git(&sec_s, &["config", "user.email", "test@example.com"], 5.0).0, 0);
+        assert_eq!(rio::run_git(&sec_s, &["config", "core.autocrlf", "false"], 5.0).0, 0);
+        fs::write(sec_repo.join("unrelated_sec.rs"), "pub fn unrel0() {}\n").unwrap();
+        assert_eq!(rio::run_git(&sec_s, &["add", "."], 5.0).0, 0);
+        assert_eq!(rio::run_git(&sec_s, &["commit", "-m", "init-sec"], 5.0).0, 0);
+        fs::write(sec_repo.join("unrelated_sec.rs"), "pub fn unrel_dirty() {}\n").unwrap();
+        let mut sec_cand_paths = Vec::new();
+        for idx in 0..10 {
+            let p = sec_repo.join(format!("sec_cand_{:02}.rs", idx));
+            fs::write(&p, format!("pub fn s{}() {{}}\n", idx)).unwrap();
+            sec_cand_paths.push(rio::normalize_path(&p.to_string_lossy()));
+        }
+        let mut bulk_m = rio::read_json(&cwg_common::marker_path(&sid)).unwrap();
+        let mut all_paths: Vec<Value> = bulk_m.get("paths").and_then(Value::as_array).cloned().unwrap_or_default();
+        for sp in &sec_cand_paths {
+            all_paths.push(Value::String(sp.clone()));
+        }
+        bulk_m["paths"] = Value::Array(all_paths);
+        bulk_m["known_git_roots"] = json!([norm_repo, rio::normalize_path(&sec_s)]);
+        rio::write_json(&cwg_common::marker_path(&sid), &bulk_m).unwrap();
+
+        let (dec_many, _, ov_many) = evaluate_pre_tool_use(&make_sw("Bulk follow-up change packet"));
+        assert_eq!(dec_many, "allow");
+        let inj_many = ov_many.as_ref().and_then(|v| v.get("brief")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            inj_many.contains("truncated preview: first 24 of")
+                && inj_many.contains("Full scope commands:")
+                && inj_many.contains("diff --name-only --no-renames")
+                && inj_many.contains("-- 'sec_cand_00.rs'")
+                && inj_many.contains("'sec_cand_09.rs'")
+                && !inj_many.contains("unrelated_sec.rs"),
+            "25+ changed paths must warn about truncation and keep --no-renames + unbroken pathspecs across secondary roots: {}",
+            inj_many
+        );
+        rio::write_json(&cwg_common::marker_path(&sid), &esc_m).unwrap();
+
+        // Finding 6: Native fallback invoke_subagent(simplify-*) after all 3 swarm tiers hit 0% quota injects SCOPED BASELINE into Prompt.
+        let models_tx = format!(
+            "{}\n{}\n",
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": crate::win32_sqlite::format_iso_utc(now), "tool_calls": [{"name": "swarm", "args": {"action": "models", "all": true}}]}),
+            json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": crate::win32_sqlite::format_iso_utc(now), "content": json!({"models": [cwg_common::SONNET_HIGH_MODEL, cwg_common::NEON_XHIGH_MODEL, cwg_common::HELIUM_XHIGH_MODEL], "quotas": {
+                cwg_common::SONNET_HIGH_MODEL: {"quota_remaining": "0%"},
+                cwg_common::NEON_XHIGH_MODEL: {"quota_remaining": "0%"},
+                cwg_common::HELIUM_XHIGH_MODEL: {"quota_remaining": "0%"}
+            }}).to_string()})
+        );
+        fs::write(&tp, models_tx).unwrap();
+        let native_sw = json!({
+            "conversationId": sid,
+            "transcriptPath": tp.to_string_lossy(),
+            "toolCall": {"name": "invoke_subagent", "args": {
+                "TypeName": "simplify-reuse-reviewer",
+                "Model": "inherit",
+                "Prompt": "Repo incremental follow-up change packet for native fallback"
+            }}
+        });
+        let (dec_nat, why_nat, ov_nat) = evaluate_pre_tool_use(&native_sw);
+        assert_eq!(dec_nat, "allow", "unexpected native fallback deny: {:?}", why_nat);
+        let nat_prompt = ov_nat.as_ref().and_then(|v| v.get("Prompt")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            nat_prompt.contains("SCOPED BASELINE (approved ")
+                && nat_prompt.contains("native fallback"),
+            "native simplify fallback must inject SCOPED BASELINE into Prompt: {}",
+            nat_prompt
+        );
+
+        // Advancing HEAD via commit invalidates prior approved baseline.
+        assert_eq!(rio::run_git(&repo_s, &["add", "."], 5.0).0, 0);
+        assert_eq!(rio::run_git(&repo_s, &["commit", "-m", "commit-all"], 5.0).0, 0);
+        let (dec_comm, _, ov_comm) = evaluate_pre_tool_use(&make_sw("Post-commit follow-up change packet"));
+        assert_eq!(dec_comm, "allow");
+        let inj_comm = ov_comm.as_ref().and_then(|v| v.get("brief")).and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            !inj_comm.contains("SCOPED BASELINE ("),
+            "advancing HEAD must invalidate prior approved baseline: {}",
+            inj_comm
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

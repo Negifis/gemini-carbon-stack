@@ -1405,11 +1405,11 @@ pub(crate) fn collect_doctor_report_for_os(
         neon_levels.insert("medium", cwg_common::NEON_MEDIUM_MODEL);
         neon_levels.insert("high", cwg_common::NEON_HIGH_MODEL);
         neon_levels.insert("xhigh", cwg_common::NEON_XHIGH_MODEL);
-        let mut hydrogen_levels = BTreeMap::new();
-        hydrogen_levels.insert("low", cwg_common::HYDROGEN_LOW_MODEL);
-        hydrogen_levels.insert("medium", cwg_common::HYDROGEN_MEDIUM_MODEL);
-        hydrogen_levels.insert("high", cwg_common::HYDROGEN_HIGH_MODEL);
-        hydrogen_levels.insert("xhigh", cwg_common::HYDROGEN_XHIGH_MODEL);
+        let mut helium_levels = BTreeMap::new();
+        helium_levels.insert("low", cwg_common::HELIUM_LOW_MODEL);
+        helium_levels.insert("medium", cwg_common::HELIUM_MEDIUM_MODEL);
+        helium_levels.insert("high", cwg_common::HELIUM_HIGH_MODEL);
+        helium_levels.insert("xhigh", cwg_common::HELIUM_XHIGH_MODEL);
         let max_rounds = cwg_common::MAX_ORDINARY_REVIEW_ROUNDS;
         let max_closure = cwg_common::MAX_CLOSURE_PASSES_PER_CYCLE;
         let plugin_agents: BTreeSet<&str> = codex_lane::NATIVE_REVIEWERS
@@ -1422,7 +1422,7 @@ pub(crate) fn collect_doctor_report_for_os(
             "model_routing".to_string(),
             json!({
                 "coordinator": cwg_common::ORCHESTRATOR_NEON_MODEL,
-                "coordinator_scope": "native Antigravity Orchestrator (Neon/Carbon planner + Hydrogen/Neon executor) for everyday engineering; use direct Neon/Carbon for deep architecture and Codex review fixes",
+                "coordinator_scope": "native Antigravity Orchestrator (Neon/Carbon planner + Helium/Neon executor) for everyday engineering; use direct Neon/Carbon for deep architecture and Codex review fixes",
                 "direct_engineering": {
                     "architecture_and_review_fixes": [
                         cwg_common::NEON_HIGH_MODEL,
@@ -1432,19 +1432,19 @@ pub(crate) fn collect_doctor_report_for_os(
                     "orchestrator_default": cwg_common::ORCHESTRATOR_NEON_MODEL,
                 },
                 "pipeline_order": format!(
-                    "unittest -> mandatory simplify (STANDARD: 1x {}; HIGH/XHIGH: 3 parallel fixed lenses [{}] via swarm {} -> {} -> {} before review) -> primary review (1..{}) -> APPROVED | (Round {} ESCALATE -> mandatory research -> fix + re-test -> <={} --closure passes -> pr-ready/draft-blocked)",
+                    "unittest -> mandatory simplify (STANDARD: 1x {}; HIGH/XHIGH: 3 parallel fixed lenses [{}] via swarm {} -> {} -> {} before review) -> primary review (1..{}) -> APPROVED | (Round {} ESCALATE -> mandatory research -> fix + re-test -> <={} --closure passes); if blocked/exhausted -> fresh recovery cycle (docs/web research -> clean fix/redesign -> tests -> fresh simplify -> --fresh-cycle); draft-blocked ONLY on objective external blocker",
                     cwg_common::SIMPLIFY_SWARM_LANE,
                     cwg_common::SIMPLIFY_SWARM_LENSES.join(", "),
                     cwg_common::SONNET_HIGH_MODEL,
                     cwg_common::NEON_XHIGH_MODEL,
-                    cwg_common::HYDROGEN_XHIGH_MODEL,
+                    cwg_common::HELIUM_XHIGH_MODEL,
                     max_rounds, max_rounds, max_closure
                 ),
                 "mandatory_simplify": {
                     "enforcement": "PreToolUse fixed-prompt injection + model priority guard + hard Stop gate + Round 1 codex-lane pre-review guard",
                     "primary_model": cwg_common::SONNET_HIGH_MODEL,
                     "fallback_model": cwg_common::NEON_XHIGH_MODEL,
-                    "secondary_fallback_model": cwg_common::HYDROGEN_XHIGH_MODEL,
+                    "secondary_fallback_model": cwg_common::HELIUM_XHIGH_MODEL,
                     "standard": cwg_common::SIMPLIFY_SWARM_LANE,
                     "high_and_xhigh": cwg_common::SIMPLIFY_SWARM_LENSES,
                     "canonical_lanes": {
@@ -1458,12 +1458,12 @@ pub(crate) fn collect_doctor_report_for_os(
                         cwg_common::SIMPLIFY_SWARM_LENSES.join("|"),
                         cwg_common::SONNET_HIGH_MODEL,
                         cwg_common::NEON_XHIGH_MODEL,
-                        cwg_common::HYDROGEN_XHIGH_MODEL,
+                        cwg_common::HELIUM_XHIGH_MODEL,
                     ),
                 },
                 "plugin_agents": plugin_agents,
                 "external_review": format!(
-                    "codex-cli (HIGH: {} medium, XHIGH: {} ultra; 1..{} rounds in one session; after Round {} ESCALATE: mandatory research -> fix + re-test -> <={} --closure passes -> pr-ready/draft-blocked)",
+                    "codex-cli (HIGH: {} medium, XHIGH: {} ultra; 1..{} rounds in one session; after Round {} ESCALATE: mandatory research -> fix + re-test -> <={} --closure passes; if blocked/exhausted: 5-step recovery cycle + --fresh-cycle; draft-blocked ONLY on objective external blocker)",
                     cwg_common::CODEX_SOL_MODEL, cwg_common::CODEX_ASTRA_MODEL, max_rounds, max_rounds, max_closure
                 ),
                 "internal_review": {
@@ -1484,9 +1484,9 @@ pub(crate) fn collect_doctor_report_for_os(
                         "high_review_escalation",
                     ],
                 },
-                "auxiliary_hydrogen": {
+                "auxiliary_helium": {
                     "replaces": "gemini-flash (disabled)",
-                    "models_by_complexity": hydrogen_levels,
+                    "models_by_complexity": helium_levels,
                     "swarm_brief_roles": [
                         "browser",
                         "translator",
@@ -1812,7 +1812,7 @@ mod tests {
         );
         assert_eq!(
             report["model_routing"]["mandatory_simplify"]["secondary_fallback_model"],
-            cwg_common::HYDROGEN_XHIGH_MODEL
+            cwg_common::HELIUM_XHIGH_MODEL
         );
         assert_eq!(
             report["model_routing"]["mandatory_simplify"]["standard"],
@@ -1836,7 +1836,7 @@ mod tests {
         assert!(
             simp_inv.contains(cwg_common::SONNET_HIGH_MODEL)
                 && simp_inv.contains(cwg_common::NEON_XHIGH_MODEL)
-                && simp_inv.contains(cwg_common::HYDROGEN_XHIGH_MODEL)
+                && simp_inv.contains(cwg_common::HELIUM_XHIGH_MODEL)
                 && simp_inv.contains(cwg_common::SIMPLIFY_SWARM_LANE)
         );
         assert_eq!(
@@ -1895,10 +1895,10 @@ mod tests {
             .as_str()
             .unwrap_or("");
         assert!(pipeline.starts_with(
-            "unittest -> mandatory simplify (STANDARD: 1x simplify-reviewer; HIGH/XHIGH: 3 parallel fixed lenses [simplify-reuse, simplify-quality, simplify-efficiency] via swarm claude-sonnet-5-5-high -> gemini-4-neon-xhigh -> gemini-4-hydrogen-xhigh before review) -> primary review (1..4) -> APPROVED"
+            "unittest -> mandatory simplify (STANDARD: 1x simplify-reviewer; HIGH/XHIGH: 3 parallel fixed lenses [simplify-reuse, simplify-quality, simplify-efficiency] via swarm claude-sonnet-5-5-high -> gemini-4-neon-xhigh -> gemini-helium-xhigh before review) -> primary review (1..4) -> APPROVED"
         ));
         assert!(pipeline.contains(
-            "mandatory research -> fix + re-test -> <=2 --closure passes -> pr-ready/draft-blocked"
+            "mandatory research -> fix + re-test -> <=2 --closure passes); if blocked/exhausted -> fresh recovery cycle (docs/web research -> clean fix/redesign -> tests -> fresh simplify -> --fresh-cycle); draft-blocked ONLY on objective external blocker"
         ));
         assert!(!pipeline.contains("redesign-reset"));
         assert!(!pipeline.contains("research-reset"));

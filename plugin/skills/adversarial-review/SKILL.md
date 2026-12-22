@@ -1,6 +1,6 @@
 ---
 name: adversarial-review
-description: "Pragmatic independent adversarial code review (codex-lane primary, Opus/Neon/Carbon fallback) with finite closure."
+description: "Pragmatic independent adversarial code review (codex-lane primary, Opus/Neon/Carbon fallback) with non-terminal fresh-cycle recovery."
 ---
 
 # `/adversarial-review` — Pragmatic Independent Review
@@ -10,8 +10,8 @@ description: "Pragmatic independent adversarial code review (codex-lane primary,
 ## 1. Pre-Review Hygiene
 
 - Clarify core invariants before editing and keep candidates coherent and reviewable (split oversized cross-cutting changes cleanly before Round 1; `codex-lane` warns non-blockingly on large diffs).
-- Complete local tests/checks first, then run the mandatory single-pass 3-lens `simplify` (`simplify-reuse`, `simplify-quality`, `simplify-efficiency` via `swarm` on `claude-sonnet-5-5-high`, fallback `gemini-4-neon-xhigh` -> `gemini-4-hydrogen-xhigh`, `PreToolUse` injects fixed Claude prompts; kill workers cleanly) **before** Round 1 (`simplify` skill).
-- Fix scoped Codex findings on Hydrogen High or Medium. Escalate one disputed design to Neon High or Carbon High.
+- Complete local tests/checks first, then run the mandatory single-pass 3-lens `simplify` (`simplify-reuse`, `simplify-quality`, `simplify-efficiency` via `swarm` on `claude-sonnet-5-5-high`, fallback `gemini-4-neon-xhigh` -> `gemini-helium-xhigh`, `PreToolUse` injects fixed Claude prompts; kill workers cleanly) **before** Round 1 (`simplify` skill).
+- Fix scoped Codex findings on Helium High or Medium. Escalate one disputed design to Neon High or Carbon High.
 
 ## 2. Primary Review: OpenAI Codex (`carbon-stack codex-lane`)
 
@@ -31,8 +31,8 @@ $null | carbon-stack codex-lane review `
   --summary "<changes made, touched contracts, verified checks>"
 ```
 
-- **`HIGH`** uses `gpt-6.2-sol` (`effort=medium`); **`XHIGH`** (`--xhigh`) uses `gpt-6.2-astra` (`effort=ultra`).
-- **Compact packet + clean delta resume:** Round 1 sends concise context + `git diff --stat` (inline diff only if `< 25 KB`; explicit `[TRUNCATED]` marker when capped); Rounds `2..4` and `--closure` automatically resume the same Codex thread with lean remediation interdiff and active `ANTI-BOOMERANG LEDGER`. Do not wrap with short custom `--timeout` values; a local timeout does not burn rounds or permit fallback.
+- **`HIGH`** uses `gpt-6.2-sol` (`effort=medium`); **`XHIGH`** (`--xhigh`) uses `gpt-6.3-astra` (`effort=ultra`).
+- **Compact packet, monotonic narrowing & clean delta resume:** Round 1 sends concise context + `git diff --stat` (inline diff only if `< 25 KB`; explicit `[TRUNCATED]` marker when capped), and narrows monotonically via `round_1_scoped_recovery` (`SCOPED POST-BLOCKER DIFF`) on `--fresh-cycle` recovery/clean redesigns or `round_1_scoped_baseline` (`SCOPED DIFF SINCE APPROVED BASELINE`) on uncommitted follow-ups for matching `HEAD`/tier (`--xhigh` never reuses a `HIGH`-only baseline); Rounds `2..4` and `--closure` automatically resume the same Codex thread with lean remediation interdiff and active `ANTI-BOOMERANG LEDGER`. Do not wrap with short custom `--timeout` values; a local timeout does not burn rounds or permit fallback.
 
 ## 3. Fallback Engine (Only on Verified Codex Outage / Unavailability)
 
@@ -55,4 +55,5 @@ Only when `codex-lane check` reports unavailable/open breaker or live Codex outa
          --finding "<short title>" --category "<intent-conflict|accepted-risk|no-practical-gain|deferred-improvement>" `
          --reason "<evidence-backed rationale>"
        ```
-- **`Round 4: ESCALATE`** -> execute **one** focused research pass, then fix + re-test and run `<= 2` `--closure` passes in the same session (`READY` -> `verified`/`pr-ready`; 2nd `BLOCKED` -> `[gate] draft-blocked`). No reset cycles.
+- **`Round 4: ESCALATE`** -> execute **one** focused research pass, then fix + re-test and run `<= 2` `--closure` passes in the same session (`READY` -> `verified`/`pr-ready`).
+- **Gate Blockage / Cycle Exhaustion (`4/4` rounds without `APPROVED` or `2/2` `--closure` `BLOCKED`):** exhausting review rounds or `draft-blocked` is **never** task completion. Execute the 5-step Gate Recovery Cycle (`development-verification` §5): research root cause via docs/GitHub/web, cleanly fix or replace the problematic component without crutches (preserving compatibility), run scoped QA/UX and fresh post-block `simplify`, then launch a completely unbiased Round 1/4 session via `carbon-stack codex-lane review --fresh-cycle` (passing only current `BUSINESS_INTENT`, code, and acceptance criteria with zero memory of prior rounds/verdicts; `codex-lane` automatically diffs only post-blocker changes/redesigns from the prior settled tree). If post-block investigation instead uncovers a genuine external blocker requiring no repo edits (missing owner credentials/access or required owner decision), verify it independently via `carbon-stack codex-lane review --confirm-external-blocker` before closing as `draft-blocked` (`review_unavailable` / `simplify_unavailable` / confirmed `EXTERNAL_BLOCKER:` only).

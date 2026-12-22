@@ -11,12 +11,12 @@ Use a swarm when work has independent file or module boundaries. Register disjoi
 
 | Work | Model |
 |---|---|
-| Scout, navigate, implement an ownership slice, fix a CWG finding | Hydrogen High or Medium |
+| Scout, navigate, implement an ownership slice, fix a CWG finding | Helium High or Medium |
 | Plan and partition a swarm | Neon High |
-| One difficult decision or root cause | Carbon High, then return to Hydrogen |
+| One difficult decision or root cause | Carbon High, then return to Helium |
 | Coupled single-stream work | Native Orchestrator in the parent |
 
-Set the parent to Neon High or Hydrogen before `/swarm`. Pass `gemini-4-hydrogen-high` or `gemini-4-hydrogen-medium` on worker launches. Worker models must be direct models. For mandatory Simplify and independent fallback review use the dedicated CWG routes. Keep their evidence and cleanup requirements.
+Set the parent to Neon High or Helium before `/swarm`. Pass `gemini-helium-high` or `gemini-helium-medium` on worker launches. Worker models must be direct models. For mandatory Simplify and independent fallback review use the dedicated CWG routes. Keep their evidence and cleanup requirements.
 
 ## Worker packets and review
 
@@ -30,4 +30,4 @@ Use focused search before reading file ranges. Share concise Board findings with
 
 Budget 30–40k context. Use ownership, short Board messages, candidate identity and check verdicts. Delegate source, diff, and raw log reads. For denied reads use bounded search or excerpts. Launch slices together and let the coordinator sleep. Use one `swarm_wait` at a phase boundary, then process unseen Board messages. Act on a blocked wait before trying again.
 
-Use `@mention` while the pool reports warm. Defaults are 270 seconds, 80k warm and 140k hard context (`CARBON_SWARM_WARM_IDLE_SEC`, `CARBON_SWARM_WARM_CONTEXT_TOKENS`, `CARBON_SWARM_HARD_CONTEXT_TOKENS`). For a pending kill, run the named `swarm kill` first. The hook rechecks the snapshot. Wait for confirmed termination, then launch a fresh Hydrogen worker with the bounded handoff. Preserve dirty worktrees with `worktree-guard`. Checkpoint an Orchestrator at 150k input after at least 270s idle or when cache reads fall below half the input. Hot work can continue, with one checkpoint hint over 200k.
+Use `@mention` while the pool reports warm. Defaults are 270 seconds, 80k warm and 140k hard context (`CARBON_SWARM_WARM_IDLE_SEC`, `CARBON_SWARM_WARM_CONTEXT_TOKENS`, `CARBON_SWARM_HARD_CONTEXT_TOKENS`). For a pending kill, run the named `swarm kill` first. The hook rechecks the snapshot. Wait for confirmed termination, then launch a fresh Helium worker with the bounded handoff. Preserve dirty worktrees with `worktree-guard`. Checkpoint an Orchestrator at 150k input after at least 270s idle or when cache reads fall below half the input. Hot work can continue, with one checkpoint hint over 200k.

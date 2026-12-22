@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use crate::cwg_common;
 use crate::rio::{self, json_truthy, meta_mtime_ns, sha256_hex};
-use crate::win32_sqlite::{is_link_or_junction, now_sec, run_command_with_job};
+use crate::win32_sqlite::{is_link_or_junction, is_meta_link_or_reparse, now_sec, run_command_with_job};
 
 pub const EDIT_TOOLS: &[&str] = &[
     "edit_file",
@@ -23,7 +23,7 @@ pub const CHECK_KIND_CHECK: &str = "check";
 pub const CHECK_KIND_UNCERTAIN: &str = "uncertain_check";
 pub const CHECK_KIND_SKIPPED: &str = "check_skipped";
 
-const CHECKS_LEDGER_MAX_BYTES: u64 = 2_000_000;
+pub(crate) const CHECKS_LEDGER_MAX_BYTES: u64 = 2_000_000;
 
 const NON_GIT_SCAN_MAX_FILES: usize = 400;
 const NON_GIT_SCAN_MAX_DEPTH: usize = 4;
@@ -173,7 +173,7 @@ fn bookkeeping_cmd_re() -> &'static Regex {
         let chat_bus_bin = exe_pat_followed_by_space("chat-bus", r"(?:\.exe)?", false);
         let bk_tail = format!(r#"(?:\s+(?:[^|;&\r\n"']|{}|{})*)?"#, PS_DQ_PAT, PS_SQ_PAT);
         let pat = format!(
-            r"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?(?:{py}\s+(?:-(?:X\s+utf8|[uBEsSO])\s+)*(?:{bk}|(?:{cont}\s+{cont_sub}|{cl}\s+{cl_sub}|{cb_py}\s+{cb_sub}))|{cs}\s+(?:(?:carbon[-_]memory|gate[-_]inbox|chip[-_]handoff|swarm[-_]cache|swarm[-_]ctl)\b|continuity\s+{cont_sub}|codex[-_]lane\s+{cl_sub})|{cb}\s+{cb_sub}){tail}\z",
+            r"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?(?:{py}\s+(?:-(?:X\s+utf8|[uBEsSO])\s+)*(?:{bk}|(?:{cont}\s+{cont_sub}|{cl}\s+{cl_sub}|{cb_py}\s+{cb_sub}))|{cs}\s+(?:(?:carbon[-_]memory|gate[-_]inbox|verify[-_]ci|chip[-_]handoff|swarm[-_]cache|swarm[-_]ctl)\b|continuity\s+{cont_sub}|codex[-_]lane\s+{cl_sub})|{cb}\s+{cb_sub}){tail}\z",
             py = py,
             bk = bk_scripts,
             cont = continuity,
@@ -305,37 +305,45 @@ fn extended_gate_validation_re() -> &'static Regex {
     })
 }
 
-fn extended_pkg_script_re() -> &'static Regex {
+fn extended_pkg_script_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // SAFETY: Gate check tracking only accepts package-manager `validate|verify` scripts after verifying the script exists in the resolved nearest `package.json` (eliminating `.npmrc` `if-present=true` silent exit-0 skips) without widening File Ownership Guard.
-        let s = r"(?:[A-Za-z0-9_.-]+:)*(?:validate|verify)(?:[:_-][A-Za-z0-9_:.-]+)*";
-        let pat = format!(
-            r#"(?i)\A\s*(?:\$null\s*\|\s*)?(?:&\s*)?(?:bun(?:\.exe)?\s+run|npm(?:\.cmd)?\s+run|(?:pnpm|yarn)(?:\.cmd)?(?:\s+run)?)\s+(?:'(?P<sq>{s})'|"(?P<dq>{s})"|(?P<bare>{s}))(?P<tail>(?:\z|[\s|;&][\s\S]*))"#,
-            s = s,
-        );
-        Regex::new(&pat).expect("extended_pkg_script_re")
+        Regex::new(r"(?i)\A(?:[A-Za-z0-9_.-]+:)*(?:validate|verify)(?:[:_-][A-Za-z0-9_:.-]+)*\z")
+            .expect("extended_pkg_script_name_re")
     })
-}
-
-fn double_dash_sep_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:\A|\s)--(?:\z|\s)").expect("double_dash_sep_re"))
 }
 
 fn nav_target_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // SAFETY: Accept only native PowerShell directory-change syntax (at most one `-LiteralPath`/`-Path` flag; never cmd.exe `/d`, which PowerShell rejects while continuing in the original directory).
+        // SAFETY: Accept only native PowerShell directory-change syntax (at most one `-LiteralPath`/`-Path` flag and optional `-ErrorAction`/`-ea` `Stop`|`Continue`, never error-suppressing flags, redirections, or cmd.exe `/d`, which PowerShell rejects while continuing in the original directory). Allow leading `/` in bare targets so POSIX paths like `/worktrees/backend` work uniformly.
         Regex::new(
-            r#"(?i)\A\s*(?:cd|chdir|Set-Location|sl|Push-Location|pushd)\s+(?:(?:-LiteralPath|-Path)\s+)?(?:'(?P<sq>(?:''|[^'])+)'|"(?P<dq>[^"$`\r\n]+)"|(?P<bare>[^\s|;&"'`$()\r\n/-][^\s|;&"'`$()\r\n]*))\s*\z"#,
+            r#"(?i)\A\s*(?:cd|chdir|Set-Location|sl|Push-Location|pushd)\s+(?:(?:-ErrorAction|-ea)(?:\s+|:)(?:Stop|Continue|'Stop'|'Continue'|"Stop"|"Continue")\s+)?(?:(?:-LiteralPath|-Path)\s+)?(?:'(?P<sq>(?:''|[^'])+)'|"(?P<dq>[^"$`\r\n]+)"|(?P<bare>[^\s|;&"'`$()<>\r\n-][^\s|;&"'`$()<>\r\n]*))(?:\s+(?:-ErrorAction|-ea)(?:\s+|:)(?:Stop|Continue|'Stop'|'Continue'|"Stop"|"Continue"))?\s*\z"#,
         )
         .expect("nav_target_re")
     })
 }
 
-fn advance_shell_nav_cwd(prev_cwd: Option<PathBuf>, seg: &str) -> Option<PathBuf> {
-    // SAFETY: Advance per-segment shell cwd only for valid literal PowerShell navigation targets (never `git -C` or `cd /d`); fail closed (`None`) on `Pop-Location`, bare `cd`, wildcards, variables, drive-relative paths (`C:` / `C:sub`), or non-existent dirs so package-script verification inspects the exact executing package.
+fn is_safe_literal_dir_target(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let is_drive_relative = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'));
+    !(trimmed.is_empty()
+        || trimmed == "-"
+        || trimmed == "+"
+        || trimmed.starts_with('~')
+        || is_drive_relative
+        || trimmed
+            .chars()
+            .any(|ch| matches!(ch, '$' | '`' | '*' | '?' | '[' | ']')))
+}
+
+pub(crate) fn parse_literal_nav_target(seg: &str) -> Option<String> {
+    // SAFETY: Accept only literal single-segment PowerShell/POSIX navigation syntax; fail closed (`None`) on
+    // `Pop-Location`, bare `cd`, wildcards, variables, `-` / `+` / `~`, or drive-relative paths (`C:` / `C:sub`).
     let caps = nav_target_re().captures(seg)?;
     let raw = if let Some(m) = caps.name("sq") {
         m.as_str().replace("''", "'")
@@ -345,29 +353,176 @@ fn advance_shell_nav_cwd(prev_cwd: Option<PathBuf>, seg: &str) -> Option<PathBuf
         caps.name("bare")?.as_str().to_string()
     };
     let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let is_drive_relative = bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && !matches!(bytes.get(2), Some(b'\\' | b'/'));
-    if trimmed.is_empty()
-        || trimmed == "-"
-        || trimmed == "+"
-        || trimmed.starts_with('~')
-        || is_drive_relative
-        || trimmed
-            .chars()
-            .any(|ch| matches!(ch, '$' | '`' | '*' | '?' | '[' | ']'))
-    {
+    if !is_safe_literal_dir_target(trimmed) {
         return None;
     }
-    let p = Path::new(trimmed);
-    let resolved = if p.is_absolute() {
-        p.to_path_buf()
+    Some(trimmed.to_string())
+}
+
+fn join_nav_target(prev_cwd: Option<&Path>, target: &str) -> Option<PathBuf> {
+    let p = Path::new(target);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
     } else {
-        prev_cwd?.join(p)
-    };
+        prev_cwd.map(|base| base.join(p))
+    }
+}
+
+pub(crate) fn resolve_lexical_dir(base_dir: Option<&str>, target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if !is_safe_literal_dir_target(trimmed) {
+        return None;
+    }
+    let base = base_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| rio::resolve_abs_path(Path::new(s)));
+    let joined = join_nav_target(base.as_deref(), trimmed)?;
+    Some(rio::resolve_abs_path(&joined).to_string_lossy().into_owned())
+}
+
+fn advance_shell_nav_cwd(prev_cwd: Option<PathBuf>, seg: &str) -> Option<PathBuf> {
+    // SAFETY: Enforce `.is_dir()` on disk so `package.json` inspection tracks the exact existing package.
+    let target = parse_literal_nav_target(seg)?;
+    let resolved = join_nav_target(prev_cwd.as_deref(), &target)?;
     resolved.is_dir().then(|| rio::resolve_abs_path(&resolved))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidationSegContext {
+    pub seg: String,
+    pub nav_cwd: Option<String>,
+    pub nav_unobservable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ValidationSegmentsAnalysis {
+    pub segments: Vec<ValidationSegContext>,
+    pub leading_nav_cwd: Option<String>,
+    pub leading_nav_unobservable: bool,
+}
+
+/// Analyzes shell command segments cleanly, resolving literal directory navigation across benign
+/// PowerShell setup/read-only segments while flagging unobservable/conditional navigation blocks.
+pub(crate) fn analyze_validation_segments(
+    raw_cmd: &str,
+    base_cwd: Option<&str>,
+) -> ValidationSegmentsAnalysis {
+    let mut cur_dir: Option<PathBuf> = base_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| rio::resolve_abs_path(Path::new(s)));
+    let mut lazy_cwd = LazyShellCwd::new(base_cwd);
+    let mut moved = false;
+    let mut saw_nav = false;
+    let mut suppresses_ps_errors = false;
+    let mut nav_broken = false;
+    let mut brace_depth: usize = 0;
+    let mut seen_first_val = false;
+    let mut out = ValidationSegmentsAnalysis::default();
+
+    let segments = split_shell_segments(raw_cmd, false);
+    for (idx, (op, seg)) in segments.iter().enumerate() {
+        let is_null_pipe = idx > 0 && is_null_pipe_feeder(&segments, idx - 1);
+        if op == "||" {
+            nav_broken = true;
+        }
+        let unq = strip_quoted(seg);
+        let opens = unq.bytes().filter(|&b| b == b'{').count();
+        let closes = unq.bytes().filter(|&b| b == b'}').count();
+        let entered_in_block = brace_depth > 0;
+        let next_brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+        let mut hidden_val_subs: Vec<String> = Vec::new();
+        if opens > 0 || closes > 0 || unq.contains("$(") || unq.contains('(') || unq.contains(')') {
+            for (_, sub) in split_shell_segments(seg, true) {
+                if nav_segment_re().is_match(&sub) || ps_assign_suppresses_errors(&sub) {
+                    nav_broken = true;
+                }
+                if is_validation_segment_with_mode(&sub, true, None) {
+                    hidden_val_subs.push(sub);
+                }
+            }
+        }
+        let is_val = is_validation_segment_with_mode(seg, true, Some(&mut lazy_cwd));
+        let in_block = entered_in_block || next_brace_depth > 0 || (opens > 0 && is_val);
+
+        if is_null_pipe_feeder(&segments, idx) {
+            brace_depth = next_brace_depth;
+            continue;
+        }
+        if is_bookkeeping_segment(seg) && !in_block {
+            brace_depth = next_brace_depth;
+            continue;
+        }
+        if is_val {
+            let seg_op_ok = op.is_empty() || op == ";" || op == "&&" || is_null_pipe;
+            let seg_unobs =
+                nav_broken || in_block || !seg_op_ok || (suppresses_ps_errors && saw_nav);
+            let seg_nav_cwd = (!seg_unobs && moved)
+                .then(|| cur_dir.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .flatten();
+            if !seen_first_val {
+                seen_first_val = true;
+                out.leading_nav_cwd = seg_nav_cwd.clone();
+                out.leading_nav_unobservable = seg_unobs;
+            }
+            out.segments.push(ValidationSegContext {
+                seg: seg.clone(),
+                nav_cwd: seg_nav_cwd,
+                nav_unobservable: seg_unobs,
+            });
+        } else if !hidden_val_subs.is_empty() {
+            nav_broken = true;
+            if !seen_first_val {
+                seen_first_val = true;
+                out.leading_nav_unobservable = true;
+            }
+            for sub in hidden_val_subs {
+                out.segments.push(ValidationSegContext {
+                    seg: sub,
+                    nav_cwd: None,
+                    nav_unobservable: true,
+                });
+            }
+        } else if nav_segment_re().is_match(seg) {
+            saw_nav = true;
+            let nav_op_ok = op.is_empty() || op == ";" || op == "&&";
+            if !nav_broken && !in_block && nav_op_ok && !suppresses_ps_errors {
+                if let Some(target) = parse_literal_nav_target(seg) {
+                    if let Some(next) = join_nav_target(cur_dir.as_deref(), &target) {
+                        cur_dir = Some(rio::resolve_abs_path(&next));
+                        lazy_cwd.push_nav(seg);
+                        moved = true;
+                    } else {
+                        nav_broken = true;
+                    }
+                } else {
+                    nav_broken = true;
+                }
+            } else {
+                nav_broken = true;
+            }
+        } else if is_benign_ps_env_assign(seg) {
+            if ps_assign_suppresses_errors(seg) {
+                suppresses_ps_errors = true;
+                if saw_nav {
+                    nav_broken = true;
+                }
+            }
+        } else if is_read_only_segment(seg)
+            || (idx > 0 && op == "|" && ps_safe_filter_re().is_match(seg))
+        {
+            // Keep walking benign setup/read-only segments without resetting cur_dir.
+        }
+        brace_depth = next_brace_depth;
+    }
+    if !seen_first_val {
+        out.leading_nav_unobservable = nav_broken || (suppresses_ps_errors && saw_nav);
+        out.leading_nav_cwd = (!out.leading_nav_unobservable && moved)
+            .then(|| cur_dir.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .flatten();
+    }
+    out
 }
 
 struct LazyShellCwd<'a> {
@@ -600,24 +755,109 @@ fn package_json_defines_script(cmd_cwd: &Path, script_name: &str) -> bool {
     false
 }
 
-fn is_confirmed_extended_pkg_script(seg: &str, lazy_cwd: &mut LazyShellCwd<'_>) -> bool {
-    let Some(caps) = extended_pkg_script_re().captures(seg) else {
-        return false;
-    };
-    let tail = caps.name("tail").map_or("", |m| m.as_str());
-    let before_dd = double_dash_sep_re()
-        .find(tail)
-        .map_or(tail, |m| &tail[..m.start()]);
-    // SAFETY: Reject ANY package-manager argument/flag before `--` (covering npm `nopt` flag abbreviations like `--prefi`, `-w`, `--ws`, `--if-present`, pnpm `-r`/`--filter`, yarn `--cwd`, etc.) instead of maintaining a fragile option denylist.
-    if !before_dd.trim().is_empty() {
+fn strip_leading_ps_call_tokens(raw_tokens: &[String]) -> &[String] {
+    let mut start = 0usize;
+    while start < raw_tokens.len() {
+        let t = raw_tokens[start].as_str();
+        if t.eq_ignore_ascii_case("$null") || t == "|" || t == "&" {
+            start += 1;
+            continue;
+        }
+        break;
+    }
+    &raw_tokens[start..]
+}
+
+fn consume_extended_npm_node_options(
+    tokens: &[String],
+    i: &mut usize,
+    seen_node_options: &mut bool,
+    reject_other_before_dd: bool,
+) -> bool {
+    while let Some(tok) = tokens.get(*i) {
+        if reject_other_before_dd && tok == "--" {
+            break;
+        }
+        match parse_npm_node_options_flag(
+            tok.as_str(),
+            tokens.get(*i + 1).map(String::as_str),
+            *seen_node_options,
+        ) {
+            NodeOptionsFlag::Valid(step) => {
+                *seen_node_options = true;
+                *i += step;
+            }
+            NodeOptionsFlag::Invalid(_) => return false,
+            NodeOptionsFlag::NotFlag => {
+                if reject_other_before_dd {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    true
+}
+
+fn parse_extended_pkg_script_name(tokens: &[String]) -> Option<&str> {
+    // SAFETY: Allow at most one safe npm `--node-options` flag before `--`, while rejecting ALL other package-manager flags before `--` (including npm `nopt` abbreviations, `--prefix`, `-w`, `--ws`, `--if-present`, pnpm `-r`/`--filter`, yarn `--cwd`, etc.) instead of maintaining a fragile option denylist.
+    let mgr = pkg_mgr_kind(tokens.first()?.as_str())?;
+    match mgr {
+        PkgMgr::Npm => {
+            let mut i = 1usize;
+            let mut seen_node_options = false;
+            if !consume_extended_npm_node_options(tokens, &mut i, &mut seen_node_options, false) {
+                return None;
+            }
+            if !tokens.get(i).is_some_and(|t| t.eq_ignore_ascii_case("run")) {
+                return None;
+            }
+            i += 1;
+            if !consume_extended_npm_node_options(tokens, &mut i, &mut seen_node_options, false) {
+                return None;
+            }
+            let script = tokens.get(i)?;
+            if !extended_pkg_script_name_re().is_match(script) {
+                return None;
+            }
+            i += 1;
+            consume_extended_npm_node_options(tokens, &mut i, &mut seen_node_options, true)
+                .then_some(script.as_str())
+        }
+        PkgMgr::Bun => {
+            if !tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("run")) {
+                return None;
+            }
+            let script = tokens.get(2)?;
+            (extended_pkg_script_name_re().is_match(script)
+                && tokens.get(3).is_none_or(|t| t == "--"))
+            .then_some(script.as_str())
+        }
+        PkgMgr::Pnpm | PkgMgr::Yarn => {
+            let script_i = if tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("run")) {
+                2
+            } else {
+                1
+            };
+            let script = tokens.get(script_i)?;
+            (extended_pkg_script_name_re().is_match(script)
+                && tokens.get(script_i + 1).is_none_or(|t| t == "--"))
+            .then_some(script.as_str())
+        }
+    }
+}
+
+fn is_confirmed_extended_pkg_script(
+    seg: &str,
+    tokens: &[String],
+    lazy_cwd: &mut LazyShellCwd<'_>,
+) -> bool {
+    if segment_has_uninvoked_quoted_head(seg) {
         return false;
     }
-    let script_name = caps
-        .name("sq")
-        .or_else(|| caps.name("dq"))
-        .or_else(|| caps.name("bare"))
-        .map(|m| m.as_str())
-        .unwrap_or("");
+    let Some(script_name) = parse_extended_pkg_script_name(tokens) else {
+        return false;
+    };
     let Some(cwd) = lazy_cwd.current() else {
         return false;
     };
@@ -699,8 +939,23 @@ fn is_safe_node_option_token(tok: &str) -> bool {
         || is_bounded_uint_flag(tok, "--max-semi-space-size=", 1..=4096)
 }
 
+fn is_safe_node_options_tokens(val: &str, allow_empty: bool) -> bool {
+    // SAFETY: Allow only strictly non-code-executing, non-hook `NODE_OPTIONS` tokens (needed for Vitest `--no-experimental-webstorage` and heap sizing `--max-old-space-size`); block `-r`/`--require`/`--import`/`--loader`/`--eval`/`--inspect`/`--env-file`, control chars, non-ASCII, and all unknown flags.
+    if val.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
+        return false;
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return allow_empty;
+    }
+    trimmed.split_ascii_whitespace().all(is_safe_node_option_token)
+}
+
+pub(crate) fn is_safe_cli_node_options_val(val: &str) -> bool {
+    is_safe_node_options_tokens(val, false)
+}
+
 fn is_safe_node_options_val(raw_rhs: &str) -> bool {
-    // SAFETY: Allow only strictly non-code-executing, non-hook `NODE_OPTIONS` tokens (needed for Vitest under Node 26 `--no-experimental-webstorage`); block `-r`/`--require`/`--import`/`--loader`/`--eval`/`--inspect`/`--env-file` and all unknown flags.
     let trimmed = raw_rhs.trim();
     if trimmed.eq_ignore_ascii_case("$null") {
         return true;
@@ -712,10 +967,7 @@ fn is_safe_node_options_val(raw_rhs: &str) -> bool {
     } else {
         trimmed.to_string()
     };
-    if unq.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
-        return false;
-    }
-    unq.split_ascii_whitespace().all(is_safe_node_option_token)
+    is_safe_node_options_tokens(&unq, true)
 }
 
 fn is_benign_ps_env_assign(seg: &str) -> bool {
@@ -765,6 +1017,24 @@ fn is_benign_ps_env_assign(seg: &str) -> bool {
         && !up.starts_with("CARGO_BUILD_")
         && !up.starts_with("CARGO_TARGET_")
         && !up.starts_with("NPM_CONFIG_")
+}
+
+fn ps_assign_suppresses_errors(seg: &str) -> bool {
+    let Some(caps) = benign_ps_env_assign_re().captures(seg) else {
+        return false;
+    };
+    let Some(pref) = caps.name("pref") else {
+        return false;
+    };
+    if !pref.as_str().eq_ignore_ascii_case("ErrorActionPreference") {
+        return false;
+    }
+    let val = caps
+        .name("val")
+        .map(|m| m.as_str().trim().trim_matches(['\'', '"']).trim())
+        .unwrap_or("");
+    // SAFETY: Only `Stop` and `Continue` guarantee navigation errors either abort or emit observable diagnostics; `SilentlyContinue`, `Ignore`, numeric `0`/`4`, or other values can hide a failed `Set-Location`.
+    !(val.eq_ignore_ascii_case("Stop") || val.eq_ignore_ascii_case("Continue"))
 }
 
 fn is_ps_typographic_syntax_char(ch: char) -> bool {
@@ -836,6 +1106,10 @@ fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<Stri
             return None;
         }
         if ch == '\'' || ch == '"' {
+            // INVARIANT: PowerShell parses a leading `&` call operator directly before a quote (`&"cmd"` / `&'cmd'`) as a separate operator token, not part of the executable path.
+            if !reject_unquoted_meta && out.is_empty() && cur == "&" {
+                out.push(std::mem::take(&mut cur));
+            }
             quote = Some(ch);
             in_token = true;
         } else if ch.is_whitespace() {
@@ -860,9 +1134,8 @@ fn tokenize_ps_segment(seg: &str, reject_unquoted_meta: bool) -> Option<Vec<Stri
     Some(out)
 }
 
-fn match_js_validation_runner(tokens: &[String], i: usize) -> Option<(&'static str, usize)> {
-    let runner = tokens.get(i)?.to_ascii_lowercase();
-    match runner.as_str() {
+fn match_js_runner_stem(stem: &str, tokens: &[String], i: usize) -> Option<(&'static str, usize)> {
+    match stem {
         "tsc" => Some(("tsc", i + 1)),
         "vitest" => Some(("vitest", i + 1)),
         "jest" => Some(("jest", i + 1)),
@@ -873,6 +1146,59 @@ fn match_js_validation_runner(tokens: &[String], i: usize) -> Option<(&'static s
             .then_some(("playwright", i + 2)),
         _ => None,
     }
+}
+
+fn match_js_validation_runner(tokens: &[String], i: usize) -> Option<(&'static str, usize)> {
+    let runner = tokens.get(i)?.to_ascii_lowercase();
+    match_js_runner_stem(runner.as_str(), tokens, i)
+}
+
+fn is_safe_direct_js_runner_path(path: &str) -> bool {
+    let p = path.trim();
+    if !is_safe_script_target_path(p) || p.starts_with(r"\\") || p.starts_with("//") {
+        return false;
+    }
+    // SAFETY: Allow only a single leading Windows drive prefix (`X:\` / `X:/`); reject drive-relative `C:foo` and NTFS ADS `path:stream`.
+    if p.contains(':') && (!win_drive_prefix_re().is_match(p) || p[2..].contains(':')) {
+        return false;
+    }
+    true
+}
+
+fn segment_has_uninvoked_quoted_head(seg: &str) -> bool {
+    let trimmed_raw = seg.trim_start();
+    let stripped = if trimmed_raw.starts_with('$') {
+        rio::leading_null_pipe_re().replace(trimmed_raw, "")
+    } else {
+        std::borrow::Cow::Borrowed(trimmed_raw)
+    };
+    let body = stripped.trim_start();
+    // SAFETY: In PowerShell, a quoted command path without a leading `&` call operator evaluates in expression mode as a string literal (exiting 0 without running the binary); require unquoted command head or explicit `& <cmd>` / `&"cmd"`.
+    if body.strip_prefix('&').is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'')
+    }) {
+        return false;
+    }
+    let head_raw = body.split_whitespace().next().unwrap_or("");
+    head_raw.contains(['"', '\''])
+}
+
+fn parse_direct_js_validation_runner(
+    seg: &str,
+    tokens: &[String],
+    cmd_base: &str,
+) -> Option<(&'static str, usize)> {
+    // SAFETY: Recognize direct JS validation binaries (`tsc`, `jest`, `vitest`, `eslint`, `playwright test`, plus `.cmd` shims, bare or path-qualified such as `node_modules/.bin/tsc.cmd`) while rejecting quoted command heads without `&`, `.ps1`/`.bat`, `..` traversal, UNC/drive-relative/ADS paths, and PowerShell backtick escapes anywhere outside single quotes.
+    let stem = cmd_base.strip_suffix(".cmd").unwrap_or(cmd_base);
+    let matched = match_js_runner_stem(stem, tokens, 0)?;
+    let first = tokens.first()?;
+    if segment_has_uninvoked_quoted_head(seg)
+        || !is_safe_direct_js_runner_path(first)
+        || (seg.contains('`') && strip_single_quoted(seg).contains('`'))
+    {
+        return None;
+    }
+    Some(matched)
 }
 
 const NPM_VALUE_FLAGS: &[&str] = &["--prefix", "-w", "--workspace"];
@@ -909,6 +1235,19 @@ fn prefix_lacks_explicit_target(
     counts.prefix > 0 && counts.ws == 0 && !runner_has_explicit_target_flag(runner, args)
 }
 
+fn has_trailing_node_options_flag(tokens: &[String], start: usize) -> bool {
+    for tok in tokens.get(start..).unwrap_or(&[]) {
+        if tok == "--" {
+            break;
+        }
+        let key = tok.split_once('=').map_or(tok.as_str(), |(k, _)| k);
+        if key.eq_ignore_ascii_case("--node-options") {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static str, usize)> {
     // INVARIANT: Single unified parser for `npx`/`bunx` validation admission AND runner-specific argument filtering so the admitted runner name (rejecting `@version`, unknown pre-flags, or empty workspaces) can never diverge from the non-executing flag filter.
     let head = tokens.first()?.to_ascii_lowercase();
@@ -918,6 +1257,7 @@ fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static st
     }
     let allow_npx_flags = !is_bunx;
     let mut i = 1usize;
+    let mut saw_dd = false;
     let mut counts = NpmFlagCounts::default();
     while i < tokens.len() {
         let raw = tokens[i].as_str();
@@ -927,18 +1267,21 @@ fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static st
             continue;
         }
         if allow_npx_flags {
-            match consume_flag_value(tokens, &mut i, NPM_VALUE_FLAGS, NPM_VALUE_FLAGS_EQ) {
-                FlagScan::Consumed => {
-                    if !count_npm_flag_within_limit(raw, &mut counts) {
-                        return None;
-                    }
-                    continue;
-                }
+            match consume_pkg_mgr_value_flag(
+                tokens,
+                &mut i,
+                NPM_VALUE_FLAGS,
+                NPM_VALUE_FLAGS_EQ,
+                true,
+                &mut counts,
+            ) {
+                FlagScan::Consumed => continue,
                 FlagScan::Malformed => return None,
                 FlagScan::NotValueFlag => {}
             }
         }
         if t == "--" {
+            saw_dd = true;
             i += 1;
             break;
         }
@@ -948,6 +1291,9 @@ fn parse_npx_or_bunx_validation_runner(tokens: &[String]) -> Option<(&'static st
         break;
     }
     let (runner, arg_start) = match_js_validation_runner(tokens, i)?;
+    if !saw_dd && has_trailing_node_options_flag(tokens, arg_start) {
+        return None;
+    }
     if prefix_lacks_explicit_target(&counts, runner, &tokens[arg_start..]) {
         return None;
     }
@@ -1059,28 +1405,126 @@ enum NpmFlagMode {
 struct NpmFlagCounts {
     ws: usize,
     prefix: usize,
+    node_options: usize,
 }
 
-type FlagSpecs = (&'static [&'static str], &'static [&'static str], &'static [&'static str]);
+pub(crate) enum NodeOptionsFlag {
+    NotFlag,
+    Valid(usize),
+    Invalid(usize),
+}
+
+pub(crate) fn parse_npm_node_options_flag(
+    head: &str,
+    next: Option<&str>,
+    already_seen: bool,
+) -> NodeOptionsFlag {
+    // SAFETY: `--node-options` values legitimately start with `-` (e.g. `--max-old-space-size=8192`), so validate tokens directly via `is_safe_cli_node_options_val` instead of `is_flag_value`, require exact lowercase flag spelling, and allow at most one occurrence.
+    let (val, step) = if head == "--node-options" {
+        (next, if next.is_some() { 2 } else { 1 })
+    } else if let Some(v) = head.strip_prefix("--node-options=") {
+        (Some(v), 1)
+    } else {
+        return NodeOptionsFlag::NotFlag;
+    };
+    if already_seen || val.is_none_or(|v| !is_safe_cli_node_options_val(v)) {
+        NodeOptionsFlag::Invalid(step)
+    } else {
+        NodeOptionsFlag::Valid(step)
+    }
+}
+
+fn consume_npm_node_options_flag(
+    tokens: &[String],
+    i: &mut usize,
+    counts: &mut NpmFlagCounts,
+) -> FlagScan {
+    match parse_npm_node_options_flag(
+        tokens[*i].as_str(),
+        tokens.get(*i + 1).map(String::as_str),
+        counts.node_options > 0,
+    ) {
+        NodeOptionsFlag::NotFlag => FlagScan::NotValueFlag,
+        NodeOptionsFlag::Invalid(_) => FlagScan::Malformed,
+        NodeOptionsFlag::Valid(step) => {
+            counts.node_options += 1;
+            *i += step;
+            FlagScan::Consumed
+        }
+    }
+}
+
+fn consume_pkg_mgr_value_flag(
+    tokens: &[String],
+    i: &mut usize,
+    exact: &[&str],
+    eq: &[&str],
+    allow_node_options: bool,
+    counts: &mut NpmFlagCounts,
+) -> FlagScan {
+    if allow_node_options {
+        match consume_npm_node_options_flag(tokens, i, counts) {
+            FlagScan::Consumed => return FlagScan::Consumed,
+            FlagScan::Malformed => return FlagScan::Malformed,
+            FlagScan::NotValueFlag => {}
+        }
+    }
+    let raw = tokens[*i].as_str();
+    match consume_flag_value(tokens, i, exact, eq) {
+        FlagScan::Consumed => {
+            if count_npm_flag_within_limit(raw, counts) {
+                FlagScan::Consumed
+            } else {
+                FlagScan::Malformed
+            }
+        }
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlagSpecs {
+    silent: &'static [&'static str],
+    exact: &'static [&'static str],
+    eq: &'static [&'static str],
+    allow_node_options: bool,
+}
 
 fn pkg_mgr_flag_specs(mgr: PkgMgr, npm_mode: NpmFlagMode) -> FlagSpecs {
     // SAFETY: `npm --prefix <dir> exec` requires either a single `-w`/`--workspace` selector OR an explicit runner target flag (`-c`/`--config`/`-p`/`--project`/`--root`), enforced via `prefix_lacks_explicit_target`.
     match mgr {
         PkgMgr::Npm => match npm_mode {
-            NpmFlagMode::Exec => (
-                &["--silent", "-s", "--no", "--no-install"],
-                NPM_VALUE_FLAGS,
-                NPM_VALUE_FLAGS_EQ,
-            ),
-            NpmFlagMode::TestOrRun => (
-                &["--silent", "-s"],
-                NPM_VALUE_FLAGS,
-                NPM_VALUE_FLAGS_EQ,
-            ),
+            NpmFlagMode::Exec => FlagSpecs {
+                silent: &["--silent", "-s", "--no", "--no-install"],
+                exact: NPM_VALUE_FLAGS,
+                eq: NPM_VALUE_FLAGS_EQ,
+                allow_node_options: true,
+            },
+            NpmFlagMode::TestOrRun => FlagSpecs {
+                silent: &["--silent", "-s"],
+                exact: NPM_VALUE_FLAGS,
+                eq: NPM_VALUE_FLAGS_EQ,
+                allow_node_options: true,
+            },
         },
-        PkgMgr::Pnpm => (&["--silent", "-s"], &["--dir", "-C"], &["--dir="]),
-        PkgMgr::Yarn => (&["--silent", "-s"], &["--cwd"], &["--cwd="]),
-        PkgMgr::Bun => (&[], &["--cwd"], &["--cwd="]),
+        PkgMgr::Pnpm => FlagSpecs {
+            silent: &["--silent", "-s"],
+            exact: &["--dir", "-C"],
+            eq: &["--dir="],
+            allow_node_options: false,
+        },
+        PkgMgr::Yarn => FlagSpecs {
+            silent: &["--silent", "-s"],
+            exact: &["--cwd"],
+            eq: &["--cwd="],
+            allow_node_options: false,
+        },
+        PkgMgr::Bun => FlagSpecs {
+            silent: &[],
+            exact: &["--cwd"],
+            eq: &["--cwd="],
+            allow_node_options: false,
+        },
     }
 }
 
@@ -1110,7 +1554,7 @@ fn count_npm_flag_within_limit(raw: &str, counts: &mut NpmFlagCounts) -> bool {
 fn scan_flag_run(
     tokens: &[String],
     mut i: usize,
-    (silent, exact, eq): FlagSpecs,
+    specs: FlagSpecs,
     stop_at_double_dash: bool,
     counts: &mut NpmFlagCounts,
 ) -> Option<(usize, bool)> {
@@ -1119,17 +1563,19 @@ fn scan_flag_run(
         if stop_at_double_dash && raw == "--" {
             return Some((i + 1, true));
         }
-        if silent.contains(&raw) {
+        if specs.silent.contains(&raw) {
             i += 1;
             continue;
         }
-        match consume_flag_value(tokens, &mut i, exact, eq) {
-            FlagScan::Consumed => {
-                if !count_npm_flag_within_limit(raw, counts) {
-                    return None;
-                }
-                continue;
-            }
+        match consume_pkg_mgr_value_flag(
+            tokens,
+            &mut i,
+            specs.exact,
+            specs.eq,
+            specs.allow_node_options,
+            counts,
+        ) {
+            FlagScan::Consumed => continue,
             FlagScan::Malformed => return None,
             FlagScan::NotValueFlag => {}
         }
@@ -1166,32 +1612,17 @@ fn scan_pkg_mgr_prefix(
 fn npm_trailing_flags_safe(
     tokens: &[String],
     mut i: usize,
-    (silent, exact, eq): FlagSpecs,
+    specs: FlagSpecs,
     counts: &mut NpmFlagCounts,
 ) -> bool {
     while i < tokens.len() {
-        let raw = tokens[i].as_str();
-        if raw == "--" {
+        let Some((next_i, saw_dd)) = scan_flag_run(tokens, i, specs, true, counts) else {
+            return false;
+        };
+        if saw_dd || next_i >= tokens.len() {
             break;
         }
-        if silent.contains(&raw) {
-            i += 1;
-            continue;
-        }
-        match consume_flag_value(tokens, &mut i, exact, eq) {
-            FlagScan::Consumed => {
-                if !count_npm_flag_within_limit(raw, counts) {
-                    return false;
-                }
-                continue;
-            }
-            FlagScan::Malformed => return false,
-            FlagScan::NotValueFlag => {}
-        }
-        if raw.starts_with('-') {
-            return false;
-        }
-        i += 1;
+        i = next_i + 1;
     }
     true
 }
@@ -1211,26 +1642,47 @@ fn parse_js_exec_validation_runner(tokens: &[String]) -> Option<(&'static str, u
         return None;
     }
     let after_exec = sub_i + 1;
-    let (runner_i, needs_npm_trailing_check) = match mgr {
+    let is_npm = matches!(mgr, PkgMgr::Npm);
+    let (runner_i, needs_npm_trailing_check, saw_non_npm_dd) = match mgr {
         PkgMgr::Npm => {
             let (next_i, saw_dd) = scan_flag_run(tokens, after_exec, specs, true, &mut counts)?;
-            (next_i, !saw_dd)
+            (next_i, !saw_dd, false)
         }
         PkgMgr::Pnpm | PkgMgr::Yarn | PkgMgr::Bun => {
             if tokens.get(after_exec).is_some_and(|t| t == "--") {
-                (after_exec + 1, false)
+                (after_exec + 1, false, true)
             } else if tokens.get(after_exec).is_some_and(|t| t.starts_with('-')) {
                 return None;
             } else {
-                (after_exec, false)
+                (after_exec, false, false)
             }
         }
     };
-    let (runner, arg_start) = match_js_validation_runner(tokens, runner_i)?;
-    if needs_npm_trailing_check && !npm_trailing_flags_safe(tokens, arg_start, specs, &mut counts) {
+    let mut saw_pw_dd = false;
+    let (runner, arg_start) = if needs_npm_trailing_check
+        && tokens
+            .get(runner_i)
+            .is_some_and(|t| t.eq_ignore_ascii_case("playwright"))
+    {
+        let (test_i, pw_dd) = scan_flag_run(tokens, runner_i + 1, specs, true, &mut counts)?;
+        saw_pw_dd = pw_dd;
+        if !tokens.get(test_i).is_some_and(|t| t.eq_ignore_ascii_case("test")) {
+            return None;
+        }
+        ("playwright", test_i + 1)
+    } else {
+        match_js_validation_runner(tokens, runner_i)?
+    };
+    if needs_npm_trailing_check
+        && !saw_pw_dd
+        && !npm_trailing_flags_safe(tokens, arg_start, specs, &mut counts)
+    {
         return None;
     }
-    if matches!(mgr, PkgMgr::Npm) && prefix_lacks_explicit_target(&counts, runner, &tokens[arg_start..]) {
+    if !is_npm && !saw_non_npm_dd && has_trailing_node_options_flag(tokens, arg_start) {
+        return None;
+    }
+    if is_npm && prefix_lacks_explicit_target(&counts, runner, &tokens[arg_start..]) {
         return None;
     }
     Some((runner, arg_start))
@@ -1248,6 +1700,27 @@ fn parse_pkg_mgr_validation_runner(tokens: &[String]) -> bool {
         PkgMgr::Npm => {
             let tail_i = if sub.eq_ignore_ascii_case("test") {
                 i + 1
+            } else if sub.eq_ignore_ascii_case("run") {
+                let Some((script_i, _)) =
+                    scan_flag_run(tokens, i + 1, specs, false, &mut counts)
+                else {
+                    return false;
+                };
+                if !tokens
+                    .get(script_i)
+                    .is_some_and(|s| pkg_script_name_re().is_match(s))
+                {
+                    return false;
+                }
+                script_i + 1
+            } else {
+                return false;
+            };
+            npm_trailing_flags_safe(tokens, tail_i, specs, &mut counts)
+        }
+        PkgMgr::Bun => {
+            let tail_i = if sub.eq_ignore_ascii_case("test") {
+                i + 1
             } else if sub.eq_ignore_ascii_case("run")
                 && tokens
                     .get(i + 1)
@@ -1257,23 +1730,23 @@ fn parse_pkg_mgr_validation_runner(tokens: &[String]) -> bool {
             } else {
                 return false;
             };
-            npm_trailing_flags_safe(tokens, tail_i, specs, &mut counts)
-        }
-        PkgMgr::Bun => {
-            sub.eq_ignore_ascii_case("test")
-                || (sub.eq_ignore_ascii_case("run")
-                    && tokens
-                        .get(i + 1)
-                        .is_some_and(|s| pkg_script_name_re().is_match(s)))
+            !has_trailing_node_options_flag(tokens, tail_i)
         }
         PkgMgr::Pnpm | PkgMgr::Yarn => {
-            if sub.eq_ignore_ascii_case("run") {
-                tokens
+            let tail_i = if sub.eq_ignore_ascii_case("run") {
+                if !tokens
                     .get(i + 1)
                     .is_some_and(|s| pkg_script_name_re().is_match(s))
+                {
+                    return false;
+                }
+                i + 2
+            } else if pkg_script_name_re().is_match(sub) {
+                i + 1
             } else {
-                pkg_script_name_re().is_match(sub)
-            }
+                return false;
+            };
+            !has_trailing_node_options_flag(tokens, tail_i)
         }
     }
 }
@@ -1286,51 +1759,68 @@ fn cmd_basename_lower(tok: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn tokenize_standalone_ps_cmd(raw: &str, expected_bins: Option<&[&str]>) -> Option<(String, Vec<String>)> {
+fn strip_leading_null_and_amp<'a>(
+    raw: &'a str,
+    buf: &'a mut Option<String>,
+) -> &'a str {
     let trimmed_raw = raw.trim_start();
-    let stripped_null = if trimmed_raw.starts_with('$') {
-        rio::leading_null_pipe_re().replace(trimmed_raw, "")
+    let after_null = if trimmed_raw.starts_with('$') {
+        match rio::leading_null_pipe_re().replace(trimmed_raw, "") {
+            std::borrow::Cow::Borrowed(s) => s,
+            std::borrow::Cow::Owned(s) => {
+                *buf = Some(s);
+                buf.as_deref().unwrap_or("")
+            }
+        }
     } else {
-        std::borrow::Cow::Borrowed(trimmed_raw)
+        trimmed_raw
     };
-    let trimmed = stripped_null.trim_start();
-    let body = trimmed
+    let trimmed = after_null.trim_start();
+    trimmed
         .strip_prefix('&')
         .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
         .unwrap_or(trimmed)
-        .trim();
+        .trim()
+}
+
+fn fast_reject_unexpected_head_bin(body: &str, expected_bins: &[&str]) -> bool {
+    // Fast-reject pure unquoted ASCII first tokens before allocating a full token vector.
+    let mut end = 0usize;
+    for (idx, b) in body.bytes().enumerate() {
+        if b.is_ascii_whitespace() {
+            end = idx;
+            break;
+        }
+        if !b.is_ascii()
+            || matches!(
+                b,
+                b'\'' | b'"' | b'$' | b';' | b'|' | b'&' | b'<' | b'>' | b'`' | b'(' | b')' | b'{' | b'}'
+            )
+        {
+            return false;
+        }
+        end = idx + 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    let head_raw = &body[..end];
+    let head_file = Path::new(head_raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(head_raw);
+    !expected_bins.iter().any(|b| head_file.eq_ignore_ascii_case(b))
+}
+
+fn tokenize_standalone_ps_cmd(raw: &str, expected_bins: Option<&[&str]>) -> Option<(String, Vec<String>)> {
+    let mut owned_buf = None;
+    let body = strip_leading_null_and_amp(raw, &mut owned_buf);
     if body.is_empty() {
         return None;
     }
     if let Some(bins) = expected_bins {
-        // Fast-reject pure unquoted ASCII first tokens before allocating a full token vector.
-        let mut end = 0usize;
-        let mut simple_ascii = true;
-        for (idx, b) in body.bytes().enumerate() {
-            if b.is_ascii_whitespace() {
-                end = idx;
-                break;
-            }
-            if !b.is_ascii()
-                || matches!(
-                    b,
-                    b'\'' | b'"' | b'$' | b';' | b'|' | b'&' | b'<' | b'>' | b'`' | b'(' | b')' | b'{' | b'}'
-                )
-            {
-                simple_ascii = false;
-                break;
-            }
-            end = idx + 1;
-        }
-        if simple_ascii && end > 0 {
-            let head_raw = &body[..end];
-            let head_file = Path::new(head_raw)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(head_raw);
-            if !bins.iter().any(|b| head_file.eq_ignore_ascii_case(b)) {
-                return None;
-            }
+        if fast_reject_unexpected_head_bin(body, bins) {
+            return None;
         }
     }
     let tokens = tokenize_ps_segment(body, true)?;
@@ -1744,7 +2234,7 @@ fn has_non_executing_validation_arg_tokens(
     tokens: &[String],
     cmd_base: &str,
     php_runner: Option<(PhpRunnerTool, usize)>,
-    npx_runner: Option<(&'static str, usize)>,
+    js_runner: Option<(&'static str, usize)>,
 ) -> bool {
     // SAFETY: Reject test/check runner discovery-only, config-dump, help/version, and no-run flags structurally on quote-unwrapped tokens using the exact same runner parse as admission.
     if tokens.is_empty() {
@@ -1763,16 +2253,15 @@ fn has_non_executing_validation_arg_tokens(
     let is_node = matches!(cmd_base, "node" | "node.exe");
     let is_pkg_mgr = pkg_mgr_kind(cmd_base).is_some();
     let php_tool = php_runner.map(|(t, _)| t);
-    let (is_jest, is_vitest, is_tsc, is_eslint, arg_start) = match npx_runner {
-        Some((r, start)) => (r == "jest", r == "vitest", r == "tsc", r == "eslint", start),
-        None => (
-            matches!(cmd_base, "jest" | "jest.cmd"),
-            matches!(cmd_base, "vitest" | "vitest.cmd"),
-            matches!(cmd_base, "tsc" | "tsc.cmd"),
-            matches!(cmd_base, "eslint" | "eslint.cmd"),
-            php_runner.map_or(1usize, |(_, start)| start),
-        ),
-    };
+    let js_name = js_runner.map(|(r, _)| r);
+    let is_jest = js_name == Some("jest");
+    let is_vitest = js_name == Some("vitest");
+    let is_tsc = js_name == Some("tsc");
+    let is_eslint = js_name == Some("eslint");
+    let arg_start = js_runner
+        .map(|(_, s)| s)
+        .or_else(|| php_runner.map(|(_, s)| s))
+        .unwrap_or(1);
     let is_js_v_version = is_jest || is_vitest || is_eslint || is_tsc;
     let is_node_flag_mode = is_node
         && tokens
@@ -1879,7 +2368,20 @@ fn has_non_executing_validation_arg_tokens(
                 return true;
             }
         }
-        if is_eslint && matches!(key.as_str(), "--env-info" | "--inspect-config") {
+        if is_eslint
+            && (matches!(
+                key.as_str(),
+                "--env-info"
+                    | "--inspect-config"
+                    | "--no-error-on-unmatched-pattern"
+                    | "--no-erroronunmatchedpattern"
+            ) || (matches!(
+                key.as_str(),
+                "--error-on-unmatched-pattern" | "--erroronunmatchedpattern"
+            ) && tok
+                .split_once('=')
+                .is_some_and(|(_, v)| v.eq_ignore_ascii_case("false") || v == "0")))
+        {
             return true;
         }
         if saw_build_flag
@@ -1989,26 +2491,18 @@ fn is_validation_segment_with_mode(
     let Some(raw_tokens) = tokenize_validation_segment(seg) else {
         return false;
     };
-    let mut start = 0usize;
-    while start < raw_tokens.len() {
-        let t = raw_tokens[start].as_str();
-        if t.eq_ignore_ascii_case("$null") || t == "|" || t == "&" {
-            start += 1;
-            continue;
-        }
-        break;
-    }
-    let tokens = &raw_tokens[start..];
+    let tokens = strip_leading_ps_call_tokens(&raw_tokens);
     let Some(first_tok) = tokens.first() else {
         return false;
     };
     let cmd_base = cmd_basename_lower(first_tok);
     let php_runner = parse_php_tool_invocation(tokens, &cmd_base);
-    let exec_runner = parse_js_exec_validation_runner(tokens);
-    if has_non_executing_validation_arg_tokens(tokens, &cmd_base, php_runner, exec_runner) {
+    let js_runner = parse_js_exec_validation_runner(tokens)
+        .or_else(|| parse_direct_js_validation_runner(seg, tokens, &cmd_base));
+    if has_non_executing_validation_arg_tokens(tokens, &cmd_base, php_runner, js_runner) {
         return false;
     }
-    if exec_runner.is_some()
+    if js_runner.is_some()
         || parse_pkg_mgr_validation_runner(tokens)
         || parse_php_validation_runner(tokens, &cmd_base, php_runner, allow_extended)
         || validation_non_runner_re().is_match(seg)
@@ -2018,7 +2512,7 @@ fn is_validation_segment_with_mode(
     if allow_extended
         && (parse_python_validation_script(seg, tokens, &cmd_base)
             || extended_gate_validation_re().is_match(seg)
-            || lazy_cwd.is_some_and(|lc| is_confirmed_extended_pkg_script(seg, lc)))
+            || lazy_cwd.is_some_and(|lc| is_confirmed_extended_pkg_script(seg, tokens, lc)))
     {
         return true;
     }
@@ -2766,8 +3260,13 @@ pub fn split_shell_segments(core: &str, split_subclauses: bool) -> Vec<(String, 
             let seg = cur.trim();
             if !seg.is_empty() {
                 parts.push((prev_op, seg.to_string()));
+                prev_op = next_op.to_string();
+            } else if !(matches!(ch, b'\n' | b'\r')
+                && matches!(prev_op.as_str(), "&&" | "||" | "|"))
+            {
+                // INVARIANT: Line breaks immediately following `&&`, `||`, or `|` continue the same operator in PowerShell 7 and POSIX shells rather than downgrading it to `;`.
+                prev_op = next_op.to_string();
             }
-            prev_op = next_op.to_string();
             cur.clear();
             i += sep_len;
             continue;
@@ -3076,13 +3575,16 @@ fn classify_non_mutating_segments(
     segments: &[(String, String)],
     allow_extended: bool,
     base_cwd: Option<&str>,
-) -> (&'static str, bool) {
+) -> (&'static str, bool, bool) {
     if segments.is_empty() {
-        return ("READ_ONLY", false);
+        return ("READ_ONLY", false, false);
     }
     let mut val_count = 0usize;
     let mut last_val_idx = 0usize;
     let mut saw_bookkeeping = false;
+    let mut saw_nav = false;
+    let mut has_unobservable_nav = false;
+    let mut suppresses_ps_errors = false;
     let mut has_or_chain = false;
     let mut has_uncertain = false;
     let mut lazy_cwd = LazyShellCwd::new(base_cwd);
@@ -3110,44 +3612,57 @@ fn classify_non_mutating_segments(
             if !op.is_empty() && op != ";" && op != "&&" && !is_null_pipe {
                 has_uncertain = true;
                 if !allow_extended {
-                    return ("UNCERTAIN", false);
+                    return ("UNCERTAIN", false, false);
                 }
             }
             continue;
         }
         if nav_segment_re().is_match(seg) {
+            saw_nav = true;
+            if !nav_target_re().is_match(seg) {
+                has_unobservable_nav = true;
+            }
             if allow_extended {
                 lazy_cwd.push_nav(seg);
             }
             continue;
         }
-        if is_read_only_segment(seg)
-            || ((op.is_empty() || op == ";" || op == "&&") && is_benign_ps_env_assign(seg))
-        {
+        if is_read_only_segment(seg) {
+            continue;
+        }
+        if (op.is_empty() || op == ";" || op == "&&") && is_benign_ps_env_assign(seg) {
+            if ps_assign_suppresses_errors(seg) {
+                suppresses_ps_errors = true;
+            }
             continue;
         }
         has_uncertain = true;
         if !allow_extended {
-            return ("UNCERTAIN", false);
+            return ("UNCERTAIN", false, false);
         }
     }
     if val_count > 0 {
-        // SAFETY: Conditional `||`, trailing segments/pipes, non-allowlisted segments, or multiple runners can skip or mask a test exit code.
-        let pol = if !has_uncertain && !has_or_chain && val_count == 1 && last_val_idx == n_segs - 1
+        // SAFETY: Conditional `||`, trailing segments/pipes, non-allowlisted segments, suppressed/unobservable directory navigation, or multiple runners can skip or mask a test check.
+        let nav_ok = !saw_nav || (!has_unobservable_nav && !suppresses_ps_errors);
+        let pol = if !has_uncertain
+            && !has_or_chain
+            && nav_ok
+            && val_count == 1
+            && last_val_idx == n_segs - 1
         {
             "VALIDATION"
         } else {
             "UNCERTAIN"
         };
-        return (pol, true);
+        return (pol, true, pol == "VALIDATION" && saw_nav);
     }
     if has_uncertain {
-        return ("UNCERTAIN", false);
+        return ("UNCERTAIN", false, false);
     }
     if saw_bookkeeping {
-        return ("BOOKKEEPING", false);
+        return ("BOOKKEEPING", false, false);
     }
-    ("READ_ONLY", false)
+    ("READ_ONLY", false, false)
 }
 
 fn segments_have_gate_validation(segments: &[(String, String)], base_cwd: Option<&str>) -> bool {
@@ -3358,8 +3873,336 @@ fn classify_ssh_remote_gate_check(segments: &[(String, String)]) -> Option<(&'st
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsExitGuardKind {
+    SafeZeroMaskFree,
+    LastExitCodeOnly,
+}
+
+fn safe_zero_mask_free_exit_guard_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\A\s*if\s*\(\s*-not\s+\$\?\s+-or\s+(?:\(\s*)?\$LASTEXITCODE\s+-ne\s+0(?:\s*\))?\s*\)\s*\{\s*exit\s+\$?\(\s*if\s*\(\s*\$LASTEXITCODE\s*\)\s*\{\s*\$LASTEXITCODE\s*\}\s*else\s*\{\s*1\s*\}\s*\)\s*\}\s*\z",
+        )
+        .expect("safe_zero_mask_free_exit_guard_re")
+    })
+}
+
+fn last_exit_code_only_guard_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\A\s*if\s*\(\s*\$LASTEXITCODE\s+-ne\s+0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}\s*\z")
+            .expect("last_exit_code_only_guard_re")
+    })
+}
+
+fn parse_canonical_ps_exit_guard(seg: &str) -> Option<PsExitGuardKind> {
+    if seg
+        .chars()
+        .any(|c| is_ps_typographic_syntax_char(c) || matches!(c, '\r' | '\n'))
+    {
+        return None;
+    }
+    if safe_zero_mask_free_exit_guard_re().is_match(seg) {
+        Some(PsExitGuardKind::SafeZeroMaskFree)
+    } else if last_exit_code_only_guard_re().is_match(seg) {
+        Some(PsExitGuardKind::LastExitCodeOnly)
+    } else {
+        None
+    }
+}
+
+fn segment_has_dynamic_syntax(seg: &str) -> bool {
+    if has_inline_py(seg) || !extract_ps_subexprs(seg).is_empty() {
+        return true;
+    }
+    if !seg.contains(['\'', '"']) {
+        return seg.contains(DYNAMIC_CLAUSE_CHARS) || pre_flag_re().is_match(seg);
+    }
+    let unquoted = strip_quoted(seg);
+    unquoted.contains(DYNAMIC_CLAUSE_CHARS) || pre_flag_re().is_match(&unquoted)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinExeResolution {
+    NativeExe,
+    ShadowedByPs1,
+    NotFound,
+}
+
+#[cfg(windows)]
+fn resolve_windows_candidate(candidate: &Path) -> WinExeResolution {
+    const NATIVE_EXTS: &[&str] = &["exe", "cmd", "bat", "com"];
+    if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
+        if NATIVE_EXTS
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            && candidate.is_file()
+        {
+            return WinExeResolution::NativeExe;
+        }
+        if ext.eq_ignore_ascii_case("ps1") && candidate.is_file() {
+            return WinExeResolution::ShadowedByPs1;
+        }
+        return WinExeResolution::NotFound;
+    }
+
+    // SAFETY: In PowerShell 5.1/7, ExternalScript (`.ps1`) takes precedence over `.exe`/`.cmd`/`.bat`/`.com` within the same directory when resolved without an explicit extension.
+    if let Some(raw) = candidate.to_str() {
+        let mut buf = String::with_capacity(raw.len() + 4);
+        buf.push_str(raw);
+        buf.push_str(".ps1");
+        if Path::new(&buf).is_file() {
+            return WinExeResolution::ShadowedByPs1;
+        }
+        buf.truncate(raw.len());
+        for ext in NATIVE_EXTS {
+            buf.push('.');
+            buf.push_str(ext);
+            if Path::new(&buf).is_file() {
+                return WinExeResolution::NativeExe;
+            }
+            buf.truncate(raw.len());
+        }
+        return WinExeResolution::NotFound;
+    }
+
+    let mut ps1_buf = candidate.as_os_str().to_os_string();
+    ps1_buf.push(".ps1");
+    if Path::new(&ps1_buf).is_file() {
+        return WinExeResolution::ShadowedByPs1;
+    }
+    for ext in NATIVE_EXTS {
+        let mut buf = candidate.as_os_str().to_os_string();
+        buf.push(".");
+        buf.push(ext);
+        if Path::new(&buf).is_file() {
+            return WinExeResolution::NativeExe;
+        }
+    }
+    WinExeResolution::NotFound
+}
+
+fn validation_runner_is_native_exe(val_seg: &str, effective_cwd: Option<&Path>) -> bool {
+    let Some(raw_tokens) = tokenize_validation_segment(val_seg) else {
+        return false;
+    };
+    let Some(first_tok) = raw_tokens
+        .iter()
+        .map(String::as_str)
+        .find(|t| !t.eq_ignore_ascii_case("$null") && *t != "|" && *t != "&")
+    else {
+        return false;
+    };
+    if first_tok.is_empty() || first_tok.contains('\0') {
+        return false;
+    }
+
+    if first_tok.contains(['/', '\\', ':']) {
+        let candidate = if Path::new(first_tok).is_absolute() {
+            PathBuf::from(first_tok)
+        } else if let Some(base) = effective_cwd {
+            base.join(first_tok)
+        } else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            return resolve_windows_candidate(&candidate) == WinExeResolution::NativeExe;
+        }
+        #[cfg(not(windows))]
+        {
+            return rio::is_executable_file(&candidate);
+        }
+    }
+
+    if first_tok.contains("..") {
+        return false;
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            match resolve_windows_candidate(&dir.join(first_tok)) {
+                WinExeResolution::NativeExe => return true,
+                WinExeResolution::ShadowedByPs1 => return false,
+                WinExeResolution::NotFound => {}
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if rio::is_executable_file(&dir.join(first_tok)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PsOutputCheckMode {
+    None,
+    NavOnly,
+    LaunchAndNav,
+}
+
+fn ps_output_body(output: &str) -> &str {
+    output
+        .find("\nCommand output:")
+        .map(|idx| &output[idx + "\nCommand output:".len()..])
+        .unwrap_or(output)
+}
+
+fn posix_shell_nav_err_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // SAFETY: Match POSIX shell-prefixed directory-change diagnostics (`bash: line 1: cd: ...`, `bash: -c: line 1: cd: ...`, `sh: 1: cd: ...`, `zsh:cd:1: ...`, `/bin/bash: line 1: pushd: ...`) anchored at line start so unrelated test names containing `cd:` mid-line are not falsely flagged.
+        Regex::new(
+            r"(?i)\A(?:(?:/[^\s:]+/|[a-z]:[\\/][^\r\n:]+[\\/])?-?(?:r?ba|da|z|k|mk|pdk|ok|a|ya)?sh(?:\.exe)?|\(eval\)):(?:\s*(?:-c|[^\s:]+\s+\d+|\d+):){0,2}\s*(?:cd|pushd|chdir)\s*:",
+        )
+        .expect("posix_shell_nav_err_re")
+    })
+}
+
+pub(crate) fn has_ps_nav_error(output: &str) -> bool {
+    for raw_line in ps_output_body(output).lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Set-Location:")
+            || line.starts_with("Set-Location :")
+            || line.starts_with("Push-Location:")
+            || line.starts_with("Push-Location :")
+            || line.starts_with("cd:")
+            || line.starts_with("cd :")
+            || line.starts_with("sl:")
+            || line.starts_with("sl :")
+            || line.starts_with("chdir:")
+            || line.starts_with("chdir :")
+            || line.starts_with("pushd:")
+            || line.starts_with("pushd :")
+            || (line.starts_with("+ FullyQualifiedErrorId")
+                && (line.contains("SetLocationCommand")
+                    || line.contains("PushLocationCommand")
+                    || line.contains("PathNotFound")
+                    || line.contains("DriveNotFound")))
+            || (line.starts_with("+ CategoryInfo")
+                && (line.contains("[Set-Location]") || line.contains("[Push-Location]")))
+            || (line.contains("Cannot find path") && line.contains("because it does not exist"))
+            || (line.contains("не удается найти путь")
+                && line.contains("поскольку он не существует"))
+            || (line.contains("Cannot find drive.") && line.contains("does not exist"))
+            || (line.contains("удается найти диск.") && line.contains("не существует"))
+            || line.contains("DriveNotFoundException")
+            || posix_shell_nav_err_re().is_match(line)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_ps_shell_launch_error(output: &str) -> bool {
+    if has_ps_nav_error(output) {
+        return true;
+    }
+    const LAUNCH_ERROR_MARKERS: &[&str] = &[
+        "CommandNotFoundException",
+        "ApplicationFailedException",
+        "PSSecurityException",
+        "is not recognized as the name of a cmdlet",
+        "is not recognized as a name of a cmdlet",
+        "не распознается как имя",
+        "Не удалось запустить программу",
+        "running scripts is disabled",
+        "выполнение сценариев отключено",
+        "выполнение скриптов отключено",
+        "is not digitally signed",
+        "не содержит цифровой подписи",
+        "Невозможно выполнить этот сценарий",
+    ];
+    for raw_line in ps_output_body(output).lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("+ FullyQualifiedErrorId :")
+            || line.starts_with("+ FullyQualifiedErrorId:")
+            || line.starts_with("ResourceUnavailable:")
+            || (line.starts_with("+ CategoryInfo")
+                && (line.contains("ObjectNotFound:")
+                    || line.contains("ResourceUnavailable:")
+                    || line.contains("SecurityError:")))
+            || (line.contains("Program '") && line.contains("failed to run:"))
+            || LAUNCH_ERROR_MARKERS.iter().any(|m| line.contains(m))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_ps_output_error(mode: PsOutputCheckMode, output: &str) -> bool {
+    match mode {
+        PsOutputCheckMode::None => false,
+        PsOutputCheckMode::NavOnly => has_ps_nav_error(output),
+        PsOutputCheckMode::LaunchAndNav => has_ps_shell_launch_error(output),
+    }
+}
+
+fn classify_trailing_ps_exit_guard_gate_check(
+    segments: &[(String, String)],
+    cmd_cwd: Option<&str>,
+) -> Option<(&'static str, bool, PsOutputCheckMode)> {
+    let ((last_op, last_seg), prefix) = segments.split_last()?;
+    if prefix.is_empty() || last_op != ";" {
+        return None;
+    }
+    let guard_kind = parse_canonical_ps_exit_guard(last_seg)?;
+    // SAFETY: Reject conditional chains (`&&`/`||`) in the guarded prefix so a failed `Set-Location` (or skipped runner) can never mask `$LASTEXITCODE` under `LastExitCodeOnly`.
+    if !prefix.iter().enumerate().all(|(idx, (op, seg))| {
+        !segment_has_dynamic_syntax(seg)
+            && (op.is_empty()
+                || op == ";"
+                || (op == "|" && idx > 0 && is_null_pipe_feeder(prefix, idx - 1)))
+    }) {
+        return None;
+    }
+    let (pol, has_val, _) = classify_non_mutating_segments(prefix, true, cmd_cwd);
+    if pol != "VALIDATION" || !has_val {
+        return None;
+    }
+    if guard_kind == PsExitGuardKind::LastExitCodeOnly {
+        let mut lazy_cwd = LazyShellCwd::new(cmd_cwd);
+        for (_, seg) in &prefix[..prefix.len() - 1] {
+            if nav_segment_re().is_match(seg) {
+                lazy_cwd.push_nav(seg);
+            }
+        }
+        let val_seg = &prefix[prefix.len() - 1].1;
+        if !validation_runner_is_native_exe(val_seg, lazy_cwd.current()) {
+            return Some(("UNCERTAIN", true, PsOutputCheckMode::None));
+        }
+    }
+    Some(("VALIDATION", true, PsOutputCheckMode::LaunchAndNav))
+}
+
 enum StrictShellClass {
-    Final(&'static str),
+    Final(&'static str, bool),
     Mutating(Vec<(String, String)>),
     UncertainDynamic(Vec<(String, String)>),
     UncertainSegments(Vec<(String, String)>),
@@ -3368,29 +4211,56 @@ enum StrictShellClass {
 impl StrictShellClass {
     fn policy(&self) -> &'static str {
         match self {
-            Self::Final(p) => p,
+            Self::Final(p, _) => p,
             Self::Mutating(_) => "MUTATING",
             Self::UncertainDynamic(_) | Self::UncertainSegments(_) => "UNCERTAIN",
         }
     }
 
-    fn into_gate_check(self, cmd_cwd: Option<&str>) -> (&'static str, bool) {
+    fn into_gate_check_detail(self, cmd_cwd: Option<&str>) -> (&'static str, bool, PsOutputCheckMode) {
         match self {
-            Self::Final(p) => (p, p == "VALIDATION"),
+            Self::Final(p, saw_nav) => (
+                p,
+                p == "VALIDATION",
+                if p == "VALIDATION" && saw_nav {
+                    PsOutputCheckMode::NavOnly
+                } else {
+                    PsOutputCheckMode::None
+                },
+            ),
             Self::Mutating(segs) => {
-                classify_ssh_remote_gate_check(&segs).unwrap_or(("MUTATING", false))
+                let (p, v) = classify_ssh_remote_gate_check(&segs).unwrap_or(("MUTATING", false));
+                (p, v, PsOutputCheckMode::None)
             }
             Self::UncertainDynamic(segs) => {
-                ("UNCERTAIN", segments_have_gate_validation(&segs, cmd_cwd))
+                // INVARIANT: Allow a single-runner validation command with a canonical trailing PowerShell exit guard in gate-check mode (preserving strict File Ownership Guard) ONLY when native exe/runtime launch-error guarantees hold.
+                classify_trailing_ps_exit_guard_gate_check(&segs, cmd_cwd).unwrap_or_else(|| {
+                    (
+                        "UNCERTAIN",
+                        segments_have_gate_validation(&segs, cmd_cwd),
+                        PsOutputCheckMode::None,
+                    )
+                })
             }
-            Self::UncertainSegments(segs) => classify_non_mutating_segments(&segs, true, cmd_cwd),
+            Self::UncertainSegments(segs) => {
+                let (p, v, saw_nav) = classify_non_mutating_segments(&segs, true, cmd_cwd);
+                (
+                    p,
+                    v,
+                    if p == "VALIDATION" && saw_nav {
+                        PsOutputCheckMode::NavOnly
+                    } else {
+                        PsOutputCheckMode::None
+                    },
+                )
+            }
         }
     }
 }
 
 fn classify_shell_command_strict(core: &str) -> StrictShellClass {
     if core.is_empty() {
-        return StrictShellClass::Final("READ_ONLY");
+        return StrictShellClass::Final("READ_ONLY", false);
     }
 
     let no_single = strip_single_quoted(core);
@@ -3415,11 +4285,11 @@ fn classify_shell_command_strict(core: &str) -> StrictShellClass {
         return StrictShellClass::UncertainDynamic(segments);
     }
 
-    let (pol, _) = classify_non_mutating_segments(&segments, false, None);
+    let (pol, _, saw_nav) = classify_non_mutating_segments(&segments, false, None);
     if pol == "UNCERTAIN" {
         StrictShellClass::UncertainSegments(segments)
     } else {
-        StrictShellClass::Final(pol)
+        StrictShellClass::Final(pol, saw_nav)
     }
 }
 
@@ -3431,16 +4301,28 @@ pub(crate) fn has_extended_pkg_script_segment(core: &str) -> bool {
     if core.trim().is_empty() {
         return false;
     }
-    split_shell_segments(core, false)
-        .iter()
-        .any(|(_, seg)| extended_pkg_script_re().is_match(seg))
+    split_shell_segments(core, false).iter().any(|(_, seg)| {
+        !segment_has_uninvoked_quoted_head(seg)
+            && tokenize_validation_segment(seg).is_some_and(|raw_tokens| {
+                parse_extended_pkg_script_name(strip_leading_ps_call_tokens(&raw_tokens)).is_some()
+            })
+    })
 }
 
+pub(crate) fn classify_gate_check_with_val_and_guard(
+    core: &str,
+    cmd_cwd: Option<&str>,
+) -> (&'static str, bool, PsOutputCheckMode) {
+    classify_shell_command_strict(core).into_gate_check_detail(cmd_cwd)
+}
+
+#[cfg(test)]
 pub(crate) fn classify_gate_check_with_val(
     core: &str,
     cmd_cwd: Option<&str>,
 ) -> (&'static str, bool) {
-    classify_shell_command_strict(core).into_gate_check(cmd_cwd)
+    let (p, v, _) = classify_gate_check_with_val_and_guard(core, cmd_cwd);
+    (p, v)
 }
 
 pub fn classify_shell_command(cmd: &str) -> &'static str {
@@ -3577,10 +4459,12 @@ fn file_entry_token_depth(
     meta_opt: Option<&fs::Metadata>,
     depth: usize,
 ) -> String {
+    let fs_full = rio::win32_fs_path(full);
+    let full_ref = fs_full.as_ref();
     let owned_meta;
     let st = match meta_opt {
         Some(m) => m,
-        None => match fs::symlink_metadata(full) {
+        None => match fs::symlink_metadata(full_ref) {
             Ok(m) => {
                 owned_meta = m;
                 &owned_meta
@@ -3589,8 +4473,8 @@ fn file_entry_token_depth(
             Err(_) => return format!("{}stat_err", prefix),
         },
     };
-    if st.file_type().is_symlink() || is_link_or_junction(full) {
-        let Ok(target) = fs::read_link(full) else {
+    if is_meta_link_or_reparse(st) {
+        let Ok(target) = fs::read_link(full_ref) else {
             return format!("{}stat_err", prefix);
         };
         let Some(mtime_ns) = meta_mtime_ns_strict(st) else {
@@ -3608,7 +4492,7 @@ fn file_entry_token_depth(
         return format!("{}dir:{}", prefix, meta_mtime_ns(st));
     }
     if st.len() <= MAX_HASHED_SNAPSHOT_BYTES {
-        match cwg_common::sha256_file_bounded(full, MAX_HASHED_SNAPSHOT_BYTES) {
+        match cwg_common::sha256_file_bounded(full_ref, MAX_HASHED_SNAPSHOT_BYTES) {
             Ok(Some((total_len, digest))) => {
                 return format!("{}{}:{}", prefix, total_len, &digest[..20]);
             }
@@ -3641,24 +4525,34 @@ fn scan_non_git_snapshot(cwd: &str) -> Value {
 
     // INVARIANT: Enforce NON_GIT_SCAN_MAX_FILES before reading/hashing any file bytes, and mark truncated depth unmeasured.
     while let Some((cur_dir, depth)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur_dir) else {
+        let Ok(rd) = fs::read_dir(rio::win32_fs_path(&cur_dir).as_ref()) else {
             return unmeasured();
         };
         for ent_res in rd {
             let Ok(ent) = ent_res else {
                 return unmeasured();
             };
-            let ent_path = ent.path();
-            if is_link_or_junction(&ent_path) {
-                continue;
-            }
             let Ok(ft) = ent.file_type() else {
                 return unmeasured();
             };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = ent.file_name();
+            let ent_path = cur_dir.join(&name);
             if ft.is_dir() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if NON_GIT_SKIP_DIRS.iter().any(|&s| s == name) {
+                if NON_GIT_SKIP_DIRS.iter().any(|&s| name == s) {
                     continue;
+                }
+                #[cfg(windows)]
+                {
+                    let is_rep = ent
+                        .metadata()
+                        .ok()
+                        .map_or_else(|| is_link_or_junction(&ent_path), |m| is_meta_link_or_reparse(&m));
+                    if is_rep {
+                        continue;
+                    }
                 }
                 if depth >= NON_GIT_SCAN_MAX_DEPTH {
                     return unmeasured();
@@ -3672,12 +4566,15 @@ fn scan_non_git_snapshot(cwd: &str) -> Value {
                 if cache_path_re().is_match(&rel) {
                     continue;
                 }
+                let Ok(st) = fs::symlink_metadata(rio::win32_fs_path(&ent_path).as_ref()) else {
+                    return unmeasured();
+                };
+                if is_meta_link_or_reparse(&st) {
+                    continue;
+                }
                 if candidates.len() >= NON_GIT_SCAN_MAX_FILES {
                     return unmeasured();
                 }
-                let Ok(st) = fs::symlink_metadata(&ent_path) else {
-                    return unmeasured();
-                };
                 candidates.push((ent_path, st));
             }
         }
@@ -3902,16 +4799,16 @@ fn git_entry_unchanged_on_disk(path: &str, b_tok: &str, a_tok: Option<&str>) -> 
         }
         return strip_git_xy_prefix(a) == b_ctok;
     }
-    let p = Path::new(path);
+    let fs_p = rio::win32_fs_path(Path::new(path));
+    let p = fs_p.as_ref();
     let st = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return b_ctok == "absent",
         Err(_) => return false,
     };
     if b_ctok == "absent"
-        || st.file_type().is_symlink()
         || !st.file_type().is_file()
-        || is_link_or_junction(p)
+        || is_meta_link_or_reparse(&st)
         || st.len() > MAX_HASHED_SNAPSHOT_BYTES
         || !b_ctok.starts_with(&format!("{}:", st.len()))
     {
@@ -4897,6 +5794,7 @@ fn update_candidate_marker_unlocked(
             if changed_fp || added_new_path {
                 cwg_common::clear_clean_head_fields(m);
                 cwg_common::clear_pending_clean_wt_removals(m);
+                cwg_common::clear_removed_clean_worktrees(m);
             }
         }
         cwg_common::trim_content_marks(&mut marker, marks);
@@ -4978,7 +5876,7 @@ fn build_transition_note(
     let cctx = match ctx {
         Some(c) => c,
         None => {
-            owned_ctx = cwg_common::resolve_candidate_context(after, false);
+            owned_ctx = cwg_common::resolve_candidate_context_with_opts(after, false, false);
             &owned_ctx
         }
     };
@@ -4995,7 +5893,7 @@ fn build_transition_note(
 
     if let Some(b) = before {
         if cwg_common::candidate_class(b) == new_class {
-            let old_cctx = cwg_common::resolve_candidate_context(b, false);
+            let old_cctx = cwg_common::resolve_candidate_context_with_opts(b, false, false);
             let old_floor = old_cctx.get("floor").and_then(|v| v.as_str()).unwrap_or("");
             if old_floor == new_floor
                 && json_truthy(old_cctx.get("needs_review")) == needs_review
@@ -6103,7 +7001,8 @@ pub fn record_pre_tool_use(payload: &Value) {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let core_cmd = rio::unwrap_tokenade_command(cmd);
-    let policy = classify_shell_command_core(&core_cmd);
+    let strict_class = classify_shell_command_strict(&core_cmd);
+    let policy = strict_class.policy();
     let low_cmd = cmd.to_lowercase();
     let has_direct_codex = low_cmd.contains("codex")
         && low_cmd.contains("exec")
@@ -6127,14 +7026,32 @@ pub fn record_pre_tool_use(payload: &Value) {
     if has_direct_codex {
         capture_direct_codex_packet(cmd, &cwd, &session);
     }
+    let mut pre_clean_targets: Vec<CleanWtTarget> = Vec::new();
+    let mut clean_wt_anchor: Option<Value> = None;
     if policy != "READ_ONLY" && policy != "BOOKKEEPING" {
         let cmd_cwd = resolve_command_cwd(cmd, &cwd, &session);
         let base_wt_cwd = if cmd_cwd.is_empty() { cwd.as_str() } else { cmd_cwd.as_str() };
-        if let Some(wt_target) = parse_standalone_worktree_guard_remove_target(&core_cmd, base_wt_cwd) {
-            let tp_opt = (!tp.trim().is_empty()).then_some(tp);
-            record_pending_clean_wt_removal(&session, &call_key, &wt_target, tp_opt);
+        let tp_opt = (!tp.trim().is_empty()).then_some(tp);
+        let wt_targets = parse_worktree_guard_remove_targets(&core_cmd, base_wt_cwd);
+        if !wt_targets.is_empty() {
+            let probed = probe_worktree_guard_remove_targets(&wt_targets);
+            let (anchor, marker_folds) =
+                record_pending_clean_wt_removals(&session, &call_key, &probed, tp_opt);
+            clean_wt_anchor = anchor;
+            pre_clean_targets = probed
+                .clean
+                .into_iter()
+                .filter(|t| !marker_folds.contains(&t.fold))
+                .collect();
+        } else {
+            // INVARIANT: Pass initial shell `cwd` (never `cmd_cwd` / `resolve_command_cwd`) to match `record_post_tool_use` segment navigation for package.json script checks.
+            let shell_cwd_opt = (!cwd.is_empty()).then_some(cwd.as_str());
+            let (_, is_validation_like, _) = strict_class.into_gate_check_detail(shell_cwd_opt);
+            if is_validation_like {
+                sync_marker_before_check(&session, tp_opt);
+            }
         }
-        // INVARIANT: Stamp `pre_ts` before snapshot subprocesses run so `PostToolUse` records the true pre-spawn `start_ts` on the same wall clock as `last_durable_ts`.
+        // INVARIANT: Stamp `pre_ts` AFTER `sync_marker_before_check` and BEFORE snapshot subprocesses run so `PostToolUse` records the true pre-spawn `start_ts` on the same wall clock as `last_durable_ts`.
         let pre_ts = now_sec();
         let snap_file = cwg_common::snapshot_path(&session, &call_key);
         let cmd_trunc: String = cmd.chars().take(240).collect();
@@ -6150,6 +7067,22 @@ pub fn record_pre_tool_use(payload: &Value) {
             m.insert("policy".to_string(), Value::String(policy.to_string()));
             m.insert("cmd".to_string(), Value::String(cmd_trunc));
             m.insert("ts".to_string(), json!(pre_ts));
+            if !pre_clean_targets.is_empty() {
+                let mut clean_map = Map::new();
+                for target in &pre_clean_targets {
+                    clean_map.insert(
+                        target.fold.clone(),
+                        json!({
+                            "worktree": target.norm,
+                            "wt_head": target.head,
+                        }),
+                    );
+                }
+                m.insert("clean_wt_targets".to_string(), Value::Object(clean_map));
+                if let Some(anchor_val) = clean_wt_anchor {
+                    m.insert("clean_wt_anchor".to_string(), anchor_val);
+                }
+            }
         }
         if has_unique_id {
             let _ = rio::write_json(&snap_file, &snap);
@@ -6257,7 +7190,7 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
             known_git_root: target_git_root.as_deref(),
             opening_head_override: None,
         });
-        let cctx = cwg_common::resolve_candidate_context(&after, false);
+        let cctx = cwg_common::resolve_candidate_context_with_opts(&after, false, false);
         if let Some(note) = build_transition_note(before.as_ref(), &after, Some(&cctx)) {
             cwg_common::queue_pending_note(&session, &note);
         }
@@ -6313,8 +7246,9 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     let (call_key, cmd_sha, has_unique_id) =
         tool_call_snap_key(payload, tc, &cwd, &canonical_snap_cmd);
     let snap_file = cwg_common::snapshot_path(&session, &call_key);
-    // INVARIANT: Reuse the single strict parse (`strict_class`) to evaluate gate-check extensions (repo validation scripts and standalone remote `ssh` validators) without re-running `has_mutating_shell_pattern` or weakening `classify_shell_command` (File Ownership Guard).
-    let (check_policy, is_validation_like) = strict_class.into_gate_check(shell_cwd_opt);
+    // INVARIANT: Reuse the single strict parse (`strict_class`) to evaluate gate-check extensions (repo validation scripts, standalone remote `ssh` validators, and single-runner trailing PS exit guards) without re-running `has_mutating_shell_pattern` or weakening `classify_shell_command` (File Ownership Guard).
+    let (mut check_policy, is_validation_like, ps_check_mode) =
+        strict_class.into_gate_check_detail(shell_cwd_opt);
     let out_txt = if is_validation_like {
         extract_tool_response_text(payload)
     } else {
@@ -6332,6 +7266,13 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     };
     let host_nonzero = matches!(exit_code, Some(code) if code != 0);
     let check_failed = failed || host_nonzero;
+    if check_policy == "VALIDATION"
+        && bg_tid.is_none()
+        && !check_failed
+        && has_ps_output_error(ps_check_mode, out_txt)
+    {
+        check_policy = "UNCERTAIN";
+    }
     let confirmed_sync_zero = check_policy == "VALIDATION" && !check_failed && exit_code == Some(0);
 
     let (before_snap, pre_start_ts) = if has_unique_id {
@@ -6368,6 +7309,8 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
                 "kind": CHECK_KIND_BG_LAUNCH,
                 "task_id": bg_tid,
                 "policy": check_policy,
+                "ps_exit_guard": ps_check_mode == PsOutputCheckMode::LaunchAndNav,
+                "ps_nav_check": ps_check_mode == PsOutputCheckMode::NavOnly,
                 "cmd": rio::truncate_chars(&canonical_snap_cmd, 240),
                 "cmd_sha": ledger_cmd_sha,
                 "call_id": call_id_str,
@@ -6425,7 +7368,7 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
         } else {
             Value::Null
         };
-        // INVARIANT: Use the exact same `extended_pkg_script_re` segment parser as `classify_gate_check_with_val` (covering `npm.cmd`, `pnpm.cmd`, `yarn.cmd`, `bun.exe`, quoted names) and persist full `cmd_sha` + `call_id` + `cwd` + `start_ts` + `ts` so `Stop` binds skipped runs regardless of command length or duration.
+        // INVARIANT: Use the exact same `parse_extended_pkg_script_name` segment parser as `classify_gate_check_with_val` (covering `npm.cmd`, `pnpm.cmd`, `yarn.cmd`, `bun.exe`, quoted names, and safe `--node-options`) and persist full `cmd_sha` + `call_id` + `cwd` + `start_ts` + `ts` so `Stop` binds skipped runs regardless of command length or duration.
         let _ = rio::append_jsonl(
             &cwg_common::checks_ledger_path(&session),
             &json!({
@@ -6518,35 +7461,138 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     };
 
     let base_wt_cwd = if cmd_cwd.is_empty() { cwd.as_str() } else { cmd_cwd.as_str() };
-    let wt_remove_target = parse_standalone_worktree_guard_remove_target(&core_cmd, base_wt_cwd);
-    let wt_only_changed = wt_remove_target.as_ref().is_some_and(|wt| {
-        let wt_fold = rio::fold_path(wt);
-        !changed_paths.is_empty()
-            && !Path::new(wt).exists()
-            && changed_paths.iter().all(|p| {
-                let norm_p = rio::normalize_path(p);
-                rio::fold_path(&norm_p) == wt_fold || cwg_common::is_under_root(&norm_p, wt).0
-            })
-    });
-    let mut reconciled_clean_wt = false;
-    if let Some(ref wt_target) = wt_remove_target {
-        if !unmeasured && (changed_paths.is_empty() || wt_only_changed) {
+    let mut handled_clean_wts: Vec<String> = Vec::new();
+    let mut absent_wt_roots: Vec<FoldedRoot> = Vec::new();
+    let wt_only_changed = if !unmeasured && !changed_paths.is_empty() {
+        let wt_remove_targets = parse_worktree_guard_remove_targets(&core_cmd, base_wt_cwd);
+        if wt_remove_targets.is_empty() {
+            false
+        } else {
+            let absent_targets: Vec<&str> = wt_remove_targets
+                .iter()
+                .map(String::as_str)
+                .filter(|wt| !Path::new(wt).exists())
+                .collect();
+            absent_wt_roots = fold_root_matchers(&absent_targets);
+            let only_absent = all_paths_within_roots(&changed_paths, &absent_wt_roots);
+            if only_absent {
+                let wt_out_txt = extract_tool_response_text(payload);
+                let wt_bg_tid = rio::extract_bg_task_id(wt_out_txt);
+                let tp_opt = (!tp.trim().is_empty()).then_some(tp);
+                let mut parsed_docs: Option<Vec<(String, Value)>> = None;
+                let pre_clean_targets = before_snap
+                    .as_ref()
+                    .and_then(|s| s.get("clean_wt_targets"))
+                    .and_then(Value::as_object);
+                let mut sync_proved_non_marker: Vec<String> = Vec::new();
+                let mut bg_non_marker: Vec<(String, String, String)> = Vec::new();
+                for wt_root in &absent_wt_roots {
+                    if !any_path_within_root(&changed_paths, wt_root) {
+                        continue;
+                    }
+                    let Some(pre_entry) = pre_clean_targets.and_then(|m| m.get(&wt_root.fold))
+                    else {
+                        continue;
+                    };
+                    let pre_wt = pre_entry
+                        .get("worktree")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let pre_head = pre_entry
+                        .get("wt_head")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pre_wt.is_empty() || !cwg_common::is_git_oid(pre_head) {
+                        continue;
+                    }
+                    let docs = parsed_docs
+                        .get_or_insert_with(|| cwg_common::parse_clean_wt_proof_docs(wt_out_txt));
+                    if cwg_common::docs_prove_clean_wt_removal(docs, pre_wt, pre_head) {
+                        sync_proved_non_marker.push(pre_wt.to_string());
+                    } else if wt_bg_tid.is_some() {
+                        bg_non_marker.push((
+                            pre_wt.to_string(),
+                            pre_head.to_string(),
+                            wt_root.fold.clone(),
+                        ));
+                    }
+                }
+                let bg_snap_ctx = if wt_bg_tid.is_some() && !bg_non_marker.is_empty() {
+                    before_snap
+                        .as_ref()
+                        .and_then(|s| s.get("clean_wt_anchor"))
+                        .and_then(Value::as_object)
+                        .map(|anchor_obj| SnapshotOnlyBgCtx {
+                            targets: &bg_non_marker,
+                            anchor_obj,
+                            absent_wt_roots: &absent_wt_roots,
+                            changed_paths: &changed_paths,
+                            sync_proved: &sync_proved_non_marker,
+                        })
+                } else {
+                    None
+                };
+                handled_clean_wts = finalize_pending_clean_wt_removals(FinalizeCleanWtCtx {
+                    session: &session,
+                    call_key: &call_key,
+                    wt_targets: &wt_remove_targets,
+                    out_txt: wt_out_txt,
+                    bg_tid: wt_bg_tid.as_deref(),
+                    transcript_path: tp_opt,
+                    parsed_docs: &mut parsed_docs,
+                    bg_snap_ctx: bg_snap_ctx.as_ref(),
+                });
+                let mut handled_folds: HashSet<String> =
+                    handled_clean_wts.iter().map(|w| rio::fold_path(w)).collect();
+                for w in sync_proved_non_marker {
+                    if handled_folds.insert(rio::fold_path(&w)) {
+                        handled_clean_wts.push(w);
+                    }
+                }
+            }
+            only_absent
+        }
+    } else if !unmeasured {
+        let wt_remove_targets = parse_worktree_guard_remove_targets(&core_cmd, base_wt_cwd);
+        if !wt_remove_targets.is_empty() {
             let wt_out_txt = extract_tool_response_text(payload);
             let wt_bg_tid = rio::extract_bg_task_id(wt_out_txt);
             let tp_opt = (!tp.trim().is_empty()).then_some(tp);
-            reconciled_clean_wt = finalize_pending_clean_wt_removal(
-                &session,
-                &call_key,
-                wt_target,
-                wt_out_txt,
-                wt_bg_tid.as_deref(),
-                tp_opt,
-            );
+            let mut parsed_docs: Option<Vec<(String, Value)>> = None;
+            handled_clean_wts = finalize_pending_clean_wt_removals(FinalizeCleanWtCtx {
+                session: &session,
+                call_key: &call_key,
+                wt_targets: &wt_remove_targets,
+                out_txt: wt_out_txt,
+                bg_tid: wt_bg_tid.as_deref(),
+                transcript_path: tp_opt,
+                parsed_docs: &mut parsed_docs,
+                bg_snap_ctx: None,
+            });
         }
-    }
+        false
+    } else {
+        false
+    };
 
     let cmd60: String = cmd.chars().take(60).collect();
-    let worktree_removal_only = wt_only_changed && reconciled_clean_wt;
+    let worktree_removal_only = if !wt_only_changed || handled_clean_wts.is_empty() {
+        false
+    } else {
+        let handled_roots = fold_root_matchers(&handled_clean_wts);
+        let handled_folds: HashSet<&str> =
+            handled_roots.iter().map(|r| r.fold.as_str()).collect();
+        if !absent_wt_roots.is_empty()
+            && absent_wt_roots
+                .iter()
+                .all(|r| handled_folds.contains(r.fold.as_str()))
+        {
+            true
+        } else {
+            all_paths_within_roots(&changed_paths, &handled_roots)
+        }
+    };
     if !(changed_paths.is_empty() || worktree_removal_only) {
         rio::bump_mutation_stamp(&session);
         let cause_lbl = format!("run_command:{}", cmd60);
@@ -6561,7 +7607,7 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
             known_git_root: snap_git_root.as_deref(),
             opening_head_override: Some(before_opening_head.as_str()),
         });
-        let cctx = cwg_common::resolve_candidate_context(&after, false);
+        let cctx = cwg_common::resolve_candidate_context_with_opts(&after, false, false);
         if let Some(note) = build_transition_note(before.as_ref(), &after, Some(&cctx)) {
             cwg_common::queue_pending_note(&session, &note);
         }
@@ -6588,39 +7634,89 @@ pub fn record_post_tool_use(payload: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn with_open_marker_locked(
+fn with_open_marker_locked<T>(
     session: &str,
-    mutate: impl FnOnce(&mut Value) -> Option<bool>,
-) -> bool {
+    mutate: impl FnOnce(&mut Value) -> Option<T>,
+) -> Option<T> {
     let mp = cwg_common::marker_path(session);
     if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
-        return false;
+        return None;
     }
     rio::with_file_lock(&cwg_common::marker_lock_path(session), 5.0, 30.0, |locked| {
         if !locked {
-            return false;
+            return None;
         }
         let raw = rio::read_json(&mp);
         let (merged_opt, consumed_ids) =
             cwg_common::apply_pending_marker_deltas(session, raw.as_ref());
-        let Some(mut marker) = merged_opt else {
-            return false;
-        };
+        let mut marker = merged_opt?;
         if !marker.is_object() || json_truthy(marker.get("closed")) {
-            return false;
+            return None;
         }
-        let Some(ret) = mutate(&mut marker) else {
-            return false;
-        };
+        let ret = mutate(&mut marker)?;
         if rio::write_json(&mp, &marker).is_ok() {
             if !consumed_ids.is_empty() {
                 cwg_common::ack_pending_marker_deltas(session, &consumed_ids);
             }
-            ret
+            Some(ret)
         } else {
-            false
+            None
         }
     })
+}
+
+struct FoldedRoot {
+    fold: String,
+    low: String,
+    prefix: String,
+}
+
+fn fold_root_matchers<S: AsRef<str>>(roots: &[S]) -> Vec<FoldedRoot> {
+    roots
+        .iter()
+        .map(|r| {
+            let norm_r = rio::normalize_path(r.as_ref());
+            let fold = rio::fold_path(&norm_r);
+            let low = norm_r.trim_end_matches('/').to_lowercase();
+            let prefix = if low.is_empty() {
+                "/".to_string()
+            } else {
+                format!("{}/", low)
+            };
+            FoldedRoot { fold, low, prefix }
+        })
+        .collect()
+}
+
+fn path_within_root(norm_p: &str, fold_p: &str, low_p: &str, r: &FoldedRoot) -> bool {
+    fold_p == r.fold
+        || if r.low.is_empty() {
+            norm_p.starts_with('/')
+        } else {
+            low_p == r.low || low_p.starts_with(&r.prefix)
+        }
+}
+
+fn any_path_within_root(paths: &[String], root: &FoldedRoot) -> bool {
+    paths.iter().any(|p| {
+        let norm_p = rio::normalize_path(p);
+        let fold_p = rio::fold_path(&norm_p);
+        let low_p = norm_p.to_lowercase();
+        path_within_root(&norm_p, &fold_p, &low_p, root)
+    })
+}
+
+fn all_paths_within_roots(paths: &[String], roots: &[FoldedRoot]) -> bool {
+    !paths.is_empty()
+        && !roots.is_empty()
+        && paths.iter().all(|p| {
+            let norm_p = rio::normalize_path(p);
+            let fold_p = rio::fold_path(&norm_p);
+            let low_p = norm_p.to_lowercase();
+            roots
+                .iter()
+                .any(|r| path_within_root(&norm_p, &fold_p, &low_p, r))
+        })
 }
 
 fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>, after_snap: &Value) {
@@ -6676,8 +7772,64 @@ fn maybe_record_clean_head_from_snap(session: &str, before_snap: Option<&Value>,
             return None;
         }
         cwg_common::maybe_stamp_clean_head_with_paths(marker, &dpaths, &last_fp, false, b_head)
-            .then_some(true)
+            .then_some(())
     });
+}
+
+pub(crate) fn parse_worktree_guard_remove_targets(
+    core_cmd: &str,
+    base_cwd: &str,
+) -> Vec<String> {
+    // SAFETY: Accept either a standalone `carbon-stack worktree-guard remove` or a `;`/`&&`/newline chain of clean `worktree-guard remove` calls (optional per-segment `$null |` and `&`), rejecting trailing separators, `|`/`||` pipelines, and mixed non-removal commands.
+    if let Some(single) = parse_standalone_worktree_guard_remove_target(core_cmd, base_cwd) {
+        return vec![single];
+    }
+    let trimmed = core_cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with([';', '|', '&'])
+        || (!trimmed.contains([';', '\n', '\r']) && !trimmed.contains("&&"))
+    {
+        return Vec::new();
+    }
+    let mut head_buf = None;
+    let body = strip_leading_null_and_amp(trimmed, &mut head_buf);
+    if body.is_empty() || fast_reject_unexpected_head_bin(body, &["carbon-stack", "carbon-stack.exe"])
+    {
+        return Vec::new();
+    }
+    let segments = split_shell_segments(trimmed, false);
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < segments.len() {
+        let op = segments[idx].0.as_str();
+        let op_ok = if idx == 0 {
+            op.is_empty()
+        } else {
+            op == ";" || op == "&&"
+        };
+        if !op_ok {
+            return Vec::new();
+        }
+        let (seg_for_cmd, next_idx) = if is_null_pipe_feeder(&segments, idx) {
+            (&segments[idx + 1].1, idx + 2)
+        } else {
+            (&segments[idx].1, idx + 1)
+        };
+        idx = next_idx;
+        let Some(target) = parse_standalone_worktree_guard_remove_target(seg_for_cmd, base_cwd)
+        else {
+            return Vec::new();
+        };
+        let fold = rio::fold_path(&target);
+        if seen.insert(fold) {
+            targets.push(target);
+        }
+    }
+    targets
 }
 
 pub(crate) fn parse_standalone_worktree_guard_remove_target(
@@ -6722,24 +7874,134 @@ pub(crate) fn parse_standalone_worktree_guard_remove_target(
     Some(rio::normalize_path(&resolved))
 }
 
-fn record_pending_clean_wt_removal(
+fn sync_marker_before_check(session: &str, transcript_path: Option<&str>) {
+    // INVARIANT: Synchronize any pre-existing unmeasured disk changes (or completed clean worktree removals / remote merge syncs) BEFORE stamping pre-spawn `pre_ts`, so a mid-test `background_wait` or post-test `Stop` cannot retroactively stamp `stop_catchup_unmeasured_edit` after `start_ts` for bytes already present when the check started.
+    if session.trim().is_empty() {
+        return;
+    }
+    let _ = with_open_marker_locked(session, |marker| {
+        if cwg_common::candidate_class(marker) != cwg_common::WORK_PERSISTENT {
+            return None;
+        }
+        let caught = crate::cwg_stop::catch_up_unmeasured_changes_with_ctx(
+            marker,
+            None,
+            None,
+            transcript_path,
+        );
+        if &caught != marker {
+            *marker = caught;
+            Some(())
+        } else {
+            None
+        }
+    });
+}
+
+fn is_pending_wt_removal_live(entry: &Value, now: f64) -> bool {
+    let est = entry.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    let ets = rio::val_to_f64(entry.get("ts"));
+    est == cwg_common::PENDING_WT_STATE_CONFIRMED
+        || (ets > 0.0 && (now - ets) <= cwg_common::CLEAN_WT_REMOVE_TTL_SECS)
+}
+
+fn has_conflicting_live_pending_wt_removal(marker: &Value, last_fp: &str, now: f64) -> bool {
+    // INVARIANT: Only a live pending removal whose `pre_fp` is still reachable by walking backward
+    // across trailing `stop_catchup_unmeasured_edit` marks (up to the first preceding non-catchup
+    // mark) can still unwind the current catch-up mark via `reconcile_clean_worktree_removals_with_ctx`.
+    let Some(marks) = marker.get("content_marks").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if marks.len() < 2 {
+        return false;
+    }
+    let mut reachable_pre_fps: Vec<&str> = Vec::new();
+    let mut k = marks.len() - 1;
+    while k > 0 {
+        let m = &marks[k - 1];
+        if let Some(fp) = m.get("fp").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != last_fp) {
+            reachable_pre_fps.push(fp);
+        }
+        if cwg_common::is_rewindable_catchup_mark(m) {
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    if reachable_pre_fps.is_empty() {
+        return false;
+    }
+    marker
+        .get("pending_clean_wt_removals")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|e| {
+                let e_pre = e.get("pre_fp").and_then(|v| v.as_str()).unwrap_or("");
+                is_pending_wt_removal_live(e, now) && reachable_pre_fps.contains(&e_pre)
+            })
+        })
+}
+
+struct CleanWtTarget {
+    norm: String,
+    fold: String,
+    head: String,
+    common_git_dir: String,
+}
+
+struct ProbedWtTargets {
+    linked_norms: Vec<String>,
+    clean: Vec<CleanWtTarget>,
+}
+
+fn probe_worktree_guard_remove_targets(wt_targets: &[String]) -> ProbedWtTargets {
+    let mut linked_norms: Vec<String> = Vec::new();
+    let mut clean: Vec<CleanWtTarget> = Vec::new();
+    let mut seen_folds: HashSet<String> = HashSet::new();
+    for raw_t in wt_targets {
+        if raw_t.trim().is_empty() || !cwg_common::is_linked_git_worktree(raw_t) {
+            continue;
+        }
+        let wt_norm = rio::normalize_path(raw_t);
+        let wt_fold = rio::fold_path(&wt_norm);
+        if !seen_folds.insert(wt_fold.clone()) {
+            continue;
+        }
+        let wt_head = rio::git_head_oid(&wt_norm);
+        if cwg_common::is_git_oid(&wt_head) && cwg_common::verify_worktree_clean(&wt_norm).is_ok() {
+            clean.push(CleanWtTarget {
+                common_git_dir: cwg_common::resolve_git_common_dir(&wt_norm).unwrap_or_default(),
+                norm: wt_norm.clone(),
+                fold: wt_fold,
+                head: wt_head,
+            });
+        }
+        linked_norms.push(wt_norm);
+    }
+    ProbedWtTargets {
+        linked_norms,
+        clean,
+    }
+}
+
+fn record_pending_clean_wt_removals(
     session: &str,
     call_key: &str,
-    wt_target: &str,
+    probed: &ProbedWtTargets,
     transcript_path: Option<&str>,
-) {
-    if session.trim().is_empty() || call_key.trim().is_empty() || wt_target.trim().is_empty() {
-        return;
+) -> (Option<Value>, HashSet<String>) {
+    if session.trim().is_empty()
+        || call_key.trim().is_empty()
+        || probed.linked_norms.is_empty()
+    {
+        return (None, HashSet::new());
     }
     let mp = cwg_common::marker_path(session);
     if !mp.is_file() && !cwg_common::has_pending_marker_deltas(session) {
-        return;
+        return (None, HashSet::new());
     }
-    if !cwg_common::is_linked_git_worktree(wt_target) {
-        return;
-    }
-    let wt_norm = rio::normalize_path(wt_target);
-    let wt_fold = rio::fold_path(&wt_norm);
+    let mut out_anchor: Option<Value> = None;
+    let mut marker_root_folds: HashSet<String> = HashSet::new();
     let _ = with_open_marker_locked(session, |marker| {
         if cwg_common::candidate_class(marker) != cwg_common::WORK_PERSISTENT {
             return None;
@@ -6755,22 +8017,46 @@ fn record_pending_clean_wt_removal(
             *marker = reconciled;
             persisted_meta = true;
         }
-        let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
-        if dpaths.is_empty() {
-            return persisted_meta.then_some(false);
-        }
-        let cwd = marker.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        // INVARIANT: Persist `known_git_roots` and `known_root_policies` BEFORE clean-removal eligibility guards so even pre-upgrade markers removing a dirty worktree retain their original worktree attribution and policy snapshots after deletion.
-        if cwg_common::merge_known_git_roots_for_paths(marker, &dpaths, &cwd, &[&wt_norm]) {
+        // INVARIANT: Prune cancelled/failed/TTL-expired pending removals (and promote cleanly completed
+        // background removals to `confirmed`) BEFORE checking conflicts so a cancelled or expired
+        // `bg_launched` task cannot block anchoring a subsequent clean removal onto a settled catch-up.
+        if let Some(pruned) = cwg_common::prune_stale_pending_clean_wt_removals_with_ctx(
+            marker,
+            now,
+            None,
+            transcript_path,
+        ) {
+            *marker = pruned;
             persisted_meta = true;
         }
-        if cwg_common::last_mark_cause(marker) == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT)
-        {
-            return persisted_meta.then_some(false);
+        let dpaths = cwg_common::durable_paths_from_val(marker.get("paths"));
+        if dpaths.is_empty() {
+            return persisted_meta.then_some(());
+        }
+        let cwd = marker.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let target_norm_refs: Vec<&str> =
+            probed.linked_norms.iter().map(String::as_str).collect();
+        // INVARIANT: Persist `known_git_roots` and `known_root_policies` BEFORE clean-removal eligibility guards so even pre-upgrade markers removing a dirty worktree retain their original worktree attribution and policy snapshots after deletion.
+        if cwg_common::merge_known_git_roots_for_paths(marker, &dpaths, &cwd, &target_norm_refs) {
+            persisted_meta = true;
+        }
+        let known_roots = cwg_common::known_git_roots_from_marker(marker);
+        let groups = cwg_common::group_paths_by_git_root(&dpaths, &cwd, &known_roots);
+        marker_root_folds = groups.keys().cloned().collect();
+        if probed.clean.is_empty() {
+            return persisted_meta.then_some(());
         }
         let Some(last_fp) = cwg_common::last_mark_fp(marker).map(str::to_string) else {
-            return persisted_meta.then_some(false);
+            return persisted_meta.then_some(());
         };
+        // SAFETY: Allow anchoring a clean worktree removal onto a settled `stop_catchup_unmeasured_edit`
+        // mark (no conflicting live pending removal from an earlier `pre_fp`), while still refusing to
+        // anchor onto a transient mid-deletion catch-up created while another removal is in flight.
+        if cwg_common::last_mark_cause(marker) == Some(cwg_common::CAUSE_STOP_CATCHUP_UNMEASURED_EDIT)
+            && has_conflicting_live_pending_wt_removal(marker, &last_fp, now)
+        {
+            return persisted_meta.then_some(());
+        }
         let base_mark_ts = marker
             .get("content_marks")
             .and_then(|v| v.as_array())
@@ -6779,26 +8065,34 @@ fn record_pending_clean_wt_removal(
             .unwrap_or(0.0);
         let anchor_ts = base_mark_ts.max(rio::val_to_f64(marker.get("last_durable_ts")));
         if anchor_ts <= 0.0 {
-            return persisted_meta.then_some(false);
+            return persisted_meta.then_some(());
         }
-        let known_roots = cwg_common::known_git_roots_from_marker(marker);
-        let groups = cwg_common::group_paths_by_git_root(&dpaths, &cwd, &known_roots);
-        if !groups.contains_key(&wt_fold) {
-            return persisted_meta.then_some(false);
-        }
-        let wt_head = rio::git_head_oid(&wt_norm);
-        if !cwg_common::is_git_oid(&wt_head) || cwg_common::verify_worktree_clean(&wt_norm).is_err()
-        {
-            return persisted_meta.then_some(false);
-        }
+
         let (disk_fp, per_root_fps) = cwg_common::compute_fingerprint_and_per_root(&dpaths, &groups);
         if disk_fp != last_fp || per_root_fps.values().any(String::is_empty) {
-            return persisted_meta.then_some(false);
+            return persisted_meta.then_some(());
         }
         let root_fps_obj: Map<String, Value> = per_root_fps
             .into_iter()
             .map(|(k, v)| (k, Value::String(v)))
             .collect();
+        out_anchor = Some(json!({
+            "pre_fp": last_fp,
+            "anchor_ts": anchor_ts,
+            "root_fps": Value::Object(root_fps_obj.clone()),
+        }));
+
+        let eligible_targets: Vec<&CleanWtTarget> = probed
+            .clean
+            .iter()
+            .filter(|t| groups.contains_key(&t.fold))
+            .collect();
+        if eligible_targets.is_empty() {
+            return persisted_meta.then_some(());
+        }
+
+        let eligible_folds: HashSet<String> =
+            eligible_targets.iter().map(|t| t.fold.clone()).collect();
         let mut entries: Vec<Value> = marker
             .get("pending_clean_wt_removals")
             .and_then(|v| v.as_array())
@@ -6808,129 +8102,265 @@ fn record_pending_clean_wt_removal(
             .filter(|e| {
                 let ecid = e.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
                 let ewt = e.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
-                let est = e.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                let ets = rio::val_to_f64(e.get("ts"));
+                let keep_failed_snap = cwg_common::is_snapshot_only_pending_wt(e)
+                    && e.get("state").and_then(|v| v.as_str())
+                        == Some(cwg_common::PENDING_WT_STATE_FAILED);
                 ecid != call_key
-                    && rio::fold_path(ewt) != wt_fold
-                    && (est == cwg_common::PENDING_WT_STATE_CONFIRMED
-                        || est == cwg_common::PENDING_WT_STATE_BG_LAUNCHED
-                        || (now - ets) <= cwg_common::CLEAN_WT_REMOVE_TTL_SECS)
+                    && !eligible_folds.contains(&rio::fold_path(ewt))
+                    && (is_pending_wt_removal_live(e, now) || keep_failed_snap)
             })
             .collect();
+        for target in eligible_targets {
+            entries.push(json!({
+                "call_id": call_key,
+                "worktree": target.norm,
+                "wt_head": target.head,
+                "common_git_dir": target.common_git_dir,
+                "pre_fp": last_fp,
+                "anchor_ts": anchor_ts,
+                "root_fps": Value::Object(root_fps_obj.clone()),
+                "state": cwg_common::PENDING_WT_STATE_PRE,
+                "ts": now,
+            }));
+        }
+        if let Some(obj) = marker.as_object_mut() {
+            obj.insert("pending_clean_wt_removals".to_string(), Value::Array(entries));
+        }
+        Some(())
+    });
+    (out_anchor, marker_root_folds)
+}
+
+struct SnapshotOnlyBgCtx<'a> {
+    targets: &'a [(String, String, String)],
+    anchor_obj: &'a Map<String, Value>,
+    absent_wt_roots: &'a [FoldedRoot],
+    changed_paths: &'a [String],
+    sync_proved: &'a [String],
+}
+
+fn try_stage_bg_snapshot_only_wts(
+    marker: &mut Value,
+    call_key: &str,
+    bg_tid: &str,
+    now: f64,
+    ctx: &SnapshotOnlyBgCtx<'_>,
+    handled: &mut Vec<String>,
+) -> bool {
+    if cwg_common::candidate_class(marker) != cwg_common::WORK_PERSISTENT {
+        return false;
+    }
+    let handled_folds: HashSet<String> = handled.iter().map(|w| rio::fold_path(w)).collect();
+    let extra: Vec<&(String, String, String)> = ctx
+        .targets
+        .iter()
+        .filter(|(_, _, fold)| !handled_folds.contains(fold))
+        .collect();
+    if extra.is_empty() {
+        return false;
+    }
+    let mut prospective = handled.clone();
+    prospective.extend(ctx.sync_proved.iter().cloned());
+    prospective.extend(extra.iter().map(|(w, _, _)| w.clone()));
+    let prospective_roots = fold_root_matchers(&prospective);
+    let prospective_folds: HashSet<&str> =
+        prospective_roots.iter().map(|r| r.fold.as_str()).collect();
+    let all_covered = (!ctx.absent_wt_roots.is_empty()
+        && ctx
+            .absent_wt_roots
+            .iter()
+            .all(|r| prospective_folds.contains(r.fold.as_str())))
+        || all_paths_within_roots(ctx.changed_paths, &prospective_roots);
+    if !all_covered {
+        return false;
+    }
+    let Some(pre_fp) = ctx
+        .anchor_obj
+        .get("pre_fp")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if cwg_common::last_mark_fp(marker) != Some(pre_fp) {
+        return false;
+    }
+    let anchor_ts = rio::val_to_f64(ctx.anchor_obj.get("anchor_ts"));
+    let Some(rfps) = ctx.anchor_obj.get("root_fps").and_then(Value::as_object) else {
+        return false;
+    };
+    if anchor_ts <= 0.0 {
+        return false;
+    }
+    let extra_folds: HashSet<&str> = extra.iter().map(|(_, _, f)| f.as_str()).collect();
+    let mut entries: Vec<Value> = marker
+        .get("pending_clean_wt_removals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            let ecid = e.get("call_id").and_then(Value::as_str).unwrap_or("");
+            let ewt = e.get("worktree").and_then(Value::as_str).unwrap_or("");
+            let keep_failed_snap = cwg_common::is_snapshot_only_pending_wt(e)
+                && e.get("state").and_then(Value::as_str)
+                    == Some(cwg_common::PENDING_WT_STATE_FAILED);
+            !(ecid == call_key && extra_folds.contains(rio::fold_path(ewt).as_str()))
+                && (is_pending_wt_removal_live(e, now) || keep_failed_snap)
+        })
+        .collect();
+    for (wt_norm, wt_head, _) in extra {
         entries.push(json!({
             "call_id": call_key,
             "worktree": wt_norm,
             "wt_head": wt_head,
-            "pre_fp": last_fp,
+            "pre_fp": pre_fp,
             "anchor_ts": anchor_ts,
-            "root_fps": Value::Object(root_fps_obj),
-            "state": cwg_common::PENDING_WT_STATE_PRE,
+            "root_fps": Value::Object(rfps.clone()),
+            "snapshot_only": true,
+            "state": cwg_common::PENDING_WT_STATE_BG_LAUNCHED,
+            "task_id": bg_tid,
             "ts": now,
         }));
-        if let Some(obj) = marker.as_object_mut() {
-            obj.insert("pending_clean_wt_removals".to_string(), Value::Array(entries));
-        }
-        Some(true)
-    });
+        handled.push(wt_norm.clone());
+    }
+    if let Some(obj) = marker.as_object_mut() {
+        obj.insert("pending_clean_wt_removals".to_string(), Value::Array(entries));
+    }
+    true
 }
 
-fn finalize_pending_clean_wt_removal(
-    session: &str,
+fn matching_pre_worktree(
+    item: &Value,
     call_key: &str,
-    wt_target: &str,
-    out_txt: &str,
-    bg_tid: Option<&str>,
-    transcript_path: Option<&str>,
-) -> bool {
-    if session.trim().is_empty() || call_key.trim().is_empty() || wt_target.trim().is_empty() {
-        return false;
+    target_folds: &HashSet<String>,
+) -> Option<String> {
+    if item.get("call_id").and_then(|v| v.as_str()) != Some(call_key)
+        || item.get("state").and_then(|v| v.as_str()) != Some(cwg_common::PENDING_WT_STATE_PRE)
+    {
+        return None;
+    }
+    let ewt = item.get("worktree").and_then(|v| v.as_str())?.trim();
+    if ewt.is_empty() || !target_folds.contains(&rio::fold_path(ewt)) {
+        return None;
+    }
+    Some(ewt.to_string())
+}
+
+struct FinalizeCleanWtCtx<'a> {
+    session: &'a str,
+    call_key: &'a str,
+    wt_targets: &'a [String],
+    out_txt: &'a str,
+    bg_tid: Option<&'a str>,
+    transcript_path: Option<&'a str>,
+    parsed_docs: &'a mut Option<Vec<(String, Value)>>,
+    bg_snap_ctx: Option<&'a SnapshotOnlyBgCtx<'a>>,
+}
+
+fn finalize_pending_clean_wt_removals(ctx: FinalizeCleanWtCtx<'_>) -> Vec<String> {
+    let FinalizeCleanWtCtx {
+        session,
+        call_key,
+        wt_targets,
+        out_txt,
+        bg_tid,
+        transcript_path,
+        parsed_docs,
+        bg_snap_ctx,
+    } = ctx;
+    if session.trim().is_empty() || call_key.trim().is_empty() || wt_targets.is_empty() {
+        return Vec::new();
+    }
+    let target_folds: HashSet<String> = wt_targets
+        .iter()
+        .map(|wt| rio::fold_path(wt))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if target_folds.is_empty() {
+        return Vec::new();
     }
     with_open_marker_locked(session, |marker| {
         let now = now_sec();
-        let wt_absent = !Path::new(wt_target).exists();
-        if let Some(tid) = bg_tid {
+        let any_absent = wt_targets.iter().any(|wt| !Path::new(wt).exists());
+        let mut handled: Vec<String> = Vec::new();
+        let (mut mutated, mut should_reconcile) = if let Some(tid) = bg_tid {
             let mut promoted = false;
             if let Some(arr) = marker
                 .get_mut("pending_clean_wt_removals")
                 .and_then(|v| v.as_array_mut())
             {
                 for item in arr.iter_mut() {
+                    let Some(ewt) = matching_pre_worktree(item, call_key, &target_folds) else {
+                        continue;
+                    };
                     if let Some(obj) = item.as_object_mut() {
-                        if obj.get("call_id").and_then(|v| v.as_str()) == Some(call_key)
-                            && obj.get("state").and_then(|v| v.as_str())
-                                == Some(cwg_common::PENDING_WT_STATE_PRE)
-                        {
-                            obj.insert(
-                                "state".to_string(),
-                                Value::String(cwg_common::PENDING_WT_STATE_BG_LAUNCHED.to_string()),
-                            );
-                            obj.insert("task_id".to_string(), Value::String(tid.to_string()));
-                            obj.insert("ts".to_string(), json!(now));
-                            promoted = true;
-                        }
-                    }
-                }
-            }
-            if wt_absent {
-                if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
-                    marker,
-                    now,
-                    None,
-                    transcript_path,
-                ) {
-                    *marker = reconciled;
-                    return Some(true);
-                }
-            }
-            return promoted.then_some(wt_absent);
-        }
-
-        // Synchronous `worktree-guard remove` completed: verify its CLI JSON proof (`clean_worktree: true` + `head == wt_head`) before promoting `"pre"` -> `"confirmed"`, otherwise drop the `"pre"` entry immediately.
-        let mut confirmed_here = false;
-        let mut removed_pre = false;
-        if let Some(arr) = marker
-            .get_mut("pending_clean_wt_removals")
-            .and_then(|v| v.as_array_mut())
-        {
-            let mut idx_match = None;
-            for (idx, item) in arr.iter().enumerate() {
-                if item.get("call_id").and_then(|v| v.as_str()) == Some(call_key)
-                    && item.get("state").and_then(|v| v.as_str())
-                        == Some(cwg_common::PENDING_WT_STATE_PRE)
-                {
-                    idx_match = Some(idx);
-                    break;
-                }
-            }
-            if let Some(idx) = idx_match {
-                let exp_head = arr[idx]
-                    .get("wt_head")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if wt_absent
-                    && cwg_common::cli_output_proves_clean_wt_removal(out_txt, wt_target, &exp_head)
-                {
-                    if let Some(obj) = arr[idx].as_object_mut() {
                         obj.insert(
                             "state".to_string(),
-                            Value::String(cwg_common::PENDING_WT_STATE_CONFIRMED.to_string()),
+                            Value::String(cwg_common::PENDING_WT_STATE_BG_LAUNCHED.to_string()),
                         );
+                        obj.insert("task_id".to_string(), Value::String(tid.to_string()));
                         obj.insert("ts".to_string(), json!(now));
-                        confirmed_here = true;
-                    }
-                } else {
-                    arr.remove(idx);
-                    removed_pre = true;
-                    if arr.is_empty() {
-                        if let Some(obj) = marker.as_object_mut() {
-                            obj.remove("pending_clean_wt_removals");
+                        promoted = true;
+                        if !Path::new(&ewt).exists() {
+                            handled.push(ewt);
                         }
                     }
                 }
             }
+            (promoted, any_absent)
+        } else {
+            // Synchronous `worktree-guard remove` completed: verify each matching target's CLI JSON proof (`clean_worktree: true` + `head == wt_head`) before promoting `"pre"` -> `"confirmed"`, dropping unproven entries immediately.
+            let mut dropped_any = false;
+            if let Some(arr) = marker
+                .get_mut("pending_clean_wt_removals")
+                .and_then(|v| v.as_array_mut())
+            {
+                let old = std::mem::take(arr);
+                for mut item in old {
+                    let Some(ewt) = matching_pre_worktree(&item, call_key, &target_folds) else {
+                        arr.push(item);
+                        continue;
+                    };
+                    let exp_head = item
+                        .get("wt_head")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let proved = !Path::new(&ewt).exists() && {
+                        let docs = parsed_docs
+                            .get_or_insert_with(|| cwg_common::parse_clean_wt_proof_docs(out_txt));
+                        cwg_common::docs_prove_clean_wt_removal(docs, &ewt, &exp_head)
+                    };
+                    if proved {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert(
+                                "state".to_string(),
+                                Value::String(cwg_common::PENDING_WT_STATE_CONFIRMED.to_string()),
+                            );
+                            obj.insert("ts".to_string(), json!(now));
+                        }
+                        handled.push(ewt);
+                        arr.push(item);
+                    } else {
+                        dropped_any = true;
+                    }
+                }
+                if arr.is_empty() {
+                    if let Some(obj) = marker.as_object_mut() {
+                        obj.remove("pending_clean_wt_removals");
+                    }
+                }
+            }
+            (!handled.is_empty() || dropped_any, !handled.is_empty() || any_absent)
+        };
+        if let (Some(tid), Some(ctx)) = (bg_tid, bg_snap_ctx) {
+            if try_stage_bg_snapshot_only_wts(marker, call_key, tid, now, ctx, &mut handled) {
+                mutated = true;
+                should_reconcile = true;
+            }
         }
-        if wt_absent {
+        if should_reconcile {
             if let Some(reconciled) = cwg_common::reconcile_clean_worktree_removals_with_ctx(
                 marker,
                 now,
@@ -6938,15 +8368,13 @@ fn finalize_pending_clean_wt_removal(
                 transcript_path,
             ) {
                 *marker = reconciled;
-                return Some(true);
+                return Some(handled);
             }
         }
-        if confirmed_here {
-            // INVARIANT: Keep `"confirmed"` persisted even if a parallel sibling `PostToolUse` has not yet run so the sibling's `PostToolUse` reconciles both together.
-            return Some(true);
-        }
-        removed_pre.then_some(false)
+        // INVARIANT: Persist promoted `"confirmed"` (or `"bg_launched"`) entries even if reconcile returned `None` (e.g. a parallel sibling `PostToolUse` has not finished yet), and persist dropped unproven `"pre"` entries cleanly.
+        mutated.then_some(handled)
     })
+    .unwrap_or_default()
 }
 
 pub fn evaluate_post_tool_use(payload: &Value) -> i32 {
@@ -7052,9 +8480,9 @@ mod tests {
         let _ = win_drive_prefix_re();
         let _ = out_null_re();
         let _ = extended_gate_validation_re();
-        let _ = extended_pkg_script_re();
-        let _ = double_dash_sep_re();
+        let _ = extended_pkg_script_name_re();
         let _ = nav_target_re();
+        let _ = posix_shell_nav_err_re();
         let _ = if_present_flag_re();
     }
 
@@ -7579,6 +9007,17 @@ mod tests {
         let pkg_confirmed_cases = [
             ("$null | npm run ux:validate", root_cwd.as_str(), "VALIDATION"),
             ("npm run 'ux:validate' -- --strict -w ignored", root_cwd.as_str(), "VALIDATION"),
+            (r#"npm run validate --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "VALIDATION"),
+            (r#"npm --node-options="--max-old-space-size=8192" run validate"#, root_cwd.as_str(), "VALIDATION"),
+            (r#"npm run --node-options="--max-old-space-size=8192" validate"#, root_cwd.as_str(), "VALIDATION"),
+            (r#"npm run 'ux:validate' --node-options="--max-old-space-size=8192" -- --strict -w ignored"#, root_cwd.as_str(), "VALIDATION"),
+            (r#"npm run validate --node-options="--require ./evil.js""#, root_cwd.as_str(), "UNCERTAIN"),
+            (r#"npm --node-options="--max-old-space-size=4096" run validate --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "UNCERTAIN"),
+            (r#"npm run validate --node-options="--max-old-space-size=8192""#, mono_cwd.as_str(), "UNCERTAIN"),
+            (r#"pnpm run schema:verify --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "UNCERTAIN"),
+            (r#"yarn run validate --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "UNCERTAIN"),
+            (r#"bun run verify --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "UNCERTAIN"),
+            (r#""npm" run validate --node-options="--max-old-space-size=8192""#, root_cwd.as_str(), "UNCERTAIN"),
             ("pnpm run schema:verify", root_cwd.as_str(), "VALIDATION"),
             ("pnpm schema:verify", root_cwd.as_str(), "VALIDATION"),
             ("yarn ux:validate", root_cwd.as_str(), "VALIDATION"),
@@ -9807,5 +11246,577 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_anom_a1c45ad0_single_runner_trailing_ps_exit_guard() {
+        let _guard = crate::win32_sqlite::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "cwg-mark-anom-a1c45ad0-{}-{}",
+            std::process::id(),
+            (now_sec() * 1000.0) as u64
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let bin_native = tmp.join("bin_native");
+        let worktree = tmp.join("wt");
+        let backend_dir = worktree.join("backend");
+        fs::create_dir_all(&bin_native).unwrap();
+        fs::create_dir_all(&backend_dir).unwrap();
+
+        #[cfg(windows)]
+        {
+            fs::write(bin_native.join("npx.cmd"), "@echo off\r\nexit /b 0\r\n").unwrap();
+            fs::write(bin_native.join("node.exe"), b"MZ").unwrap();
+            fs::write(bin_native.join("npm.cmd"), "@echo off\r\nexit /b 0\r\n").unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["npx", "node", "npm"] {
+                let p = bin_native.join(name);
+                fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let prev_path = std::env::var_os("PATH");
+        struct EnvGuard {
+            prev_path: Option<std::ffi::OsString>,
+            tmp_dir: PathBuf,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev_path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                let _ = fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+        let mut dirs_ok = vec![bin_native.clone()];
+        if let Some(ref orig) = prev_path {
+            dirs_ok.extend(std::env::split_paths(orig));
+        }
+        let joined_ok = std::env::join_paths(dirs_ok).unwrap();
+        #[cfg(windows)]
+        let (shadowed_path, bin_coexist, coexist_path) = {
+            let bin_ps1_shadow = tmp.join("bin_ps1_shadow");
+            let bin_coexist = tmp.join("bin_coexist");
+            fs::create_dir_all(&bin_ps1_shadow).unwrap();
+            fs::create_dir_all(&bin_coexist).unwrap();
+            fs::write(bin_ps1_shadow.join("npx.ps1"), "exit 0\r\n").unwrap();
+            fs::write(bin_coexist.join("npx.ps1"), "exit 0\r\n").unwrap();
+            fs::write(bin_coexist.join("npx.cmd"), "@echo off\r\nexit /b 0\r\n").unwrap();
+            fs::write(bin_coexist.join("node.ps1"), "exit 0\r\n").unwrap();
+            fs::write(bin_coexist.join("node.exe"), b"MZ").unwrap();
+            let mut dirs_shadow = vec![bin_ps1_shadow, bin_native.clone()];
+            let mut dirs_coexist = vec![bin_coexist.clone(), bin_native.clone()];
+            if let Some(ref orig) = prev_path {
+                dirs_shadow.extend(std::env::split_paths(orig));
+                dirs_coexist.extend(std::env::split_paths(orig));
+            }
+            (
+                std::env::join_paths(dirs_shadow).unwrap(),
+                bin_coexist,
+                std::env::join_paths(dirs_coexist).unwrap(),
+            )
+        };
+        let _env_guard = EnvGuard {
+            prev_path,
+            tmp_dir: tmp.clone(),
+        };
+        std::env::set_var("PATH", &joined_ok);
+
+        let exact_9f26162b_cmd = format!(
+            r#"Set-Location "{}"; npx --no-install jest --runInBand src/__tests__/integration/crmCards.e2e.integration.test.ts; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"#,
+            backend_dir.to_string_lossy()
+        );
+        assert_eq!(
+            classify_shell_command(&exact_9f26162b_cmd),
+            "UNCERTAIN",
+            "strict File Ownership Guard must stay UNCERTAIN for trailing PowerShell guard"
+        );
+        assert_eq!(
+            classify_gate_check_with_val_and_guard(
+                &exact_9f26162b_cmd,
+                Some(&worktree.to_string_lossy())
+            ),
+            ("VALIDATION", true, PsOutputCheckMode::LaunchAndNav),
+            "gate-check mode must credit single-runner verification with trailing canonical PS exit guard when binary resolves natively"
+        );
+
+        let safe_guard_cmd = format!(
+            r#"Set-Location "{}"; $null | npm test; if (-not $? -or $LASTEXITCODE -ne 0) {{ exit $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} else {{ 1 }}) }}"#,
+            backend_dir.to_string_lossy()
+        );
+        assert_eq!(
+            classify_gate_check_with_val_and_guard(&safe_guard_cmd, None),
+            ("VALIDATION", true, PsOutputCheckMode::LaunchAndNav),
+            "SafeZeroMaskFree canonical guard must classify as VALIDATION even when runner binary is external"
+        );
+
+        // Missing allowlisted binary with LastExitCodeOnly guard MUST stay UNCERTAIN because PowerShell converts $null -> exit 0.
+        let missing_bin_cmd =
+            "vendor/bin/phpunit tests/; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }";
+        assert_eq!(
+            classify_gate_check_with_val_and_guard(
+                missing_bin_cmd,
+                Some(&worktree.to_string_lossy())
+            ),
+            ("UNCERTAIN", true, PsOutputCheckMode::None),
+            "missing binary + LastExitCodeOnly guard must stay UNCERTAIN"
+        );
+
+        #[cfg(windows)]
+        {
+            // `.ps1` script shadowing an earlier PATH directory (without native .exe/.cmd) must fail closed for LastExitCodeOnly.
+            std::env::set_var("PATH", &shadowed_path);
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(
+                    "npx jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                    None
+                ),
+                ("UNCERTAIN", true, PsOutputCheckMode::None),
+                "PATH directory with shadowing .ps1 without native exe must stay UNCERTAIN"
+            );
+
+            // Coexisting `.ps1` + `.cmd`/`.exe` in the SAME directory: PowerShell selects `.ps1` first when no extension is specified.
+            std::env::set_var("PATH", &coexist_path);
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(
+                    "npx jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                    None
+                ),
+                ("UNCERTAIN", true, PsOutputCheckMode::None),
+                "coexisting npx.ps1 + npx.cmd in same dir must stay UNCERTAIN for bare npx under LastExitCodeOnly"
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(
+                    "node test-a.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                    None
+                ),
+                ("UNCERTAIN", true, PsOutputCheckMode::None),
+                "coexisting node.ps1 + node.exe in same dir must stay UNCERTAIN for bare node under LastExitCodeOnly"
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(
+                    "npx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                    None
+                ),
+                ("VALIDATION", true, PsOutputCheckMode::LaunchAndNav),
+                "explicit npx.cmd bypasses coexisting npx.ps1 and passes LastExitCodeOnly"
+            );
+            let explicit_extless = format!(
+                r#"& "{}" test-a.mjs; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"#,
+                bin_coexist.join("node").to_string_lossy()
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(&explicit_extless, None),
+                ("UNCERTAIN", true, PsOutputCheckMode::None),
+                "explicit extensionless path in coexisting dir must stay UNCERTAIN"
+            );
+            let explicit_exe_path = format!(
+                r#"& "{}" test-a.mjs; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"#,
+                bin_coexist.join("node.exe").to_string_lossy()
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(&explicit_exe_path, None),
+                ("VALIDATION", true, PsOutputCheckMode::LaunchAndNav),
+                "explicit .exe path in coexisting dir must pass LastExitCodeOnly"
+            );
+            let safe_guard_coexist = "npx jest foo.test.ts; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }";
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(safe_guard_coexist, None),
+                ("VALIDATION", true, PsOutputCheckMode::LaunchAndNav),
+                "SafeZeroMaskFree must classify as VALIDATION even with bare npx in coexisting dir"
+            );
+            std::env::set_var("PATH", &joined_ok);
+        }
+
+        assert_eq!(
+            split_shell_segments("Set-Location \"Z:\\wt\" &&\r\n  npx.cmd jest a.test.ts", false),
+            vec![
+                (String::new(), r#"Set-Location "Z:\wt""#.to_string()),
+                ("&&".to_string(), "npx.cmd jest a.test.ts".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_shell_segments("Set-Location \"Z:\\wt\" ||\nnpx.cmd jest a.test.ts", false),
+            vec![
+                (String::new(), r#"Set-Location "Z:\wt""#.to_string()),
+                ("||".to_string(), "npx.cmd jest a.test.ts".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_shell_segments("node test-a.mjs |\nSelect-Object -First 5", false),
+            vec![
+                (String::new(), "node test-a.mjs".to_string()),
+                ("|".to_string(), "Select-Object -First 5".to_string()),
+            ]
+        );
+
+        for rejected in [
+            "npx jest a.test.ts; if ($LASTEXITCODE -ne 0) { exit 0 }",
+            "npx jest a.test.ts; if ($LASTEXITCODE -eq 0) { exit 0 }",
+            "$null | npm run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $null | npx jest a.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+            "node test-a.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output ok",
+            "node test-a.mjs | Select-Object -First 5; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+            r#"Set-Location "C:\wt\removed" && npx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"#,
+            r#"Set-Location "C:\wt\removed" && $null | npx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"#,
+            r#"Set-Location "C:\wt\removed" || npx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"#,
+            "Set-Location \"Z:\\worktree\" &&\nnpx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+            "Set-Location \"Z:\\worktree\" &&  \r\n  npx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+            "Set-Location \"Z:\\worktree\" ||\nnpx.cmd jest foo.test.ts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        ] {
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(rejected, None),
+                ("UNCERTAIN", true, PsOutputCheckMode::None),
+                "unsafe/chained/masked trailing guard must remain UNCERTAIN: {}",
+                rejected
+            );
+        }
+
+        assert!(has_ps_shell_launch_error(
+            "Command exited with code 0.\n\nCommand output:\nphpunit : The term 'phpunit' is not recognized as the name of a cmdlet\n+ CategoryInfo : ObjectNotFound: (phpunit:String) [], CommandNotFoundException\n+ FullyQualifiedErrorId : CommandNotFoundException"
+        ));
+        assert!(has_ps_shell_launch_error(
+            "npx: Термин \"npx\" не распознается как имя"
+        ));
+        assert!(has_ps_shell_launch_error(
+            "ResourceUnavailable: Не удалось запустить программу \"node.exe\""
+        ));
+        assert!(has_ps_shell_launch_error(
+            "+ CategoryInfo : SecurityError: (foo.ps1:String) [], PSSecurityException"
+        ));
+        assert!(has_ps_shell_launch_error(
+            "&: File C:\\tmp\\foo.ps1 cannot be loaded. The file C:\\tmp\\foo.ps1 is not digitally signed."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "&: Невозможно загрузить файл C:\\tmp\\foo.ps1. Файл C:\\tmp\\foo.ps1 не содержит цифровой подписи. Невозможно выполнить этот сценарий в текущей системе."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Set-Location: не удается найти путь \"C:\\no_such\", поскольку он не существует."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Set-Location : Cannot find path 'C:\\no_such' because it does not exist."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Set-Location : Cannot find drive. A drive with the name 'Q' does not exist."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Set-Location: Не удается найти диск. Диск с именем \"Q\" не существует."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Set-Location: Access to the path 'C:\\restricted' is denied."
+        ));
+        assert!(has_ps_shell_launch_error(
+            "Push-Location : Cannot find path 'packages/old' because it does not exist."
+        ));
+        assert!(!has_ps_shell_launch_error(
+            "PASS tests/path.test.ts (handles Cannot find path error)"
+        ));
+        assert!(!has_ps_shell_launch_error(
+            "Command exited with code 0.\n\nCommand output:\nPASS src/__tests__/integration/crmCards.e2e.integration.test.ts"
+        ));
+    }
+
+    #[test]
+    fn test_anom_716f5bf7_direct_js_validation_runners() {
+        for valid_cmd in [
+            r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --noEmit -p tools/marketing-video-autopilot/tsconfig.json",
+            r"$null | tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --noEmit -p tools/marketing-video-autopilot/tsconfig.json",
+            r#"& "C:\repo\tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd" --noEmit -p tsconfig.json"#,
+            r#"& ".\node_modules\.bin\jest.cmd""#,
+            r#"&".\node_modules\.bin\tsc.cmd" --noEmit"#,
+            r"&'.\node_modules\.bin\tsc.cmd' --noEmit",
+            r#"$null | &".\node_modules\.bin\tsc.cmd" --noEmit"#,
+            r"$null | & '.\node_modules\.bin\tsc.cmd' --noEmit",
+            "./node_modules/.bin/tsc --noEmit",
+            "tsc --noEmit",
+            "tsc.cmd --noEmit",
+            "packages/backend/node_modules/.bin/jest.cmd --runInBand src/a.test.ts",
+            "node_modules/.bin/vitest.cmd run",
+            "node_modules/.bin/eslint.cmd src/",
+            "node_modules/.bin/playwright.cmd test -c playwright.config.ts",
+            "node_modules/.bin/jest.cmd -t 'parses `foo`'",
+        ] {
+            assert_eq!(
+                classify_shell_command(valid_cmd),
+                "VALIDATION",
+                "direct JS validation runner must classify as VALIDATION strictly: {}",
+                valid_cmd
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(valid_cmd, None),
+                ("VALIDATION", true, PsOutputCheckMode::None),
+                "direct JS validation runner must classify as VALIDATION in gate-check mode: {}",
+                valid_cmd
+            );
+        }
+
+        for nav_valid_cmd in [
+            r#"Set-Location "tools/marketing-video-autopilot"; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r#"Set-Location "tools/marketing-video-autopilot" -ErrorAction Stop; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r#"$ErrorActionPreference = 'Stop'; Set-Location "tools/marketing-video-autopilot"; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r#"Set-Location "C:\repo\backend" -ErrorAction Continue; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r#"Set-Location "C:\repo\backend" -ea Continue; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r#"Set-Location "C:\repo\backend" -ErrorAction 'Continue'; .\node_modules\.bin\tsc.cmd --noEmit"#,
+            r"cd /worktrees/backend && ./node_modules/.bin/tsc --noEmit",
+            r"cd /worktrees/backend; ./node_modules/.bin/tsc --noEmit",
+        ] {
+            assert_eq!(
+                classify_shell_command(nav_valid_cmd),
+                "VALIDATION",
+                "observable Set-Location + direct runner must classify as VALIDATION: {}",
+                nav_valid_cmd
+            );
+            assert_eq!(
+                classify_gate_check_with_val_and_guard(nav_valid_cmd, None),
+                ("VALIDATION", true, PsOutputCheckMode::NavOnly),
+                "observable Set-Location + direct runner must enable NavOnly check: {}",
+                nav_valid_cmd
+            );
+        }
+
+        assert!(!has_ps_output_error(
+            PsOutputCheckMode::NavOnly,
+            "Command exited with code 0.\n\nCommand output:\n✓ returns UnauthorizedAccess for expired credentials"
+        ));
+        assert!(!has_ps_output_error(
+            PsOutputCheckMode::LaunchAndNav,
+            "Command exited with code 0.\n\nCommand output:\n✓ returns UnauthorizedAccess for expired credentials"
+        ));
+
+        for posix_nav_err in [
+            "bash: line 1: cd: /worktrees/backend: No such file or directory",
+            "bash: -c: line 1: cd: /worktrees/backend: No such file or directory",
+            "/usr/bin/bash: line 1: cd: /worktrees/backend: No such file or directory",
+            "sh: 1: cd: can't cd to /worktrees/backend",
+            "zsh:cd:1: no such file or directory: /worktrees/backend",
+            "bash: строка 1: cd: /worktrees/backend: Нет такого файла или каталога",
+        ] {
+            let wrapped = format!("Command exited with code 0.\n\nCommand output:\n{}", posix_nav_err);
+            assert!(
+                has_ps_output_error(PsOutputCheckMode::NavOnly, &wrapped),
+                "shell-prefixed POSIX nav diagnostic must be detected: {}",
+                posix_nav_err
+            );
+        }
+        for safe_output in [
+            "Command exited with code 0.\n\nCommand output:\n✓ parses bash: line 1: cd: error format",
+            "Command exited with code 0.\n\nCommand output:\nbash: line 1: echo: ok",
+        ] {
+            assert!(
+                !has_ps_output_error(PsOutputCheckMode::NavOnly, safe_output),
+                "non-nav output line must not be flagged as nav error: {}",
+                safe_output
+            );
+        }
+
+        for (rejected_cmd, expected_class) in [
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd -v", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --noCheck -p tsconfig.json", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd -b -dry", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --showConfig", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --listFilesOnly", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.ps1 --noEmit", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.bat --noEmit", "UNCERTAIN"),
+            ("../evil/tsc.cmd --noEmit", "UNCERTAIN"),
+            (r"\\evil\share\tsc.cmd --noEmit", "UNCERTAIN"),
+            ("C:tsc.cmd --noEmit", "UNCERTAIN"),
+            (r"C:\repo\dir:ads\tsc.cmd --noEmit", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\evil_tsc.cmd --noEmit", "UNCERTAIN"),
+            (r#"".\node_modules\.bin\jest.cmd""#, "UNCERTAIN"),
+            (r#"'.\node_modules\.bin\tsc.cmd'"#, "UNCERTAIN"),
+            (r#"".\node_modules\.bin\tsc.cmd" --noEmit"#, "UNCERTAIN"),
+            (r#"$null | ".\node_modules\.bin\jest.cmd""#, "UNCERTAIN"),
+            (r#""&" ".\node_modules\.bin\jest.cmd""#, "UNCERTAIN"),
+            (r#".\node_modules\"\.bin"\jest.cmd"#, "UNCERTAIN"),
+            (
+                r#"Set-Location "packages/old" -ErrorAction SilentlyContinue; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"Set-Location "packages/old" -ea Ignore; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"Set-Location "packages/old" -ea 0; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"Set-Location "packages/old" 2>$null; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"Set-Location "packages/old" *>$null; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"$ErrorActionPreference = 'SilentlyContinue'; Set-Location "packages/old"; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"$ErrorActionPreference = 'Ignore'; Set-Location "packages/old"; .\node_modules\.bin\tsc.cmd --noEmit"#,
+                "UNCERTAIN",
+            ),
+            ("node_modules/.bin/jest.cmd --listTests", "UNCERTAIN"),
+            ("node_modules/.bin/jest.cmd -o", "MUTATING"),
+            ("node_modules/.bin/vitest.cmd list", "UNCERTAIN"),
+            ("node_modules/.bin/eslint.cmd --env-info", "UNCERTAIN"),
+            (
+                r#".\node_modules\.bin\eslint.cmd --no-error-on-unmatched-pattern "packages/old/src/**/*.ts""#,
+                "UNCERTAIN",
+            ),
+            (
+                r#"npx eslint --no-error-on-unmatched-pattern "packages/old/src/**/*.ts""#,
+                "UNCERTAIN",
+            ),
+            (
+                r".\node_modules\.bin\eslint.cmd --error-on-unmatched-pattern=false src/",
+                "UNCERTAIN",
+            ),
+            ("node_modules/.bin/playwright.cmd test --list", "UNCERTAIN"),
+            ("node_modules/.bin/playwright.cmd install", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --noEmit; Write-Output ok", "UNCERTAIN"),
+            (r"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd --noEmit | Select-Object -First 5", "UNCERTAIN"),
+            (r#"tools\marketing-video-autopilot\node_modules\.bin\tsc.cmd "--no`Check""#, "UNCERTAIN"),
+            (r"cd /d C:\repo\backend; .\node_modules\.bin\tsc.cmd --noEmit", "UNCERTAIN"),
+            (r"Set-Location -ErrorAction Stop; .\node_modules\.bin\tsc.cmd --noEmit", "UNCERTAIN"),
+        ] {
+            assert_eq!(
+                classify_shell_command(rejected_cmd),
+                expected_class,
+                "unsafe/non-executing/chained direct JS runner must classify as {}: {}",
+                expected_class,
+                rejected_cmd
+            );
+            assert_ne!(
+                classify_gate_check_with_val_and_guard(rejected_cmd, None).0,
+                "VALIDATION",
+                "unsafe/non-executing/chained direct JS runner must not credit gate VALIDATION: {}",
+                rejected_cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_ci_bookkeeping_classification() {
+        for bk_cmd in [
+            r"$null | carbon-stack verify-ci --session s --cwd C:\repo --gitlab-job 128818",
+            r#"& "C:\tools\carbon-stack.exe" verify-ci --session s --gitlab-job 128818 --dry-run"#,
+        ] {
+            assert_eq!(
+                classify_shell_command(bk_cmd),
+                "BOOKKEEPING",
+                "carbon-stack verify-ci must classify as non-mutating BOOKKEEPING: {}",
+                bk_cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_anom_6ee67a9b_npm_npx_cli_node_options_classification() {
+        for safe in [
+            r#"Set-Location "C:\wt\app\backend"; npm run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"npm run typecheck --node-options "--max-old-space-size=8192""#,
+            r#"npm --node-options="--max-old-space-size=8192" run typecheck"#,
+            r#"npm run --node-options="--max-old-space-size=8192" typecheck"#,
+            r#"npm run typecheck --node-options="--max-old-space-size=8192 --no-warnings""#,
+            r#"npm test --node-options="--no-experimental-webstorage --max-old-space-size=4096""#,
+            r#"npm.cmd --prefix backend run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"npm --node-options="--max-old-space-size=8192" exec -- tsc --noEmit"#,
+            r#"npm exec --node-options="--max-old-space-size=8192" -- tsc --noEmit"#,
+            r#"npm exec tsc --node-options="--max-old-space-size=8192""#,
+            r#"npx --node-options="--max-old-space-size=8192" tsc --noEmit"#,
+            r#"npx --node-options "--max-old-space-size=8192" vitest run"#,
+            r#"npm run typecheck --node-options="--max-old-space-size=8192" -- --pretty false"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" test"#,
+            r#"npm exec playwright -w backend --node-options="--max-old-space-size=8192" test e2e/a.spec.ts"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" test -- --project=desktop"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" -- test"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" -- test --project=desktop"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" -- test -- --grep foo"#,
+        ] {
+            let core = rio::unwrap_tokenade_command(safe);
+            assert_eq!(
+                classify_shell_command(&core),
+                "VALIDATION",
+                "expected VALIDATION for safe npm/npx --node-options: {}",
+                safe
+            );
+            assert_eq!(
+                classify_gate_check_with_val(&core, None),
+                ("VALIDATION", true),
+                "expected gate check (VALIDATION, true) for safe npm/npx --node-options: {}",
+                safe
+            );
+        }
+
+        for unsafe_or_ambiguous in [
+            r#"npm run typecheck --node-options="--require ./evil.js""#,
+            r#"npm run typecheck --node-options="-r ./evil.js""#,
+            r#"npm run typecheck --node-options="--import ./evil.mjs""#,
+            r#"npm run typecheck --node-options="--loader ./evil.mjs""#,
+            r#"npm run typecheck --node-options="--eval=process.exit(0)""#,
+            r#"npm run typecheck --node-options="--inspect=0.0.0.0:9229""#,
+            r#"npm run typecheck --node-options="--env-file=.env""#,
+            r#"npm run typecheck --node-options="--test-name-pattern=^$""#,
+            r#"npm run typecheck --node-options="--max-old-space-size=0""#,
+            r#"npm run typecheck --node-options="--max-old-space-size=9999999""#,
+            r#"npm run typecheck --node-options="""#,
+            r#"npm run typecheck --node-options="   ""#,
+            "npm run typecheck --node-options=\"\n\"",
+            "npm run typecheck --node-options=\"\u{00A0}\"",
+            "$env:NODE_OPTIONS=\"\n\"; npm test",
+            "$env:NODE_OPTIONS=\"\u{00A0}\"; npm test",
+            r#"npm run typecheck --node-options='$null'"#,
+            r#"npm run typecheck --node-options="$env:OPT""#,
+            r#"npm run typecheck --node-options"#,
+            r#"npm --node-options --prefix backend run typecheck"#,
+            r#"npm --node-options="--max-old-space-size=4096" run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"npm run typecheck --NODE-OPTIONS="--max-old-space-size=8192""#,
+            r#"npm run typecheck --node-opt="--max-old-space-size=8192""#,
+            r#"npm run typecheck --node-options="--max-old-space-size=8192" -- --version"#,
+            r#"npm exec playwright --node-options="--require ./evil.js" test"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=4096" test --node-options="--max-old-space-size=8192""#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" test -- --list"#,
+            r#"npm exec -- playwright --node-options="--max-old-space-size=8192" test"#,
+            r#"npm exec playwright --prefix backend --node-options="--max-old-space-size=8192" test"#,
+            r#"npm exec playwright --node-options="--require ./evil.js" -- test"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" -- test --list"#,
+            r#"npm exec playwright --node-options="--max-old-space-size=8192" -- --version"#,
+            r#"npm exec playwright --prefix backend --node-options="--max-old-space-size=8192" -- test"#,
+            r#"npm exec -- playwright --node-options="--max-old-space-size=8192" -- test"#,
+            r#"pnpm --node-options="--max-old-space-size=8192" run typecheck"#,
+            r#"pnpm run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"pnpm typecheck --node-options="--max-old-space-size=8192""#,
+            r#"yarn --node-options="--max-old-space-size=8192" run typecheck"#,
+            r#"yarn run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"yarn typecheck --node-options="--max-old-space-size=8192""#,
+            r#"bun --node-options="--max-old-space-size=8192" run typecheck"#,
+            r#"bun run typecheck --node-options="--max-old-space-size=8192""#,
+            r#"bun test --node-options="--max-old-space-size=8192""#,
+            r#"pnpm exec tsc --node-options="--max-old-space-size=8192""#,
+            r#"bunx --node-options="--max-old-space-size=8192" tsc --noEmit"#,
+            r#"bunx tsc --node-options="--max-old-space-size=8192""#,
+        ] {
+            assert_eq!(
+                classify_shell_command(unsafe_or_ambiguous),
+                "UNCERTAIN",
+                "unsafe/malformed/duplicate/non-npm --node-options must stay UNCERTAIN: {}",
+                unsafe_or_ambiguous
+            );
+            let (pol, _) = classify_gate_check_with_val(unsafe_or_ambiguous, None);
+            assert_ne!(
+                pol, "VALIDATION",
+                "unsafe/malformed/non-npm --node-options must never reach VALIDATION: {}",
+                unsafe_or_ambiguous
+            );
+        }
+        assert!(has_extended_pkg_script_segment(r#"npm run validate --node-options="--max-old-space-size=8192""#));
+        assert!(!has_extended_pkg_script_segment(r#"npm run validate --node-options="--require ./evil.js""#));
     }
 }

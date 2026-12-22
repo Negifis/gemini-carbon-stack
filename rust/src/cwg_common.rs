@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -41,18 +41,23 @@ pub const NEON_MEDIUM_MODEL: &str = "gemini-4-neon-medium";
 pub const NEON_HIGH_MODEL: &str = "gemini-4-neon-high";
 pub const NEON_XHIGH_MODEL: &str = "gemini-4-neon-xhigh";
 pub const ORCHESTRATOR_NEON_MODEL: &str = "gemini-pro-orchestrator-neon";
-pub const HYDROGEN_LOW_MODEL: &str = "gemini-4-hydrogen-low";
-pub const HYDROGEN_MEDIUM_MODEL: &str = "gemini-4-hydrogen-medium";
-pub const HYDROGEN_HIGH_MODEL: &str = "gemini-4-hydrogen-high";
-pub const HYDROGEN_XHIGH_MODEL: &str = "gemini-4-hydrogen-xhigh";
+pub const HELIUM_LOW_MODEL: &str = "gemini-helium-low";
+pub const HELIUM_MEDIUM_MODEL: &str = "gemini-helium-medium";
+pub const HELIUM_HIGH_MODEL: &str = "gemini-helium-high";
+pub const HELIUM_XHIGH_MODEL: &str = "gemini-helium-xhigh";
 pub const CODEX_SOL_MODEL: &str = "gpt-6.2-sol";
-pub const CODEX_ASTRA_MODEL: &str = "gpt-6.2-astra";
+pub const CODEX_ASTRA_MODEL: &str = "gpt-6.3-astra";
+const LEGACY_CODEX_ASTRA_MODEL: &str = "gpt-6.2-astra";
 
+fn matches_model_prefix(model_lower: &str, base: &str) -> bool {
+    model_lower == base
+        || (model_lower.starts_with(base) && model_lower.as_bytes().get(base.len()) == Some(&b'-'))
+}
+
+#[cfg(test)]
 pub fn is_codex_astra_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m == CODEX_ASTRA_MODEL
-        || (m.starts_with(CODEX_ASTRA_MODEL)
-            && m.as_bytes().get(CODEX_ASTRA_MODEL.len()) == Some(&b'-'))
+    matches_model_prefix(&m, CODEX_ASTRA_MODEL)
 }
 
 pub fn is_codex_xhigh_effort(effort: &str) -> bool {
@@ -63,8 +68,62 @@ pub fn is_codex_xhigh_effort(effort: &str) -> bool {
 }
 
 pub fn is_codex_xhigh_turn(model: &str, effort: &str) -> bool {
-    // INVARIANT: XHIGH Codex verification requires Astra 6.2 (`gpt-6.2-astra`) at XHIGH-tier reasoning; Sol stays on HIGH.
-    is_codex_astra_model(model) && is_codex_xhigh_effort(effort)
+    // INVARIANT: New XHIGH Codex launches default to Astra 6.3 (`gpt-6.3-astra`), while rollout and saved-thread verification recognizes prior Astra 6.2 (`gpt-6.2-astra`) XHIGH verdicts across rollout.
+    let m = model.trim().to_ascii_lowercase();
+    (matches_model_prefix(&m, CODEX_ASTRA_MODEL)
+        || matches_model_prefix(&m, LEGACY_CODEX_ASTRA_MODEL))
+        && is_codex_xhigh_effort(effort)
+}
+
+fn compact_model_key(model: &str) -> String {
+    let mut out = String::with_capacity(model.len());
+    for b in model.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push((b.to_ascii_lowercase()) as char);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReviewModelClass {
+    OpusHigh,
+    OtherGateReview,
+    UnsetOrInherit,
+    NonReview,
+}
+
+fn classify_review_model(model: &str) -> ReviewModelClass {
+    let t = model.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("inherit") {
+        return ReviewModelClass::UnsetOrInherit;
+    }
+    if t.eq_ignore_ascii_case(OPUS_HIGH_MODEL) {
+        return ReviewModelClass::OpusHigh;
+    }
+    if t.eq_ignore_ascii_case(CARBON_HIGH_MODEL) || t.eq_ignore_ascii_case(NEON_XHIGH_MODEL) {
+        return ReviewModelClass::OtherGateReview;
+    }
+    let c = compact_model_key(t);
+    if c.contains("opus") && c.contains("high") && !c.contains("xhigh") {
+        ReviewModelClass::OpusHigh
+    } else if (c.contains("carbon") && c.contains("high")) || c.contains("neonxhigh") {
+        ReviewModelClass::OtherGateReview
+    } else {
+        ReviewModelClass::NonReview
+    }
+}
+
+fn worker_meta_model(meta: Option<&Value>) -> std::borrow::Cow<'_, str> {
+    match meta.and_then(|m| {
+        m.get("model")
+            .or_else(|| m.get("applied_model"))
+            .or_else(|| m.get("desired_model"))
+    }) {
+        Some(Value::String(s)) => std::borrow::Cow::Borrowed(s.trim()),
+        Some(v) => std::borrow::Cow::Owned(val_to_str(Some(v)).trim().to_string()),
+        None => std::borrow::Cow::Borrowed(""),
+    }
 }
 
 pub const TS_EPS: f64 = 1e-6;
@@ -95,7 +154,7 @@ const SIMPLIFY_LANE_WORKERS: &[(&str, &str)] = &[
 pub const SIMPLIFY_MODEL_CHAIN: &[&str] = &[
     SONNET_HIGH_MODEL,
     NEON_XHIGH_MODEL,
-    HYDROGEN_XHIGH_MODEL,
+    HELIUM_XHIGH_MODEL,
 ];
 pub const SIMPLIFY_FIXED_LENS_MARKER_PREFIX: &str = "[FIXED_SIMPLIFY_LENS:";
 pub const SWARM_PUBLISH_NUDGE_TEXT: &str = "Call post_message with your result";
@@ -353,10 +412,9 @@ fn test_quota_legacy_fixed_prompt_keeps_existing_review_evidence() {
     assert!(regenerated.ends_with("Scope: src/main.rs"));
 }
 
-pub fn is_review_worker_name(name: &str) -> bool {
-    let low_name = name.trim().to_ascii_lowercase();
+fn is_review_worker_name_low(low_name: &str) -> bool {
     // INVARIANT: Simplify workers (`simplify-*`, `simp-*`) belong to the dedicated simplify lane and must not be classified as adversarial review workers.
-    if is_simplify_worker_name(&low_name) {
+    if is_simplify_worker_name(low_name) {
         return false;
     }
     low_name.contains("review")
@@ -365,54 +423,804 @@ pub fn is_review_worker_name(name: &str) -> bool {
         || low_name.contains("verifier")
 }
 
-pub fn is_review_worker_hint(name: &str, brief: &str) -> bool {
-    if is_review_worker_name(name) {
+pub fn is_review_worker_name(name: &str) -> bool {
+    is_review_worker_name_low(&name.trim().to_ascii_lowercase())
+}
+
+#[derive(Clone, Copy)]
+enum VerdictMarker {
+    Verdict,
+    ClosureValidation,
+}
+
+impl VerdictMarker {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Verdict => "verdict",
+            Self::ClosureValidation => "closure_validation",
+        }
+    }
+
+    // INVARIANT: Empty `val_word` still triggers (for bare `VERDICT:` templates), while non-empty values must match genuine CWG verdicts (excluding Visual QA `NEEDS_WORK` etc.).
+    fn allows_value(self, val_word: &str) -> bool {
+        val_word.is_empty()
+            || match self {
+                Self::Verdict => {
+                    val_word.eq_ignore_ascii_case("approved")
+                        || val_word.eq_ignore_ascii_case("revise")
+                        || val_word.eq_ignore_ascii_case("escalate")
+                }
+                Self::ClosureValidation => {
+                    val_word.eq_ignore_ascii_case("ready")
+                        || val_word.eq_ignore_ascii_case("blocked")
+                }
+            }
+    }
+}
+
+const BRIEF_NEGATIONS: &[&str] = &[
+    "never",
+    "do not",
+    "don't",
+    "not post",
+    "not emit",
+    "not output",
+    "no ",
+    "запрещ",
+    "не пиш",
+    "не публик",
+    "не отправ",
+];
+
+const REPORTED_VERDICT_RU_PREFIXES: &[&str] = &[
+    "вернул",
+    "выдал",
+    "получил",
+    "сообщил",
+    "прислал",
+    "завершил",
+    "закончил",
+];
+
+fn is_inline_wrapper_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '*' | '_' | '«' | '»' | '“' | '”')
+}
+
+fn extract_verdict_value_with_end(after_in_clause: &str) -> (&str, usize) {
+    let trimmed = after_in_clause.trim_start_matches(is_inline_wrapper_char);
+    let lead = after_in_clause.len() - trimmed.len();
+    let val_len = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(trimmed.len());
+    (&trimmed[..val_len], lead + val_len)
+}
+
+// INVARIANT: Split sentences on newline/semicolon or non-dotted `.` so paths like `src/gate.rs` stay inside their clause.
+fn rfind_sentence_break(s: &str) -> usize {
+    for (idx, c) in s.char_indices().rev() {
+        match c {
+            '\n' | ';' => return idx + c.len_utf8(),
+            '.' if !s[idx + 1..].chars().next().is_some_and(char::is_alphanumeric) => {
+                return idx + 1;
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+fn find_sentence_end(s: &str) -> usize {
+    for (idx, c) in s.char_indices() {
+        match c {
+            '\n' | ';' => return idx + c.len_utf8(),
+            '.' if !s[idx + 1..].chars().next().is_some_and(char::is_alphanumeric) => {
+                return idx + 1;
+            }
+            _ => {}
+        }
+    }
+    s.len()
+}
+
+fn find_unclosed_paren(prefix: &str) -> Option<(&str, &str, char)> {
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    for (idx, c) in prefix.char_indices().rev() {
+        match c {
+            ')' => depth_paren += 1,
+            '(' => {
+                if depth_paren == 0 {
+                    return Some((&prefix[..idx], &prefix[idx + 1..], '('));
+                }
+                depth_paren -= 1;
+            }
+            ']' => depth_bracket += 1,
+            '[' => {
+                if depth_bracket == 0 {
+                    return Some((&prefix[..idx], &prefix[idx + 1..], '['));
+                }
+                depth_bracket -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_matching_close_paren(after_val: &str, open_ch: char) -> (&str, &str) {
+    let close_ch = if open_ch == '[' { ']' } else { ')' };
+    let mut depth = 1usize;
+    for (idx, c) in after_val.char_indices() {
+        if c == '\n' {
+            return (&after_val[..idx], &after_val[idx..]);
+        }
+        if c == open_ch {
+            depth += 1;
+        } else if c == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return (&after_val[..idx], &after_val[idx + 1..]);
+            }
+        }
+    }
+    (after_val, "")
+}
+
+fn normalized_non_mention_words(segment: &str) -> impl DoubleEndedIterator<Item = &str> + '_ {
+    segment.split_whitespace().filter_map(|raw| {
+        if raw
+            .trim_start_matches(|c: char| is_inline_wrapper_char(c) || c == '(' || c == '[')
+            .starts_with('@')
+        {
+            return None;
+        }
+        let cleaned = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
+}
+
+fn ends_with_reported_verdict_cue(prefix: &str) -> bool {
+    let clean = prefix.trim_end_matches(|c: char| {
+        is_inline_wrapper_char(c) || matches!(c, '(' | '[' | ':' | '-' | '–' | '—')
+    });
+    let mut words_rev = normalized_non_mention_words(clean).rev();
+    let Some(last) = words_rev.next() else {
+        return false;
+    };
+    if matches!(
+        last,
+        "returned"
+            | "emitted"
+            | "produced"
+            | "issued"
+            | "received"
+            | "reported"
+            | "gave"
+            | "got"
+            | "yielded"
+            | "after"
+            | "from"
+            | "by"
+            | "после"
+            | "из-за"
+            | "дал"
+            | "дала"
+            | "дало"
+            | "дали"
+    ) || REPORTED_VERDICT_RU_PREFIXES
+        .iter()
+        .any(|p| last.starts_with(p))
+    {
         return true;
     }
-    const NEGATIONS: &[&str] = &[
-        "never",
-        "do not",
-        "don't",
-        "not post",
-        "not emit",
-        "not output",
-        "no ",
-        "запрещ",
-        "не пиш",
-        "не публик",
-        "не отправ",
-    ];
-    fn find_standalone_marker(clause: &str, needle: &str) -> Option<usize> {
-        let mut offset = 0usize;
-        while let Some(rel) = clause[offset..].find(needle) {
-            let pos = offset + rel;
-            let prev = clause[..pos].chars().next_back();
-            if !prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                return Some(pos);
-            }
-            offset = pos + needle.len();
-        }
-        None
+    let prev = words_rev.next();
+    matches!(
+        (prev, last),
+        (Some("ended"), "in" | "with")
+            | (Some("resulted"), "in")
+            | (Some("failed" | "finished" | "closed" | "exited"), "with")
+    )
+}
+
+fn ends_with_output_directive(segment: &str) -> bool {
+    let clean = segment.trim_end_matches(|c: char| {
+        is_inline_wrapper_char(c) || matches!(c, '(' | '[' | ':' | '-' | '–' | '—')
+    });
+    let mut words_rev = normalized_non_mention_words(clean).rev();
+    let Some(last) = words_rev.next() else {
+        return false;
+    };
+    if matches!(
+        last,
+        "return"
+            | "reply"
+            | "emit"
+            | "output"
+            | "post"
+            | "report"
+            | "write"
+            | "print"
+            | "send"
+            | "set"
+            | "mark"
+            | "верни"
+            | "верните"
+            | "вернуть"
+            | "ответь"
+            | "ответьте"
+            | "ответить"
+            | "выведи"
+            | "выведите"
+            | "вывести"
+            | "напиши"
+            | "напишите"
+            | "написать"
+            | "опубликуй"
+            | "опубликуйте"
+            | "укажи"
+            | "укажите"
+            | "поставь"
+            | "поставьте"
+            | "выдай"
+            | "выдайте"
+    ) {
+        return true;
     }
-    let low_brief = brief.to_lowercase();
-    for clause in low_brief.split(['\n', '.', ';', ',']) {
-        let pos = match (
-            find_standalone_marker(clause, "verdict:"),
-            find_standalone_marker(clause, "closure_validation:"),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let Some(p) = pos {
-            let prefix = &clause[..p];
-            if !NEGATIONS.iter().any(|neg| prefix.contains(neg)) {
+    let prev = words_rev.next();
+    matches!(
+        (prev, last),
+        (
+            Some("end" | "finish" | "reply" | "respond" | "prefix" | "close"),
+            "with"
+        ) | (Some("заверши" | "закончи" | "ответь"), "строкой")
+    )
+}
+
+fn is_external_past_source_word(w: &str) -> bool {
+    matches!(
+        w,
+        "codex" | "reviewer" | "opus" | "sonnet" | "claude" | "ревьюер" | "ревьюера"
+    ) || w.starts_with("cwg-")
+        || w.ends_with("-reviewer")
+}
+
+fn is_source_attribution_word(w: &str) -> bool {
+    if is_external_past_source_word(w)
+        || matches!(w, "round" | "pass" | "closure" | "раунд" | "проход")
+    {
+        return true;
+    }
+    let bytes = w.as_bytes();
+    (2..=3).contains(&bytes.len())
+        && matches!(bytes[0], b'r' | b'p')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn has_external_past_source(segment: &str) -> bool {
+    normalized_non_mention_words(segment).any(is_external_past_source_word)
+}
+
+fn has_source_attribution(segment: &str, tail_only: bool) -> bool {
+    if tail_only {
+        let tail = segment
+            .rsplit_once(',')
+            .map_or(segment, |(_, after)| after);
+        normalized_non_mention_words(tail)
+            .rev()
+            .take(4)
+            .any(is_source_attribution_word)
+    } else {
+        normalized_non_mention_words(segment).any(is_source_attribution_word)
+    }
+}
+
+fn is_literal_quote_wrapped(before: &str, after_val: &str) -> bool {
+    let open = before.trim_end().chars().next_back();
+    let close = after_val.trim_start().chars().next();
+    matches!(
+        (open, close),
+        (Some('«'), Some('»')) | (Some('“'), Some('”')) | (Some('"'), Some('"'))
+    )
+}
+
+fn has_verdict_condition_or_choice(
+    inner_before: &str,
+    inner_after_low: &str,
+    val_word: &str,
+) -> bool {
+    fn seg_has_condition(seg: &str) -> bool {
+        let mut prev: Option<&str> = None;
+        for w in normalized_non_mention_words(seg) {
+            if matches!(w, "if" | "unless" | "when" | "whenever" | "если" | "когда")
+                || matches!(
+                    (prev, w),
+                    (Some("in"), "case")
+                        | (Some("в"), "случае")
+                        | (
+                            Some("при"),
+                            "наличии"
+                                | "обнаружении"
+                                | "ошибке"
+                                | "ошибках"
+                                | "сбое"
+                                | "блокере"
+                                | "блокерах"
+                                | "регрессии"
+                        )
+                )
+            {
+                return true;
+            }
+            prev = Some(w);
+        }
+        false
+    }
+    seg_has_condition(inner_before)
+        || seg_has_condition(inner_after_low)
+        || normalized_non_mention_words(inner_after_low).any(|w| {
+            matches!(
+                w,
+                "approved" | "revise" | "escalate" | "ready" | "blocked"
+            ) && !w.eq_ignore_ascii_case(val_word)
+        })
+}
+
+fn scan_segment_role(seg: &str) -> (bool, bool) {
+    let mut has_review = false;
+    let mut has_remediation = false;
+    let mut seen_reporting_verb = false;
+    for sub in seg.split(',') {
+        let words: Vec<&str> = normalized_non_mention_words(sub).collect();
+        let mut seen_review_in_sub = false;
+        let mut negated = false;
+        let mut in_reporting_subordinate = false;
+        // `0`: normal, `1`: right after infinitive `to` or skipped `or`, `2`: right after skipped inf verb
+        let mut to_inf_state = 0u8;
+        for (idx, &w) in words.iter().enumerate() {
+            if matches!(
+                w,
+                "not" | "don't" | "dont" | "never" | "without" | "не" | "без" | "запрещено"
+            ) {
+                negated = true;
+                to_inf_state = 0;
+                continue;
+            }
+            if matches!(w, "but" | "instead" | "however" | "но" | "однако") {
+                negated = false;
+                in_reporting_subordinate = false;
+                to_inf_state = 0;
+                continue;
+            }
+            if negated {
+                continue;
+            }
+            let prev = idx.checked_sub(1).and_then(|i| words.get(i).copied());
+            let next = words.get(idx + 1).copied();
+            if matches!(
+                w,
+                "then" | "afterwards" | "finally" | "затем" | "потом" | "далее"
+            ) || (w == "next" && (idx == 0 || matches!(prev, Some("and"))))
+            {
+                in_reporting_subordinate = false;
+                seen_reporting_verb = false;
+                seen_review_in_sub = false;
+                to_inf_state = 0;
+                continue;
+            }
+            if matches!(
+                w,
+                "list"
+                    | "describe"
+                    | "explain"
+                    | "report"
+                    | "note"
+                    | "state"
+                    | "specify"
+                    | "mention"
+                    | "identify"
+                    | "suggest"
+                    | "recommend"
+                    | "propose"
+                    | "outline"
+                    | "summarize"
+                    | "point"
+                    | "show"
+                    | "перечисли"
+                    | "перечислите"
+                    | "опиши"
+                    | "опишите"
+                    | "объясни"
+                    | "объясните"
+                    | "укажи"
+                    | "укажите"
+                    | "отметь"
+                    | "отметьте"
+                    | "назови"
+                    | "назовите"
+                    | "предложи"
+                    | "предложите"
+                    | "покажи"
+                    | "покажите"
+                    | "сообщи"
+                    | "сообщите"
+            ) {
+                seen_reporting_verb = true;
+                to_inf_state = 0;
+                continue;
+            }
+            if seen_reporting_verb
+                && matches!(
+                    w,
+                    "which"
+                        | "what"
+                        | "how"
+                        | "where"
+                        | "whether"
+                        | "that"
+                        | "какие"
+                        | "какой"
+                        | "какую"
+                        | "каких"
+                        | "что"
+                        | "как"
+                        | "где"
+                        | "чтобы"
+                )
+            {
+                in_reporting_subordinate = true;
+                to_inf_state = 0;
+                continue;
+            }
+            if w == "to" {
+                to_inf_state = u8::from(!matches!(
+                    prev,
+                    Some("need" | "needs" | "have" | "has" | "remember" | "proceed")
+                ));
+                continue;
+            }
+            if matches!(w, "or" | "and") && to_inf_state == 2 {
+                to_inf_state = 1;
+                continue;
+            }
+            if w == "and" && in_reporting_subordinate {
+                in_reporting_subordinate = false;
+                to_inf_state = 0;
+                continue;
+            }
+
+            let is_en_rem_direct = matches!(
+                w,
+                "remediate"
+                    | "remediating"
+                    | "resolve"
+                    | "resolving"
+                    | "address"
+                    | "addressing"
+                    | "repair"
+                    | "implement"
+                    | "refactor"
+                    | "rewrite"
+                    | "edit"
+                    | "editing"
+                    | "modify"
+                    | "modifying"
+            );
+            let is_en_rem_ambig = matches!(w, "fix" | "patch" | "update");
+            let is_ru_rem = matches!(
+                w,
+                "исправь"
+                    | "исправьте"
+                    | "исправить"
+                    | "исправляй"
+                    | "исправляйте"
+                    | "устрани"
+                    | "устраните"
+                    | "устранить"
+                    | "почини"
+                    | "почините"
+                    | "починить"
+                    | "доработай"
+                    | "доработайте"
+                    | "доработать"
+                    | "поправь"
+                    | "поправьте"
+                    | "поправить"
+                    | "перепиши"
+                    | "перепишите"
+                    | "переписать"
+                    | "обнови"
+                    | "обновите"
+                    | "обновить"
+                    | "измени"
+                    | "измените"
+                    | "изменить"
+                    | "отредактируй"
+                    | "отредактируйте"
+                    | "отредактировать"
+            );
+            let is_ru_inf = w.ends_with("ить") || w.ends_with("ать") || w.ends_with("ять");
+
+            let mut updated_inf_state = 0u8;
+            if to_inf_state == 1 && (is_en_rem_direct || is_en_rem_ambig) {
+                updated_inf_state = 2;
+            } else if !in_reporting_subordinate {
+                if is_en_rem_direct {
+                    if !(seen_reporting_verb
+                        && matches!(
+                            w,
+                            "editing" | "modifying" | "remediating" | "resolving" | "addressing"
+                        ))
+                    {
+                        has_remediation = true;
+                    }
+                } else if is_en_rem_ambig {
+                    let non_verb_prev = prev.is_some_and(|p| {
+                        matches!(
+                            p,
+                            "the"
+                                | "this"
+                                | "that"
+                                | "a"
+                                | "an"
+                                | "my"
+                                | "our"
+                                | "your"
+                                | "latest"
+                                | "new"
+                                | "next"
+                                | "current"
+                                | "applied"
+                                | "submitted"
+                                | "to"
+                                | "after"
+                                | "for"
+                                | "of"
+                        )
+                    });
+                    if !non_verb_prev
+                        && (!seen_review_in_sub || matches!(prev, Some("and" | "then")))
+                    {
+                        has_remediation = true;
+                    }
+                } else if is_ru_rem {
+                    let ru_inf_clause = is_ru_inf && matches!(prev, Some("как" | "что" | "чтобы"));
+                    if !ru_inf_clause {
+                        has_remediation = true;
+                    }
+                }
+            } else if is_ru_rem && !is_ru_inf {
+                // INVARIANT: Russian 2nd-person imperatives cannot sit inside reporting subordinates, unlike infinitives (`нужно отредактировать`).
+                has_remediation = true;
+            }
+            to_inf_state = updated_inf_state;
+
+            if matches!(
+                w,
+                "re-review"
+                    | "rereview"
+                    | "re-audit"
+                    | "reaudit"
+                    | "verify"
+                    | "re-verify"
+                    | "reverify"
+                    | "check"
+                    | "recheck"
+                    | "re-check"
+                    | "inspect"
+                    | "validate"
+                    | "re-validate"
+                    | "revalidate"
+                    | "проверить"
+            ) || w.starts_with("перепровер")
+                || w.starts_with("проверь")
+                || w.starts_with("проаудир")
+                || w.starts_with("проинспект")
+                || w.starts_with("провалидир")
+            {
+                has_review = true;
+                seen_review_in_sub = true;
+            } else if matches!(w, "review" | "audit") {
+                let blocked_prev = prev.is_some_and(|p| {
+                    matches!(
+                        p,
+                        "per"
+                            | "from"
+                            | "after"
+                            | "by"
+                            | "codex"
+                            | "round"
+                            | "code"
+                            | "prior"
+                            | "previous"
+                            | "last"
+                            | "findings"
+                            | "comments"
+                            | "the"
+                            | "this"
+                            | "that"
+                    ) || p.chars().all(|c| c.is_ascii_digit())
+                });
+                let blocked_next = next.is_some_and(|n| {
+                    matches!(
+                        n,
+                        "findings" | "comments" | "blockers" | "issues" | "notes" | "round" | "pass"
+                    )
+                });
+                if !blocked_prev && !blocked_next {
+                    has_review = true;
+                    seen_review_in_sub = true;
+                }
+            } else if matches!(w, "ревью" | "аудит")
+                && (idx == 0
+                    || prev.is_some_and(|p| {
+                        matches!(
+                            p,
+                            "сделай"
+                                | "проведи"
+                                | "повтори"
+                                | "выполни"
+                                | "повторное"
+                                | "повторный"
+                        )
+                    }))
+            {
+                has_review = true;
+                seen_review_in_sub = true;
+            }
+        }
+    }
+    (has_review, has_remediation)
+}
+
+fn scan_sentences_role(text: &str) -> (bool, bool) {
+    let mut any_review = false;
+    let mut any_remediation = false;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = find_sentence_end(rest);
+        let sent = rest[..end].to_lowercase();
+        let (rev, rem) = scan_segment_role(&sent);
+        any_review |= rev;
+        any_remediation |= rem;
+        rest = &rest[end..];
+    }
+    (any_review, any_remediation)
+}
+
+fn is_reported_verdict_occurrence(
+    brief_before_sentence: &str,
+    sentence_prefix: &str,
+    after_val: &str,
+    val_word: &str,
+) -> bool {
+    if ends_with_reported_verdict_cue(sentence_prefix) {
+        return true;
+    }
+    let is_neg = val_word.eq_ignore_ascii_case("revise")
+        || val_word.eq_ignore_ascii_case("escalate")
+        || val_word.eq_ignore_ascii_case("blocked");
+    if !is_neg {
+        return false;
+    }
+    if let Some((before_paren, inner_before, open_ch)) = find_unclosed_paren(sentence_prefix) {
+        if ends_with_output_directive(inner_before) {
+            return false;
+        }
+        let (inner_after_raw, tail_after_paren) = split_matching_close_paren(after_val, open_ch);
+        let sent_end = find_sentence_end(tail_after_paren);
+        let after_paren_low = tail_after_paren[..sent_end].to_lowercase();
+        let (rev_before, rem_before) = scan_segment_role(before_paren);
+        let (rev_after, rem_after) = scan_segment_role(&after_paren_low);
+        let (rev_prev, rem_prev) = scan_sentences_role(brief_before_sentence);
+        let (rev_next, rem_next) = scan_sentences_role(&tail_after_paren[sent_end..]);
+        if rem_before || rem_after || rem_prev || rem_next {
+            return true;
+        }
+        let has_review = rev_before || rev_after || rev_prev || rev_next;
+        let has_cond_or_choice = has_verdict_condition_or_choice(
+            inner_before,
+            &inner_after_raw.to_lowercase(),
+            val_word,
+        );
+        let has_src = has_source_attribution(inner_before, false);
+        let quoted = is_literal_quote_wrapped(inner_before, after_val);
+        if has_review
+            && has_cond_or_choice
+            && !has_external_past_source(inner_before)
+            && !(has_src && quoted)
+        {
+            return false;
+        }
+        if has_src {
+            return true;
+        }
+        return !has_review;
+    }
+    let trimmed = sentence_prefix.trim_end_matches(is_inline_wrapper_char);
+    if trimmed.ends_with([':', '-', '–', '—']) {
+        let before_sep = trimmed.trim_end_matches([':', '-', '–', '—']);
+        if !ends_with_output_directive(before_sep) && has_source_attribution(before_sep, true) {
+            let sent_end = find_sentence_end(after_val);
+            let after_sent_low = after_val[..sent_end].to_lowercase();
+            let (rev_curr, rem_curr) = scan_segment_role(before_sep);
+            let (rev_after, rem_after) = scan_segment_role(&after_sent_low);
+            let (rev_prev, rem_prev) = scan_sentences_role(brief_before_sentence);
+            let (rev_next, rem_next) = scan_sentences_role(&after_val[sent_end..]);
+            let has_remediation = rem_curr || rem_after || rem_prev || rem_next;
+            let has_review = rev_curr || rev_after || rev_prev || rev_next;
+            let has_cond_or_choice = has_verdict_condition_or_choice("", &after_sent_low, val_word);
+            let quoted = is_literal_quote_wrapped(sentence_prefix, after_val);
+            let is_current_round_directive = has_review
+                && !has_remediation
+                && has_cond_or_choice
+                && !has_external_past_source(before_sep)
+                && !quoted;
+            if !is_current_round_directive {
                 return true;
             }
         }
     }
     false
+}
+
+fn is_review_brief_hint(brief: &str) -> bool {
+    let bytes = brief.as_bytes();
+    for (colon_pos, _) in brief.match_indices(':') {
+        let marker = if colon_pos >= 18
+            && bytes[colon_pos - 18..colon_pos].eq_ignore_ascii_case(b"closure_validation")
+        {
+            VerdictMarker::ClosureValidation
+        } else if colon_pos >= 7
+            && bytes[colon_pos - 7..colon_pos].eq_ignore_ascii_case(b"verdict")
+        {
+            VerdictMarker::Verdict
+        } else {
+            continue;
+        };
+        let start = colon_pos - marker.keyword().len();
+        if brief[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let after_full = &brief[colon_pos + 1..];
+        let clause_end = after_full
+            .find(['\n', '.', ';', ','])
+            .map_or(brief.len(), |rel| colon_pos + 1 + rel);
+        let (val_word, val_end) = extract_verdict_value_with_end(&brief[colon_pos + 1..clause_end]);
+        if !marker.allows_value(val_word) {
+            continue;
+        }
+        let sentence_start = rfind_sentence_break(&brief[..start]);
+        let clause_start = brief[sentence_start..start]
+            .rfind(',')
+            .map_or(sentence_start, |rel| sentence_start + rel + 1);
+        let clause_prefix = brief[clause_start..start].to_lowercase();
+        let has_negation = BRIEF_NEGATIONS.iter().any(|neg| clause_prefix.contains(neg));
+        if has_negation {
+            continue;
+        }
+        let sentence_prefix = if clause_start == sentence_start {
+            clause_prefix
+        } else {
+            brief[sentence_start..start].to_lowercase()
+        };
+        if !is_reported_verdict_occurrence(
+            &brief[..sentence_start],
+            &sentence_prefix,
+            &after_full[val_end..],
+            val_word,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_review_worker_hint(name: &str, brief: &str) -> bool {
+    is_review_worker_name(name) || is_review_brief_hint(brief)
 }
 
 pub fn review_escalation_chain(risk: &str) -> String {
@@ -548,7 +1356,7 @@ fn receipt_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\[gate\]\s+(?P<kind>verified|operational|no-change|pr-ready|draft-blocked|anomaly-reported)\s*:\s*(?P<body>\S.*)$",
+            r"(?i)^\[gate\]\s+(?P<kind>verified|operational|no-change|pr-ready|draft-blocked|anomaly-reported)\s*:\s*(?P<body>.*)$",
         )
         .expect("receipt_line_re")
     })
@@ -598,6 +1406,16 @@ fn closure_line_re() -> &'static Regex {
     })
 }
 
+fn ext_blocker_verdict_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?im)^[ \t]*(?:\*{0,2}|_{0,2})EXTERNAL_BLOCKER_VERDICT(?:\*{0,2}|_{0,2})[ \t]*:[ \t]*(?:\*{0,2}|_{0,2})(CONFIRMED|REJECTED)(?:\*{0,2}|_{0,2})\b[ \t]*$",
+        )
+        .expect("ext_blocker_verdict_line_re")
+    })
+}
+
 pub fn codex_cli_wrapper_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -638,6 +1456,25 @@ fn flash_model_re() -> &'static Regex {
 
 fn decision_from_json_dict(obj: &Map<String, Value>) -> (Option<String>, Option<String>) {
     // INVARIANT: Inspect ONLY top-level decision keys (`closure_validation`/`verdict`), never nested finding text.
+    for key in ["external_blocker_verdict", "EXTERNAL_BLOCKER_VERDICT"] {
+        if let Some(Value::String(raw_ext)) = obj.get(key) {
+            let s = raw_ext.trim();
+            if !s.is_empty() {
+                if let Some(caps) = ext_blocker_verdict_line_re().captures(s) {
+                    return (
+                        Some("external-blocker".to_string()),
+                        Some(caps[1].to_uppercase()),
+                    );
+                }
+                let up = s
+                    .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | ' ' | '\t' | '\r' | '\n'))
+                    .to_uppercase();
+                if up == "CONFIRMED" || up == "REJECTED" {
+                    return (Some("external-blocker".to_string()), Some(up));
+                }
+            }
+        }
+    }
     for key in ["closure_validation", "CLOSURE_VALIDATION"] {
         if let Some(Value::String(raw_cls)) = obj.get(key) {
             let s = raw_cls.trim();
@@ -808,6 +1645,12 @@ fn extract_terminal_json_only(body: &str) -> (Option<Map<String, Value>>, bool) 
     (None, false)
 }
 
+fn masked_review_prose(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let (masked, has_prose) = mask_fenced_and_json_lines(&lines);
+    has_prose.then(|| masked.join("\n"))
+}
+
 pub fn extract_review_decision(text: &str) -> (Option<String>, Option<String>) {
     let body = strip_review_wrappers(text);
     if body.is_empty() {
@@ -823,25 +1666,158 @@ pub fn extract_review_decision(text: &str) -> (Option<String>, Option<String>) {
     if suppress_prose {
         return (None, None);
     }
-    let lines: Vec<&str> = body.lines().collect();
-    let (masked, has_prose) = mask_fenced_and_json_lines(&lines);
-    if !has_prose {
+    let Some(prose_fallback) = masked_review_prose(body) else {
         return (None, None);
+    };
+    let last_cls = closure_line_re().captures_iter(&prose_fallback).last();
+    let last_ord = verdict_line_re().captures_iter(&prose_fallback).last();
+    let last_ext = ext_blocker_verdict_line_re().captures_iter(&prose_fallback).last();
+    if let Some(ref ext_cap) = last_ext {
+        let ext_pos = ext_cap.get(0).map_or(0, |m| m.start());
+        let cls_pos = last_cls.as_ref().and_then(|c| c.get(0)).map_or(0, |m| m.start());
+        let ord_pos = last_ord.as_ref().and_then(|c| c.get(0)).map_or(0, |m| m.start());
+        if (last_cls.is_none() || ext_pos > cls_pos) && (last_ord.is_none() || ext_pos > ord_pos) {
+            return (
+                Some("external-blocker".to_string()),
+                Some(ext_cap[1].to_uppercase()),
+            );
+        }
     }
-    let prose_fallback = masked.join("\n");
-    if let Some(last_cls) = closure_line_re().captures_iter(&prose_fallback).last() {
+    if let Some(last_cls) = last_cls {
         return (
             Some("closure".to_string()),
             Some(last_cls[1].to_uppercase()),
         );
     }
-    if let Some(last_ord) = verdict_line_re().captures_iter(&prose_fallback).last() {
+    if let Some(last_ord) = last_ord {
         return (
             Some("ordinary".to_string()),
             Some(last_ord[1].to_uppercase()),
         );
     }
     (None, None)
+}
+
+fn external_blocker_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?im)^[ \t]*(?:\*\*|__)?EXTERNAL_BLOCKER(?:\*\*|__)?[ \t]*:[ \t]*(.+)$")
+            .expect("external_blocker_line_re")
+    })
+}
+
+fn is_valid_external_blocker_reason(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '"' | '\''))
+        .trim();
+    if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "none" | "n/a" | "na" | "false" | "no" | "null" | "nil" | "-" | "нет"
+    )
+}
+
+fn external_blocker_check_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?im)^[ \t]*(?:\*\*|__)?EXTERNAL_BLOCKER_CHECK(?:S)?(?:\*\*|__)?[ \t]*:[ \t]*(.+)$",
+        )
+        .expect("external_blocker_check_line_re")
+    })
+}
+
+fn check_id_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bchk-[0-9a-f]{12}\b").expect("check_id_token_re"))
+}
+
+fn push_unique_check_ids(raw: &str, out: &mut Vec<String>) {
+    for m in check_id_token_re().find_iter(raw) {
+        let id = m.as_str().to_ascii_lowercase();
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+}
+
+fn external_blocker_from_json_obj(obj: &Map<String, Value>) -> bool {
+    match obj.get("external_blocker") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => is_valid_external_blocker_reason(s),
+        _ => false,
+    }
+}
+
+fn external_blocker_checks_from_json_obj(obj: &Map<String, Value>) -> Vec<String> {
+    let mut ids = Vec::new();
+    for key in ["external_blocker_checks", "external_blocker_check"] {
+        match obj.get(key) {
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_unique_check_ids(s, &mut ids);
+                    }
+                }
+            }
+            Some(Value::String(s)) => push_unique_check_ids(s, &mut ids),
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn external_blocker_checks_from_prose(prose: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for cap in external_blocker_check_line_re().captures_iter(prose) {
+        push_unique_check_ids(cap[1].trim(), &mut ids);
+    }
+    ids
+}
+
+pub fn extract_external_blocker_meta(text: &str) -> (bool, Vec<String>) {
+    let body = strip_review_wrappers(text);
+    if body.is_empty() {
+        return (false, Vec::new());
+    }
+    let (json_obj, suppress_prose) = extract_terminal_json_only(body);
+    if let Some(obj) = json_obj {
+        return (
+            external_blocker_from_json_obj(&obj),
+            external_blocker_checks_from_json_obj(&obj),
+        );
+    }
+    if suppress_prose {
+        return (false, Vec::new());
+    }
+    let Some(prose) = masked_review_prose(body) else {
+        return (false, Vec::new());
+    };
+    let has_blk = external_blocker_line_re()
+        .captures_iter(&prose)
+        .last()
+        .is_some_and(|cap| is_valid_external_blocker_reason(&cap[1]));
+    let ids = external_blocker_checks_from_prose(&prose);
+    (has_blk, ids)
+}
+
+pub fn is_external_blocker_verdict(kind: &str, verdict: &str, has_blocker_marker: bool) -> bool {
+    (kind == "external-blocker" && verdict == "CONFIRMED")
+        || (matches!(verdict, "REVISE" | "ESCALATE" | "BLOCKED") && has_blocker_marker)
+}
+
+#[cfg(test)]
+pub fn has_confirmed_external_blocker(text: &str) -> bool {
+    extract_external_blocker_meta(text).0
+}
+
+#[cfg(test)]
+pub fn extract_external_blocker_checks(text: &str) -> Vec<String> {
+    extract_external_blocker_meta(text).1
 }
 
 // INVARIANT: Detect a fail-closed review revoker (`REVISE` / `ESCALATE` / `BLOCKED`) split across
@@ -940,19 +1916,8 @@ pub fn marker_has_prepare_cycle(marker: Option<&Value>) -> bool {
     cycle_ts <= 0.0 || (prep_ts - cycle_ts).abs() <= SWARM_ROUNDS_TS_TOLERANCE_SEC
 }
 
-fn meta_is_link_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+pub(crate) fn meta_is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    crate::win32_sqlite::is_meta_link_or_reparse(meta)
 }
 
 enum GitBlobHasher {
@@ -991,6 +1956,13 @@ impl GitBlobHasher {
             Self::Sha256(h) => hex::encode(h.finalize()),
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn git_blob_oid_for_bytes(bytes: &[u8], oid_len: usize) -> Option<String> {
+    let mut h = GitBlobHasher::new(bytes.len() as u64, oid_len)?;
+    h.update(bytes);
+    Some(h.finalize_hex())
 }
 
 fn verify_existing_repo_blob(
@@ -1319,7 +2291,9 @@ impl RepoLexicalRoot {
             ) {
                 continue;
             }
-            match fs::symlink_metadata(&prefix) {
+            let fs_prefix = rio::win32_fs_path(&prefix);
+            let prefix_ref = fs_prefix.as_ref();
+            match fs::symlink_metadata(prefix_ref) {
                 Ok(pm) if meta_is_link_or_reparse(&pm) => return None,
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1328,7 +2302,7 @@ impl RepoLexicalRoot {
             if idx + 1 >= comps.len() {
                 break;
             }
-            let Ok(p_canon) = fs::canonicalize(&prefix) else {
+            let Ok(p_canon) = fs::canonicalize(prefix_ref) else {
                 continue;
             };
             if p_canon != self.root_canon {
@@ -3091,7 +4065,8 @@ pub const CAUSE_STOP_CATCHUP_UNMEASURED_EDIT: &str = "stop_catchup_unmeasured_ed
 pub const PENDING_WT_STATE_PRE: &str = "pre";
 pub const PENDING_WT_STATE_BG_LAUNCHED: &str = "bg_launched";
 pub const PENDING_WT_STATE_CONFIRMED: &str = "confirmed";
-pub const CLEAN_WT_REMOVE_TTL_SECS: f64 = 120.0;
+pub const PENDING_WT_STATE_FAILED: &str = "failed";
+pub const CLEAN_WT_REMOVE_TTL_SECS: f64 = 600.0;
 
 pub fn is_clean_reconcile_cause(cause: Option<&str>) -> bool {
     matches!(
@@ -3108,6 +4083,54 @@ pub fn clear_clean_head_fields(obj: &mut Map<String, Value>) {
 
 pub fn clear_pending_clean_wt_removals(obj: &mut Map<String, Value>) {
     obj.remove("pending_clean_wt_removals");
+}
+
+pub fn clear_removed_clean_worktrees(obj: &mut Map<String, Value>) {
+    obj.remove("removed_clean_worktrees");
+}
+
+/// Checks allocation-free whether a folded path equals or sits inside a folded root directory.
+pub(crate) fn path_in_folded_root(p_folded: &str, root_folded: &str) -> bool {
+    let r = root_folded.trim_end_matches('/');
+    !r.is_empty()
+        && (p_folded == r
+            || p_folded
+                .strip_prefix(r)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Returns the non-empty relative path after stripping a folded root directory prefix, if strictly inside.
+pub(crate) fn strip_folded_root_prefix<'a>(
+    p_folded: &'a str,
+    root_folded: &str,
+) -> Option<&'a str> {
+    let r = root_folded.trim_end_matches('/');
+    if r.is_empty() {
+        return None;
+    }
+    p_folded
+        .strip_prefix(r)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rel| !rel.is_empty())
+}
+
+/// Resolves the normalized common `.git` directory for an existing git worktree directory.
+pub fn resolve_git_common_dir(dir: &str) -> Option<String> {
+    if dir.trim().is_empty() || !Path::new(dir).is_dir() {
+        return None;
+    }
+    let (rc, out, _) = rio::run_git(dir, &["rev-parse", "--git-common-dir"], 4.0);
+    let raw = out.trim();
+    if rc != 0 || raw.is_empty() {
+        return None;
+    }
+    let raw_p = Path::new(raw);
+    let joined = if raw_p.is_absolute() {
+        raw_p.to_path_buf()
+    } else {
+        rio::resolve_abs_path(Path::new(dir)).join(raw_p)
+    };
+    Some(rio::normalize_path(&joined.to_string_lossy()))
 }
 
 fn push_normalized_root(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) -> bool {
@@ -3379,20 +4402,51 @@ pub fn compute_fingerprint_and_per_root(
     (agg_fp, per_root)
 }
 
-fn base_non_catchup_mark_len(marks: &[Value]) -> usize {
-    let mut keep_len = marks.len();
-    while keep_len > 0 {
-        let is_catchup = marks[keep_len - 1]
-            .get("cause")
-            .and_then(|v| v.as_str())
-            == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT);
-        if is_catchup {
-            keep_len -= 1;
+pub fn is_rewindable_catchup_mark(mark: &Value) -> bool {
+    mark.get("cause").and_then(Value::as_str) == Some(CAUSE_STOP_CATCHUP_UNMEASURED_EDIT)
+        && !json_truthy(mark.get("non_rewindable"))
+}
+
+struct CleanWtRemoveAnchor {
+    keep_len: usize,
+    base_fp: String,
+    base_ts: f64,
+}
+
+fn find_clean_wt_remove_anchor(
+    marks: &[Value],
+    verified_absent: &[&Map<String, Value>],
+) -> Option<CleanWtRemoveAnchor> {
+    // INVARIANT: Walk back from the latest mark only across trailing `stop_catchup_unmeasured_edit`
+    // marks until reaching the newest mark whose `fp` matches a verified absent removal's `pre_fp`
+    // (stopping at the first non-catchup mark). If that matching mark has `ts <= 0.0`, fail closed
+    // immediately rather than walking further back. This unwinds transient mid-deletion catch-ups
+    // while preserving a settled `stop_catchup_unmeasured_edit` anchor without backdating `last_durable_ts`.
+    let mut k = marks.len();
+    while k > 0 {
+        let m = &marks[k - 1];
+        let m_fp = m.get("fp").and_then(|v| v.as_str()).unwrap_or("");
+        let m_ts = val_to_f64(m.get("ts"));
+        if !m_fp.is_empty()
+            && m_ts > 0.0
+            && verified_absent.iter().any(|o| {
+                o.get("pre_fp").and_then(|v| v.as_str()) == Some(m_fp)
+                    && val_to_f64(o.get("anchor_ts")) >= m_ts - TS_EPS
+            })
+        {
+            return Some(CleanWtRemoveAnchor {
+                keep_len: k,
+                base_fp: m_fp.to_string(),
+                base_ts: m_ts,
+            });
+        }
+        if is_rewindable_catchup_mark(m) {
+            k -= 1;
         } else {
             break;
         }
     }
-    keep_len
+    None
 }
 
 fn consistent_ref_root_fps<'a>(
@@ -3535,7 +4589,9 @@ pub fn find_bg_task_completion_output(
     latest.unwrap_or(BgTaskLookup::StillRunning)
 }
 
-pub fn parse_worktree_guard_remove_json(output_text: &str) -> Option<Value> {
+pub fn parse_worktree_guard_remove_jsons(output_text: &str) -> Vec<Value> {
+    // SAFETY: Gate each `{` on sitting after whitespace from the previous parsed JSON doc or at
+    // line start, and skip to `\n` on parse failure so malformed/truncated text cannot spoof a doc.
     let body = output_text
         .find("Command output:")
         .map(|i| &output_text[i + "Command output:".len()..])
@@ -3544,33 +4600,186 @@ pub fn parse_worktree_guard_remove_json(output_text: &str) -> Option<Value> {
         .rfind("\nLog:")
         .map(|i| &body[..i])
         .unwrap_or(body);
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end < start {
-        return None;
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut prev_end: Option<usize> = None;
+    while pos < trimmed.len() {
+        let Some(rel) = trimmed[pos..].find('{') else {
+            break;
+        };
+        let brace_pos = pos + rel;
+        let ws_since_prev = prev_end.is_some_and(|pe| {
+            brace_pos >= pe && trimmed[pe..brace_pos].chars().all(|c| c.is_ascii_whitespace())
+        });
+        let at_line_start = {
+            let line_start = trimmed[..brace_pos].rfind('\n').map_or(0, |nl| nl + 1);
+            trimmed[line_start..brace_pos]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        };
+        if ws_since_prev || at_line_start {
+            let slice = &trimmed[brace_pos..];
+            let mut de = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next() {
+                if val.is_object() {
+                    let consumed = de.byte_offset();
+                    out.push(val);
+                    pos = brace_pos + consumed.max(1);
+                    prev_end = Some(pos);
+                    continue;
+                }
+            }
+        }
+        match trimmed[brace_pos..].find('\n') {
+            Some(nl) => pos = brace_pos + nl + 1,
+            None => break,
+        }
     }
-    serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+    out
 }
 
-pub fn cli_output_proves_clean_wt_removal(
-    output_text: &str,
+pub(crate) fn parse_clean_wt_proof_docs(output_text: &str) -> Vec<(String, Value)> {
+    parse_worktree_guard_remove_jsons(output_text)
+        .into_iter()
+        .filter_map(|doc| {
+            let got_wt = doc.get("worktree").and_then(Value::as_str).unwrap_or("");
+            let wt_trimmed = got_wt.trim();
+            if wt_trimmed.is_empty() {
+                None
+            } else {
+                Some((rio::fold_path(wt_trimmed), doc))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn docs_prove_clean_wt_removal(
+    docs: &[(String, Value)],
     expected_wt: &str,
     expected_head: &str,
 ) -> bool {
-    // SAFETY: Require explicit CLI proof from `worktree-guard remove` that the target worktree was clean (`clean_worktree: true`), stayed at the pre-verified `HEAD` (`head == expected_head`), was not `already_absent`, and produced no dirty WIP snapshot commit.
+    // SAFETY: Require an initial CLI proof from `worktree-guard remove` that the target worktree
+    // was clean (`clean_worktree: true`), matched `expected_head`, was not `already_absent`, and
+    // produced no dirty WIP snapshot commit; subsequent `already_absent` confirmations for the same
+    // target are accepted only when `ok: true` and no snapshot or failure signal is present.
     if expected_wt.trim().is_empty() || !is_git_oid(expected_head) {
         return false;
     }
-    let Some(doc) = parse_worktree_guard_remove_json(output_text) else {
+    let expected_fold = rio::fold_path(expected_wt);
+    let mut proved_clean = false;
+    for (wt_fold, doc) in docs {
+        if *wt_fold != expected_fold {
+            continue;
+        }
+        if doc_proves_clean_wt_removal(doc, expected_head) {
+            proved_clean = true;
+            continue;
+        }
+        if proved_clean && doc_is_clean_already_absent_followup(doc, expected_head) {
+            continue;
+        }
         return false;
-    };
-    if doc.get("clean_worktree").and_then(Value::as_bool) != Some(true)
-        || json_truthy(doc.get("already_absent"))
+    }
+    proved_clean
+}
+
+fn doc_is_clean_already_absent_followup(doc: &Value, expected_head: &str) -> bool {
+    if doc.get("ok").and_then(Value::as_bool) != Some(true)
+        || !json_truthy(doc.get("already_absent"))
     {
         return false;
     }
-    let got_wt = doc.get("worktree").and_then(Value::as_str).unwrap_or("");
-    if got_wt.trim().is_empty() || rio::fold_path(got_wt) != rio::fold_path(expected_wt) {
+    if doc
+        .get("error")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        return false;
+    }
+    if doc.get("clean_worktree").and_then(Value::as_bool) == Some(false)
+        || doc.get("worktree_removed").and_then(Value::as_bool) == Some(false)
+        || json_truthy(doc.get("dirty"))
+        || json_truthy(doc.get("snapshot_created"))
+    {
+        return false;
+    }
+    if !matches!(doc.get("snapshot"), None | Some(Value::Null))
+        || !matches!(doc.get("orphan_worktree_snapshot"), None | Some(Value::Null))
+    {
+        return false;
+    }
+    match doc.get("submodule_snapshots") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) if a.is_empty() => {}
+        _ => return false,
+    }
+    match doc.get("head") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(h)) => h.is_empty() || h == expected_head,
+        _ => false,
+    }
+}
+
+pub fn is_snapshot_only_pending_wt(entry: &Value) -> bool {
+    json_truthy(entry.get("snapshot_only"))
+}
+
+pub fn has_unresolved_snapshot_only_wt(marker: &Value) -> bool {
+    marker
+        .get("pending_clean_wt_removals")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|e| {
+                is_snapshot_only_pending_wt(e)
+                    && e.get("state").and_then(Value::as_str) != Some(PENDING_WT_STATE_CONFIRMED)
+            })
+        })
+}
+
+pub fn clear_failed_snapshot_only_wt(marker: &mut Value) {
+    let Some(obj) = marker.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(arr)) = obj.get_mut("pending_clean_wt_removals") else {
+        return;
+    };
+    let mut bad_cids: HashSet<String> = HashSet::new();
+    let mut bad_tids: HashSet<String> = HashSet::new();
+    for item in arr.iter() {
+        if is_snapshot_only_pending_wt(item)
+            && item.get("state").and_then(Value::as_str) == Some(PENDING_WT_STATE_FAILED)
+        {
+            if let Some(cid) = item.get("call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                bad_cids.insert(cid.to_string());
+            }
+            if let Some(tid) = item.get("task_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                bad_tids.insert(tid.to_string());
+            }
+        }
+    }
+    if bad_cids.is_empty() && bad_tids.is_empty() {
+        arr.retain(|e| {
+            !(is_snapshot_only_pending_wt(e)
+                && e.get("state").and_then(Value::as_str) == Some(PENDING_WT_STATE_FAILED))
+        });
+    } else {
+        arr.retain(|e| {
+            let cid = e.get("call_id").and_then(Value::as_str).unwrap_or("");
+            let tid = e.get("task_id").and_then(Value::as_str).unwrap_or("");
+            !(is_snapshot_only_pending_wt(e)
+                && e.get("state").and_then(Value::as_str) == Some(PENDING_WT_STATE_FAILED))
+                && (cid.is_empty() || !bad_cids.contains(cid))
+                && (tid.is_empty() || !bad_tids.contains(tid))
+        });
+    }
+    if arr.is_empty() {
+        obj.remove("pending_clean_wt_removals");
+    }
+}
+
+fn doc_proves_clean_wt_removal(doc: &Value, expected_head: &str) -> bool {
+    if doc.get("clean_worktree").and_then(Value::as_bool) != Some(true)
+        || json_truthy(doc.get("already_absent"))
+    {
         return false;
     }
     let got_head = doc.get("head").and_then(Value::as_str).unwrap_or("");
@@ -3598,13 +4807,52 @@ pub fn cli_output_proves_clean_wt_removal(
     ok_removed || partial_removed
 }
 
+#[cfg(test)]
+pub fn cli_output_proves_clean_wt_removal(
+    output_text: &str,
+    expected_wt: &str,
+    expected_head: &str,
+) -> bool {
+    if expected_wt.trim().is_empty() || !is_git_oid(expected_head) {
+        return false;
+    }
+    let docs = parse_clean_wt_proof_docs(output_text);
+    docs_prove_clean_wt_removal(&docs, expected_wt, expected_head)
+}
+
+enum CachedBgTaskProof {
+    Completed(Vec<(String, Value)>),
+    Cancelled,
+    StillRunning,
+}
+
+fn lookup_bg_task_proof_cached<'a>(
+    cache: &'a mut HashMap<String, CachedBgTaskProof>,
+    session: &str,
+    task_id: &str,
+    steps: Option<&[Value]>,
+    transcript_path: Option<&str>,
+) -> &'a CachedBgTaskProof {
+    if !cache.contains_key(task_id) {
+        let proof = match find_bg_task_completion_output(session, task_id, steps, transcript_path) {
+            BgTaskLookup::Completed(out) => {
+                CachedBgTaskProof::Completed(parse_clean_wt_proof_docs(&out))
+            }
+            BgTaskLookup::Cancelled => CachedBgTaskProof::Cancelled,
+            BgTaskLookup::StillRunning => CachedBgTaskProof::StillRunning,
+        };
+        cache.insert(task_id.to_string(), proof);
+    }
+    &cache[task_id]
+}
+
 pub fn reconcile_clean_worktree_removals_with_ctx(
     marker: &Value,
     now_ts: f64,
     steps: Option<&[Value]>,
     transcript_path: Option<&str>,
 ) -> Option<Value> {
-    // INVARIANT: Removing a clean linked worktree via standalone `carbon-stack worktree-guard remove` changes zero code bytes in remaining repos; reconcile ONLY entries whose own CLI result proved `clean_worktree: true` + `head == wt_head` (`confirmed` sync `PostToolUse` or completed `bg_launched` `SYSTEM_MESSAGE` for `task_id`) and every non-removed root still matches its pre-removal SHA-256.
+    // INVARIANT: Removing a clean linked worktree via standalone or chained `carbon-stack worktree-guard remove` changes zero code bytes in remaining repos; reconcile ONLY entries whose own CLI result proved `clean_worktree: true` + `head == wt_head` (`confirmed` sync `PostToolUse` or completed `bg_launched` `SYSTEM_MESSAGE` for `task_id`) and every non-removed root still matches its pre-removal SHA-256.
     let pending = marker.get("pending_clean_wt_removals")?.as_array()?;
     if pending.is_empty() {
         return None;
@@ -3613,40 +4861,44 @@ pub fn reconcile_clean_worktree_removals_with_ctx(
     if dpaths.is_empty() {
         return None;
     }
-    let mut marks = marker
-        .get("content_marks")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let base_keep_len = base_non_catchup_mark_len(&marks);
-    if base_keep_len == 0 {
-        return None;
-    }
-    let base_mark = marks[base_keep_len - 1].as_object()?;
-    let base_fp = base_mark
-        .get("fp")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let base_ts = val_to_f64(base_mark.get("ts"));
-    if base_ts <= 0.0 {
+    let marks = marker.get("content_marks")?.as_array()?;
+    if marks.is_empty() {
         return None;
     }
     let session = val_to_str(marker.get("session"));
 
-    let mut eligible_absent: Vec<&Map<String, Value>> = Vec::new();
-    let mut candidate_present: Vec<(String, &Value)> = Vec::new();
+    struct LivePendingWt<'a> {
+        wt_fold: String,
+        state: String,
+        task_id: String,
+        pre_fp: String,
+        item: &'a Value,
+    }
+
+    let mut bg_cache: HashMap<String, CachedBgTaskProof> = HashMap::new();
+    let mut verified_absent: Vec<&Map<String, Value>> = Vec::new();
+    let mut present_live: Vec<LivePendingWt<'_>> = Vec::new();
+    let mut unproved_snapshot_only = false;
     for item in pending {
         let Some(obj) = item.as_object() else {
             continue;
         };
+        let is_snap_only = is_snapshot_only_pending_wt(item);
         let wt = val_to_str(obj.get("worktree")).trim().to_string();
         if wt.is_empty() {
+            if is_snap_only {
+                unproved_snapshot_only = true;
+            }
+            continue;
+        }
+        let entry_pre_fp = val_to_str(obj.get("pre_fp"));
+        if entry_pre_fp.is_empty() {
+            if is_snap_only {
+                unproved_snapshot_only = true;
+            }
             continue;
         }
         let state = val_to_str(obj.get("state"));
-        let entry_pre_fp = val_to_str(obj.get("pre_fp"));
-        let entry_anchor_ts = val_to_f64(obj.get("anchor_ts"));
         let entry_ts = val_to_f64(obj.get("ts"));
         let wt_head = val_to_str(obj.get("wt_head"));
         let task_id = val_to_str(obj.get("task_id"));
@@ -3655,33 +4907,58 @@ pub fn reconcile_clean_worktree_removals_with_ctx(
                 true
             } else if state == PENDING_WT_STATE_BG_LAUNCHED && !task_id.is_empty() {
                 matches!(
-                    find_bg_task_completion_output(&session, &task_id, steps, transcript_path),
-                    BgTaskLookup::Completed(ref out)
-                        if cli_output_proves_clean_wt_removal(out, &wt, &wt_head)
+                    lookup_bg_task_proof_cached(
+                        &mut bg_cache,
+                        &session,
+                        &task_id,
+                        steps,
+                        transcript_path,
+                    ),
+                    CachedBgTaskProof::Completed(docs)
+                        if docs_prove_clean_wt_removal(docs, &wt, &wt_head)
                 )
             } else {
                 false
             };
-            if verified_clean
-                && entry_pre_fp == base_fp
-                && entry_anchor_ts > 0.0
-                && entry_anchor_ts >= base_ts - TS_EPS
-            {
-                eligible_absent.push(obj);
+            if verified_clean {
+                verified_absent.push(obj);
+            } else if is_snap_only {
+                unproved_snapshot_only = true;
             }
-        } else if (state == PENDING_WT_STATE_PRE
-            || (state == PENDING_WT_STATE_BG_LAUNCHED
-                && matches!(
-                    find_bg_task_completion_output(&session, &task_id, steps, transcript_path),
-                    BgTaskLookup::StillRunning
-                )))
-            && entry_pre_fp == base_fp
-            && entry_ts > 0.0
-            && (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS
-        {
-            candidate_present.push((rio::fold_path(&wt), item));
+        } else {
+            if is_snap_only {
+                unproved_snapshot_only = true;
+            }
+            if (state == PENDING_WT_STATE_PRE || state == PENDING_WT_STATE_BG_LAUNCHED)
+                && entry_ts > 0.0
+                && (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS
+            {
+                present_live.push(LivePendingWt {
+                    wt_fold: rio::fold_path(&wt),
+                    state,
+                    task_id,
+                    pre_fp: entry_pre_fp,
+                    item,
+                });
+            }
         }
     }
+    if unproved_snapshot_only || verified_absent.is_empty() {
+        return None;
+    }
+    let anchor = find_clean_wt_remove_anchor(marks, &verified_absent)?;
+    let base_keep_len = anchor.keep_len;
+    let base_fp = anchor.base_fp;
+    let base_ts = anchor.base_ts;
+
+    let eligible_absent: Vec<&Map<String, Value>> = verified_absent
+        .into_iter()
+        .filter(|obj| {
+            let entry_pre_fp = val_to_str(obj.get("pre_fp"));
+            let entry_anchor_ts = val_to_f64(obj.get("anchor_ts"));
+            entry_pre_fp == base_fp && entry_anchor_ts > 0.0 && entry_anchor_ts >= base_ts - TS_EPS
+        })
+        .collect();
     if eligible_absent.is_empty() {
         return None;
     }
@@ -3713,16 +4990,34 @@ pub fn reconcile_clean_worktree_removals_with_ctx(
         return None;
     }
 
-    let mut remaining_pending: Vec<Value> = candidate_present
+    let mut remaining_pending: Vec<Value> = present_live
         .into_iter()
-        .filter_map(|(wt_fold, item)| {
-            let exp_wt_fp = item
+        .filter_map(|cand| {
+            if cand.pre_fp != base_fp {
+                return None;
+            }
+            let exp_wt_fp = cand
+                .item
                 .get("root_fps")
                 .and_then(|v| v.as_object())
-                .and_then(|m| m.get(&wt_fold))
+                .and_then(|m| m.get(&cand.wt_fold))
                 .and_then(|v| v.as_str());
-            let live_wt_fp = cur_root_fps.get(&wt_fold).map(String::as_str);
-            (exp_wt_fp.is_some() && exp_wt_fp == live_wt_fp).then(|| item.clone())
+            let live_wt_fp = cur_root_fps.get(&cand.wt_fold).map(String::as_str);
+            if exp_wt_fp.is_none() || exp_wt_fp != live_wt_fp {
+                return None;
+            }
+            let still_live = cand.state == PENDING_WT_STATE_PRE
+                || matches!(
+                    lookup_bg_task_proof_cached(
+                        &mut bg_cache,
+                        &session,
+                        &cand.task_id,
+                        steps,
+                        transcript_path,
+                    ),
+                    CachedBgTaskProof::StillRunning
+                );
+            still_live.then(|| cand.item.clone())
         })
         .collect();
 
@@ -3730,14 +5025,14 @@ pub fn reconcile_clean_worktree_removals_with_ctx(
         .iter()
         .map(|o| val_to_f64(o.get("anchor_ts")))
         .fold(base_ts, f64::max);
-    marks.truncate(base_keep_len);
-    marks.push(json!({
+    let mut updated_marks = marks[..base_keep_len].to_vec();
+    updated_marks.push(json!({
         "ts": anchor_ts,
         "fp": now_fp,
         "cause": CAUSE_CLEAN_WORKTREE_REMOVE,
     }));
     let mut updated = marker.clone();
-    trim_content_marks(&mut updated, marks);
+    trim_content_marks(&mut updated, updated_marks);
     if let Some(obj) = updated.as_object_mut() {
         obj.insert("last_durable_ts".to_string(), json!(anchor_ts));
         obj.insert(
@@ -3756,6 +5051,44 @@ pub fn reconcile_clean_worktree_removals_with_ctx(
             obj.insert(
                 "pending_clean_wt_removals".to_string(),
                 Value::Array(remaining_pending),
+            );
+        }
+        // INVARIANT: Persist proven clean-removal head and common git dir keyed by folded worktree path so post-removal `verify-ci` can verify CI against the committed HEAD without reviving `clean_head`.
+        let mut removed_map = obj
+            .get("removed_clean_worktrees")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        for absent_obj in &eligible_absent {
+            let wt_raw = val_to_str(absent_obj.get("worktree"));
+            let wt_trim = wt_raw.trim();
+            let wt_head = val_to_str(absent_obj.get("wt_head"))
+                .trim()
+                .to_ascii_lowercase();
+            let wt_fold = rio::fold_path(wt_trim);
+            if wt_trim.is_empty() || wt_fold.is_empty() || !is_git_oid(&wt_head) {
+                continue;
+            }
+            let common_raw = val_to_str(absent_obj.get("common_git_dir"));
+            let common_norm = if common_raw.trim().is_empty() {
+                String::new()
+            } else {
+                rio::normalize_path(common_raw.trim())
+            };
+            removed_map.insert(
+                wt_fold,
+                json!({
+                    "worktree": rio::normalize_path(wt_trim),
+                    "head": wt_head,
+                    "common_git_dir": common_norm,
+                    "anchor_ts": anchor_ts,
+                }),
+            );
+        }
+        if !removed_map.is_empty() {
+            obj.insert(
+                "removed_clean_worktrees".to_string(),
+                Value::Object(removed_map),
             );
         }
         let m_root_fold = rio::fold_path(&val_to_str(obj.get("git_root")));
@@ -3779,6 +5112,7 @@ pub fn prune_stale_pending_clean_wt_removals_with_ctx(
         return None;
     }
     let session = val_to_str(marker.get("session"));
+    let mut bg_cache: HashMap<String, CachedBgTaskProof> = HashMap::new();
     let mut changed = false;
     let mut kept: Vec<Value> = Vec::with_capacity(pending.len());
     for item in pending {
@@ -3793,35 +5127,67 @@ pub fn prune_stale_pending_clean_wt_removals_with_ctx(
             changed = true;
             continue;
         }
+        let snap_only = is_snapshot_only_pending_wt(item);
         if state == PENDING_WT_STATE_CONFIRMED {
+            if snap_only {
+                changed = true;
+            } else {
+                kept.push(item.clone());
+            }
+            continue;
+        }
+        if snap_only && state == PENDING_WT_STATE_FAILED {
             kept.push(item.clone());
             continue;
         }
+        let mark_failed = |kept: &mut Vec<Value>, changed: &mut bool| {
+            let mut failed_entry = obj.clone();
+            failed_entry.insert(
+                "state".to_string(),
+                Value::String(PENDING_WT_STATE_FAILED.to_string()),
+            );
+            kept.push(Value::Object(failed_entry));
+            *changed = true;
+        };
         if state == PENDING_WT_STATE_BG_LAUNCHED {
             let task_id = obj.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
             let wt_head = obj.get("wt_head").and_then(|v| v.as_str()).unwrap_or("");
-            match find_bg_task_completion_output(&session, task_id, steps, transcript_path) {
-                BgTaskLookup::Completed(out) => {
-                    if !Path::new(wt).exists()
-                        && cli_output_proves_clean_wt_removal(&out, wt, wt_head)
-                    {
-                        let mut promoted = obj.clone();
-                        promoted.insert(
-                            "state".to_string(),
-                            Value::String(PENDING_WT_STATE_CONFIRMED.to_string()),
-                        );
-                        kept.push(Value::Object(promoted));
+            match lookup_bg_task_proof_cached(
+                &mut bg_cache,
+                &session,
+                task_id,
+                steps,
+                transcript_path,
+            ) {
+                CachedBgTaskProof::Completed(docs) => {
+                    if !Path::new(wt).exists() && docs_prove_clean_wt_removal(docs, wt, wt_head) {
+                        if !snap_only {
+                            let mut promoted = obj.clone();
+                            promoted.insert(
+                                "state".to_string(),
+                                Value::String(PENDING_WT_STATE_CONFIRMED.to_string()),
+                            );
+                            kept.push(Value::Object(promoted));
+                        }
                         changed = true;
+                    } else if snap_only {
+                        mark_failed(&mut kept, &mut changed);
                     } else {
                         changed = true;
                     }
                 }
-                BgTaskLookup::Cancelled => {
-                    changed = true;
+                CachedBgTaskProof::Cancelled => {
+                    if snap_only {
+                        mark_failed(&mut kept, &mut changed);
+                    } else {
+                        changed = true;
+                    }
                 }
-                BgTaskLookup::StillRunning => {
+                CachedBgTaskProof::StillRunning => {
                     if (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS {
                         kept.push(item.clone());
+                    } else if snap_only {
+                        mark_failed(&mut kept, &mut changed);
                     } else {
                         changed = true;
                     }
@@ -3831,6 +5197,8 @@ pub fn prune_stale_pending_clean_wt_removals_with_ctx(
         }
         if (now_ts - entry_ts) <= CLEAN_WT_REMOVE_TTL_SECS {
             kept.push(item.clone());
+        } else if snap_only {
+            mark_failed(&mut kept, &mut changed);
         } else {
             changed = true;
         }
@@ -4543,6 +5911,7 @@ pub fn apply_pending_marker_deltas(
                 );
                 clear_clean_head_fields(m);
                 clear_pending_clean_wt_removals(m);
+                clear_removed_clean_worktrees(m);
                 let prev_dur = m.get("last_durable_ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 m.insert("last_durable_ts".to_string(), json!(prev_dur.max(rts)));
                 let edits = m.get("edits").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
@@ -5319,7 +6688,8 @@ pub fn candidate_class(marker: &Value) -> String {
 }
 
 pub fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<Option<(u64, String)>, std::io::Error> {
-    let mut fh = File::open(path)?;
+    let fs_path = rio::win32_fs_path(path);
+    let mut fh = File::open(fs_path.as_ref())?;
     let meta = fh.metadata()?;
     if meta.len() > max_bytes {
         return Ok(None);
@@ -5343,7 +6713,8 @@ pub fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<Option<(u64, S
 }
 
 fn fingerprint_path_entry(p: &str, max_file_bytes: u64) -> Option<String> {
-    let path_obj = Path::new(p);
+    let fs_path = rio::win32_fs_path(Path::new(p));
+    let path_obj = fs_path.as_ref();
     match fs::symlink_metadata(path_obj) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some("MISSING\0".to_string()),
         Err(_) => return None,
@@ -5496,6 +6867,18 @@ pub fn parse_terminal_receipt(message: &str) -> Option<Value> {
             "fact".to_string(),
             Value::String(am["fact"].trim().to_string()),
         );
+    } else if body.is_empty() {
+        let expected = match kind.as_str() {
+            "no-change" => "no-change: <reason>".to_string(),
+            "pr-ready" => "pr-ready: <LOW|STANDARD|HIGH|XHIGH>; <candidate and checks>".to_string(),
+            "draft-blocked" => "draft-blocked: <exact blocker and handoff>".to_string(),
+            _ => format!("{}: <details>", kind),
+        };
+        return Some(json!({
+            "kind": "malformed",
+            "expected": expected,
+            "raw": last_line,
+        }));
     }
     Some(Value::Object(result))
 }
@@ -5976,6 +7359,14 @@ pub fn find_enclosing_git_root(path: &str) -> Option<String> {
 }
 
 pub fn resolve_candidate_context(marker: &Value, include_tests: bool) -> Value {
+    resolve_candidate_context_with_opts(marker, include_tests, true)
+}
+
+pub fn resolve_candidate_context_with_opts(
+    marker: &Value,
+    include_tests: bool,
+    include_review_roots: bool,
+) -> Value {
     let cwd = val_to_str(marker.get("cwd"));
     let dpaths = durable_paths_from_val(marker.get("paths"));
     let known_roots = known_git_roots_from_marker(marker);
@@ -6034,60 +7425,10 @@ pub fn resolve_candidate_context(marker: &Value, include_tests: bool) -> Value {
     } else {
         Value::Null
     };
-    // INVARIANT: Bind Codex review lookup to the unique review-requiring edited worktree root (so a STANDARD worktree can never approve a HIGH one); when no path inherently requires review, narrow to highest-risk edited roots (`STANDARD` > `LOW`) and honor a cycle-latched `cycle_review_root` within them so escalated reviews in a nested/multi-root worktree cannot hop roots mid-cycle.
-    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut review_roots: HashMap<String, String> = HashMap::new();
-    let mut all_edited_roots: HashMap<String, String> = HashMap::new();
-    let mut root_max_risk: HashMap<String, String> = HashMap::new();
-    for (abs_p, p_pol, p_risk) in &items {
-        let gr_opt = resolve_enclosing_git_root_cached(abs_p, &known_roots, &mut root_cache);
-        if let Some(gr) = gr_opt {
-            let fgr = rio::fold_path(&gr);
-            all_edited_roots.entry(fgr.clone()).or_insert_with(|| gr.clone());
-            root_max_risk
-                .entry(fgr.clone())
-                .and_modify(|cur| *cur = max_risk(&[cur.clone(), p_risk.clone()]))
-                .or_insert_with(|| p_risk.clone());
-            if requires_review(p_risk, Some(p_pol)) {
-                review_roots.entry(fgr).or_insert(gr);
-            }
-        }
-    }
-    let top_edited_risk = if root_max_risk.is_empty() {
-        String::new()
+    let (review_git_root, review_git_roots): (String, Vec<String>) = if include_review_roots {
+        resolve_candidate_review_roots(marker, &items, &known_roots, git_root_opt.as_deref())
     } else {
-        let vals: Vec<String> = root_max_risk.values().cloned().collect();
-        max_risk(&vals)
-    };
-    let max_risk_roots: HashMap<String, String> = all_edited_roots
-        .iter()
-        .filter(|(fgr, _)| root_max_risk.get(*fgr).is_some_and(|r| *r == top_edited_risk))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let single_root = |r: String| {
-        let list = if r.is_empty() { vec![] } else { vec![r.clone()] };
-        (r, list)
-    };
-    let (review_git_root, review_git_roots): (String, Vec<String>) = if review_roots.len() == 1 {
-        single_root(review_roots.into_values().next().unwrap_or_default())
-    } else if review_roots.is_empty() && max_risk_roots.len() == 1 {
-        single_root(max_risk_roots.into_values().next().unwrap_or_default())
-    } else if review_roots.is_empty() && max_risk_roots.len() > 1 {
-        let latched = active_marker_review_root(marker);
-        if !latched.is_empty() && max_risk_roots.contains_key(&rio::fold_path(&latched)) {
-            (latched.clone(), vec![latched])
-        } else {
-            let mut roots: Vec<String> = max_risk_roots.values().cloned().collect();
-            roots.sort();
-            let def_root = git_root_opt
-                .as_ref()
-                .filter(|gr| max_risk_roots.contains_key(&rio::fold_path(gr)))
-                .cloned()
-                .unwrap_or_else(|| roots.first().cloned().unwrap_or_default());
-            (def_root, roots)
-        }
-    } else {
-        single_root(git_root_opt.clone().unwrap_or_default())
+        (String::new(), Vec::new())
     };
     let git_root_val = match git_root_opt {
         Some(gr) => Value::String(gr),
@@ -6137,7 +7478,7 @@ pub fn receipt_requirements_summary(floor: &str, policy: Option<&Value>, has_tes
         ("XHIGH", " --xhigh", "--xhigh --closure", CODEX_ASTRA_MODEL)
     };
     format!(
-        "decisive test/check execution -> mandatory 3-lens simplify ({}) via `swarm` ({}) -> primary {} APPROVED review (1..{} rounds via `carbon-stack codex-lane review{}` on `{}` -> {}; APPROVED closes gate; after Round {} ESCALATE: focused research -> fix + re-test -> <={} `{}` passes)",
+        "decisive test/check execution -> mandatory 3-lens simplify ({}) via `swarm` ({}) -> primary {} APPROVED review (1..{} rounds via `carbon-stack codex-lane review{}` on `{}` -> {}; APPROVED closes gate; after Round {} ESCALATE: focused research -> fix + re-test -> <={} `{}` passes; if blocked/exhausted -> fresh recovery cycle: docs/web research -> clean fix/redesign -> tests -> fresh simplify -> `--fresh-cycle`; `[gate] draft-blocked` ONLY for objective external blockers)",
         SIMPLIFY_SWARM_LENSES.join(", "),
         simplify_model_chain_desc(),
         label,
@@ -6159,24 +7500,50 @@ fn matches_server_prefix(s: &str, prefix: &str) -> bool {
     }
 }
 
+const RESEARCH_SERVERS: &[&str] = &[
+    "context7",
+    "gemini-api",
+    "google-developer-knowledge",
+    "v8std",
+    "1c-syntax-helper",
+    "notebooklm",
+    "exa",
+    "deepwiki",
+    "b24-dev-mcp",
+    "fetch",
+    "mobbin",
+];
+
 fn is_research_mcp_server(server_name: &str) -> bool {
     let s = server_name.trim().to_ascii_lowercase();
-    const RESEARCH_SERVERS: &[&str] = &[
-        "context7",
-        "gemini-api",
-        "google-developer-knowledge",
-        "v8std",
-        "1c-syntax-helper",
-        "notebooklm",
-        "exa",
-        "deepwiki",
-        "b24-dev-mcp",
-        "fetch",
-        "mobbin",
-    ];
     RESEARCH_SERVERS
         .iter()
         .any(|prefix| matches_server_prefix(&s, prefix))
+}
+
+fn normalize_code_mode_server_key(raw: &str) -> String {
+    let trimmed = raw
+        .strip_prefix('_')
+        .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut prev_alnum_lower_or_digit = false;
+    for ch in trimmed.chars() {
+        if ch == '_' {
+            out.push('-');
+            prev_alnum_lower_or_digit = false;
+        } else if ch.is_ascii_uppercase() {
+            if prev_alnum_lower_or_digit {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_alnum_lower_or_digit = true;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_alnum_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    out
 }
 
 pub fn format_last_basenames(paths: &[String], limit: usize) -> String {
@@ -6186,6 +7553,31 @@ pub fn format_last_basenames(paths: &[String], limit: usize) -> String {
         .map(|p| p.rsplit('/').next().unwrap_or(p.as_str()))
         .collect::<Vec<&str>>()
         .join(", ")
+}
+
+fn is_code_mode_research_script(code: &str) -> bool {
+    if code.trim().is_empty() {
+        return false;
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"\bmcp\s*(?:\.\s*([A-Za-z_$][A-Za-z0-9_$]*)|\[\s*['"]([^'"]+)['"]\s*\])"#)
+            .expect("is_code_mode_research_script")
+    });
+    re.captures_iter(code).any(|caps| {
+        let raw_key = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let norm = normalize_code_mode_server_key(raw_key);
+        RESEARCH_SERVERS.contains(&norm.as_str()) || norm == "notebooklm-mcp"
+    })
+}
+
+fn research_subagent_cid_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#""conversationId"\s*:\s*"([^"]+)""#).expect("research_subagent_cid_re"))
 }
 
 fn is_research_shell_cmd(raw_cmd: &str) -> bool {
@@ -6368,10 +7760,9 @@ pub fn find_research_evidence_since(
                                 .map(str::to_string)
                         })
                         .or_else(|| {
-                            let marker_key = "\"conversationId\":\"";
-                            let start = g_content.find(marker_key)? + marker_key.len();
-                            let end = g_content[start..].find('"')? + start;
-                            Some(g_content[start..end].to_string())
+                            research_subagent_cid_re()
+                                .captures(g_content)
+                                .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
                         })
                         .unwrap_or_default();
                     if sub_cid.is_empty() {
@@ -6428,6 +7819,27 @@ pub fn find_research_evidence_since(
                 let srv = val_to_str(decoded_args.get("ServerName"));
                 if is_research_mcp_server(&srv) {
                     tag = format!("call_mcp_tool:{}", srv.trim().to_ascii_lowercase());
+                } else if srv.trim().eq_ignore_ascii_case("code-mode")
+                    && val_to_str(decoded_args.get("ToolName"))
+                        .trim()
+                        .eq_ignore_ascii_case("execute_code")
+                {
+                    let args_owned: Value;
+                    let args_val = match decoded_args.get("Arguments") {
+                        Some(Value::String(s)) => {
+                            args_owned = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
+                            &args_owned
+                        }
+                        Some(v) => v,
+                        None => &Value::Null,
+                    };
+                    let code = args_val
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if is_code_mode_research_script(code) {
+                        tag = "call_mcp_tool:code-mode-research".to_string();
+                    }
                 }
             } else if name_low == "invoke_subagent" {
                 if async_research_sub_ready {
@@ -6482,6 +7894,60 @@ pub struct ClosureHaltLatch<'a> {
     pub cycle_base_ts: f64,
 }
 
+fn update_active_marker_locked(
+    session: &str,
+    lock_wait_sec: f64,
+    expected_first_ts: Option<f64>,
+    expected_round_start_msg_id: Option<i64>,
+    mutate: impl FnOnce(&mut Value, f64) -> bool,
+) -> bool {
+    let skey = rio::safe_key(session, "default");
+    let mpath = marker_path(&skey);
+    rio::with_file_lock(&marker_lock_path(&skey), lock_wait_sec, 30.0, |locked| {
+        if !locked {
+            return false;
+        }
+        let raw = rio::read_json(&mpath);
+        let (merged_opt, consumed_ids) = apply_pending_marker_deltas(&skey, raw.as_ref());
+        let Some(mut fresh) = merged_opt else {
+            return false;
+        };
+        if !fresh.is_object() || json_truthy(fresh.get("closed")) {
+            return false;
+        }
+        // SAFETY: Re-verify candidate identity (`first_ts`, and optionally `round_start_msg_id`) under `marker_lock_path` so concurrent candidate turnover never inherits a stale cycle latch.
+        let live_first_ts = val_to_f64(fresh.get("first_ts"));
+        if live_first_ts <= 0.0 {
+            return false;
+        }
+        if let Some(exp_fts) = expected_first_ts {
+            if (live_first_ts - exp_fts).abs() > TS_EPS {
+                return false;
+            }
+        }
+        if let Some(exp_rs) = expected_round_start_msg_id {
+            let live_round_seq = fresh
+                .get("round_start_msg_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if live_round_seq != exp_rs {
+                return false;
+            }
+        }
+        let modified = mutate(&mut fresh, live_first_ts);
+        if !modified && consumed_ids.is_empty() {
+            return true;
+        }
+        if rio::write_json(&mpath, &fresh).is_ok() {
+            if !consumed_ids.is_empty() {
+                ack_pending_marker_deltas(&skey, &consumed_ids);
+            }
+            return true;
+        }
+        false
+    })
+}
+
 pub fn latch_marker_closure_halt(latch: ClosureHaltLatch<'_>) {
     let ClosureHaltLatch {
         session,
@@ -6498,62 +7964,37 @@ pub fn latch_marker_closure_halt(latch: ClosureHaltLatch<'_>) {
     {
         return;
     }
-    let skey = rio::safe_key(session, "default");
-    let mpath = marker_path(&skey);
-    let _ = rio::with_file_lock(&marker_lock_path(&skey), 3.0, 30.0, |locked| {
-        if !locked {
-            return false;
-        }
-        let raw = rio::read_json(&mpath);
-        let (merged_opt, consumed_ids) = apply_pending_marker_deltas(&skey, raw.as_ref());
-        let Some(mut fresh) = merged_opt else {
-            return false;
-        };
-        if !fresh.is_object() || json_truthy(fresh.get("closed")) {
-            return false;
-        }
-        // SAFETY: Re-verify candidate identity (`first_ts`) and `round_start_msg_id` under `marker_lock_path` so concurrent candidate turnover never inherits a stale halt.
-        let live_first_ts = val_to_f64(fresh.get("first_ts"));
-        let live_round_seq = fresh
-            .get("round_start_msg_id")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if (live_first_ts - expected_first_ts).abs() > TS_EPS
-            || live_round_seq != expected_round_start_msg_id
-        {
-            return false;
-        }
-        if let Some((cur_cnt, cur_ts, _)) = active_marker_closure_halt(&fresh) {
-            if cur_cnt >= blocked_count
-                && cur_ts >= last_blocked_ts
-                && marker_closure_halt_schema_version(&fresh) >= CLOSURE_HALT_SCHEMA_VERSION
-                && consumed_ids.is_empty()
-            {
-                return true;
+    let _ = update_active_marker_locked(
+        session,
+        3.0,
+        Some(expected_first_ts),
+        Some(expected_round_start_msg_id),
+        |fresh, _| {
+            if let Some((cur_cnt, cur_ts, _)) = active_marker_closure_halt(fresh) {
+                if cur_cnt >= blocked_count
+                    && cur_ts >= last_blocked_ts
+                    && marker_closure_halt_schema_version(fresh) >= CLOSURE_HALT_SCHEMA_VERSION
+                {
+                    return false;
+                }
             }
-        }
-        if let Some(mobj) = fresh.as_object_mut() {
-            // INVARIANT: Stamp `CLOSURE_HALT_SCHEMA_VERSION` (2) on every verified post-upgrade `closure_halt` so later Round-4 rollout eviction can never reconcile away a legitimate halt.
-            mobj.insert(
-                "closure_halt".to_string(),
-                json!({
-                    "candidate_first_ts": expected_first_ts,
-                    "blocked_count": blocked_count,
-                    "last_blocked_ts": last_blocked_ts,
-                    "blocked_review_ids": blocked_ids,
-                    "cycle_base_ts": cycle_base_ts,
-                    "halt_schema_version": CLOSURE_HALT_SCHEMA_VERSION,
-                }),
-            );
-        }
-        if rio::write_json(&mpath, &fresh).is_ok() {
-            if !consumed_ids.is_empty() {
-                ack_pending_marker_deltas(&skey, &consumed_ids);
+            if let Some(mobj) = fresh.as_object_mut() {
+                // INVARIANT: Stamp `CLOSURE_HALT_SCHEMA_VERSION` (2) on every verified post-upgrade `closure_halt` so later Round-4 rollout eviction can never reconcile away a legitimate halt.
+                mobj.insert(
+                    "closure_halt".to_string(),
+                    json!({
+                        "candidate_first_ts": expected_first_ts,
+                        "blocked_count": blocked_count,
+                        "last_blocked_ts": last_blocked_ts,
+                        "blocked_review_ids": blocked_ids,
+                        "cycle_base_ts": cycle_base_ts,
+                        "halt_schema_version": CLOSURE_HALT_SCHEMA_VERSION,
+                    }),
+                );
             }
-            return true;
-        }
-        false
-    });
+            true
+        },
+    );
 }
 
 pub const CLOSURE_HALT_SCHEMA_VERSION: u64 = 2;
@@ -6596,6 +8037,112 @@ pub fn latch_marker_closure_halt_for_marker(
     });
 }
 
+fn valid_recovery_cycle_reset_obj(marker: &Value) -> Option<(&serde_json::Map<String, Value>, f64)> {
+    let rr = marker.get("recovery_cycle_reset").and_then(Value::as_object)?;
+    let rr_first_ts = val_to_f64(rr.get("candidate_first_ts"));
+    let marker_first_ts = val_to_f64(marker.get("first_ts"));
+    if rr_first_ts <= 0.0
+        || marker_first_ts <= 0.0
+        || (rr_first_ts - marker_first_ts).abs() > TS_EPS
+    {
+        return None;
+    }
+    let rts = val_to_f64(rr.get("reset_ts"));
+    if rts > 0.0 { Some((rr, rts)) } else { None }
+}
+
+pub fn active_marker_recovery_reset_ts(marker: &Value) -> f64 {
+    valid_recovery_cycle_reset_obj(marker).map_or(0.0, |(_, rts)| rts)
+}
+
+pub fn active_marker_recovery_base_tree(marker: &Value) -> String {
+    valid_recovery_cycle_reset_obj(marker)
+        .and_then(|(rr, _)| rr.get("base_tree_oid").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn latch_marker_recovery_reset_with_base(
+    session: &str,
+    expected_first_ts: f64,
+    expected_round_start_msg_id: i64,
+    reset_ts: f64,
+    base_tree_oid: &str,
+) -> bool {
+    if session.trim().is_empty() || expected_first_ts <= 0.0 || reset_ts <= 0.0 {
+        return false;
+    }
+    let clean_base = base_tree_oid.trim().to_string();
+    update_active_marker_locked(
+        session,
+        3.0,
+        Some(expected_first_ts),
+        Some(expected_round_start_msg_id),
+        |fresh, _| {
+            let (cur_ts, prev_cycle) = valid_recovery_cycle_reset_obj(fresh).map_or((0.0, 1), |(rr, rts)| {
+                (
+                    rts,
+                    rr.get("cycle_num")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1),
+                )
+            });
+            if cur_ts >= reset_ts {
+                return false;
+            }
+            let next_cycle = prev_cycle.max(1) + 1;
+            let mut rr = json!({
+                "candidate_first_ts": expected_first_ts,
+                "reset_ts": reset_ts,
+                "cycle_num": next_cycle,
+            });
+            if !clean_base.is_empty() {
+                if let Some(rrobj) = rr.as_object_mut() {
+                    rrobj.insert("base_tree_oid".to_string(), json!(clean_base));
+                }
+            }
+            if let Some(mobj) = fresh.as_object_mut() {
+                mobj.insert("recovery_cycle_reset".to_string(), rr);
+            }
+            true
+        },
+    )
+}
+
+#[cfg(test)]
+pub fn latch_marker_recovery_reset(
+    session: &str,
+    expected_first_ts: f64,
+    expected_round_start_msg_id: i64,
+    reset_ts: f64,
+) -> bool {
+    latch_marker_recovery_reset_with_base(
+        session,
+        expected_first_ts,
+        expected_round_start_msg_id,
+        reset_ts,
+        "",
+    )
+}
+
+pub fn latch_marker_recovery_reset_for_marker_with_base(
+    session: &str,
+    marker: &Value,
+    reset_ts: f64,
+    base_tree_oid: &str,
+) -> bool {
+    let exp_first_ts = val_to_f64(marker.get("first_ts"));
+    let exp_round_seq = val_to_i64(marker.get("round_start_msg_id"));
+    latch_marker_recovery_reset_with_base(
+        session,
+        exp_first_ts,
+        exp_round_seq,
+        reset_ts,
+        base_tree_oid,
+    )
+}
+
 pub fn active_marker_review_root(marker: &Value) -> String {
     let Some(rr) = marker.get("cycle_review_root").and_then(|v| v.as_object()) else {
         return String::new();
@@ -6613,11 +8160,601 @@ pub fn active_marker_review_root(marker: &Value) -> String {
     }
 }
 
+/// Returns normalized prior review roots preserved across deleted-worktree root switches for the active candidate.
+pub fn active_marker_prior_review_roots(marker: &Value) -> Vec<String> {
+    let Some(rr) = marker.get("cycle_review_root").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let rr_first_ts = val_to_f64(rr.get("candidate_first_ts"));
+    let marker_first_ts = val_to_f64(marker.get("first_ts"));
+    if marker_first_ts <= 0.0 || (rr_first_ts - marker_first_ts).abs() > TS_EPS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = rr.get("prior_git_roots").and_then(Value::as_array) {
+        for item in arr {
+            let norm = rio::normalize_path(val_to_str(Some(item)).trim());
+            let fold = rio::fold_path(&norm);
+            if !fold.is_empty() && seen.insert(fold) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Returns candidate-scoped review history roots (active, prior latched, and deleted historical opening/known/path roots) deduplicated by folded path.
+pub fn candidate_review_history_roots(marker: &Value, eff_review_root: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut seen_folds = HashSet::new();
+    let mut push_root = |raw: &str| {
+        let norm = rio::normalize_path(raw.trim());
+        let fold = rio::fold_path(&norm);
+        if !fold.is_empty() && seen_folds.insert(fold) {
+            roots.push(norm);
+        }
+    };
+    push_root(eff_review_root);
+    let active_rr = active_marker_review_root(marker);
+    if !active_rr.is_empty() {
+        push_root(&active_rr);
+    }
+    for old in active_marker_prior_review_roots(marker) {
+        push_root(&old);
+    }
+    let mut push_deleted_hist = |raw: &str| {
+        let norm = rio::normalize_path(raw.trim());
+        let fold = rio::fold_path(&norm);
+        if !fold.is_empty() && !seen_folds.contains(&fold) && !is_live_git_root_dir(&norm) {
+            seen_folds.insert(fold);
+            roots.push(norm);
+        }
+    };
+    let m_gr = val_to_str(marker.get("git_root"));
+    if !m_gr.is_empty() {
+        push_deleted_hist(&m_gr);
+    }
+    let known_roots = known_git_roots_from_marker(marker);
+    for kr in &known_roots {
+        push_deleted_hist(kr);
+    }
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
+    for dpath in durable_paths_from_val(marker.get("paths")) {
+        if let Some(gr) = resolve_enclosing_git_root_cached(&dpath, &known_roots, &mut root_cache) {
+            push_deleted_hist(&gr);
+        }
+    }
+    roots
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewRootGateResult {
     Allowed,
+    IndependentSwarmWorktree,
     Mismatch(String),
     LatchFailed,
+}
+
+pub fn is_open_persistent_marker(marker: &Value) -> bool {
+    is_active_marker(marker) && candidate_class(marker) == WORK_PERSISTENT
+}
+
+pub fn normalize_swarm_workspace_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"');
+    if cfg!(windows) {
+        let b = s.as_bytes();
+        // SAFETY: Antigravity `members.json` encodes Windows workspaces as `/C:/...`; strip only that leading slash before `rio::normalize_path`.
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            s = &s[1..];
+        }
+    }
+    rio::normalize_path(s)
+}
+
+fn marker_remaining_roots_match(marker: &Value, fold_target: &str) -> bool {
+    let m_cwd = val_to_str(marker.get("cwd")).trim().to_string();
+    if !m_cwd.is_empty()
+        && rio::git_toplevel(&m_cwd, false).is_some_and(|gr| rio::fold_path(&gr) == fold_target)
+    {
+        return true;
+    }
+    let known_roots = known_git_roots_from_marker(marker);
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
+    for p in durable_paths_from_val(marker.get("paths")) {
+        let abs_p = resolve_against_cwd(&p, &m_cwd);
+        if resolve_enclosing_git_root_cached(&abs_p, &known_roots, &mut root_cache)
+            .is_some_and(|p_gr| rio::fold_path(&p_gr) == fold_target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_independent_swarm_worker_worktree(session: &str, git_root: &str, marker: &Value) -> bool {
+    if session.trim().is_empty() || git_root.trim().is_empty() {
+        return false;
+    }
+    let fold_target = rio::fold_path(git_root.trim());
+    // SAFETY: Any root already touched by or enclosing the open coordinator candidate (including its cwd, git_root, or sibling paths) must stay bound to the candidate's own review gate, never downgraded to independent markerless mode.
+    let m_gr = val_to_str(marker.get("git_root"));
+    let m_cwd = val_to_str(marker.get("cwd"));
+    let act_rr = active_marker_review_root(marker);
+    if (!m_gr.trim().is_empty() && rio::fold_path(&m_gr) == fold_target)
+        || (!m_cwd.trim().is_empty() && rio::fold_path(&m_cwd) == fold_target)
+        || (!act_rr.is_empty() && rio::fold_path(&act_rr) == fold_target)
+        || known_git_roots_from_marker(marker)
+            .iter()
+            .any(|kr| rio::fold_path(kr) == fold_target)
+    {
+        return false;
+    }
+    let Some(members) = rio::read_swarm_members(&rio::resolve_brain_root(""), session) else {
+        return false;
+    };
+    let target_prefix = format!("{}/", fold_target.trim_end_matches('/'));
+    let mut exact_or_prefix = Vec::new();
+    let mut other_ws = Vec::new();
+    for (name, meta) in &members {
+        if !meta.is_object()
+            || rio::is_swarm_role_member(name, Some(meta))
+            || rio::is_swarm_member_killed(Some(meta))
+        {
+            continue;
+        }
+        let ws_mode = val_to_str(meta.get("workspace_mode")).trim().to_ascii_lowercase();
+        if !matches!(ws_mode.as_str(), "share" | "branch") {
+            continue;
+        }
+        let ws_norm = normalize_swarm_workspace_path(&val_to_str(meta.get("workspace")));
+        if ws_norm.is_empty() || !Path::new(&ws_norm).is_dir() {
+            continue;
+        }
+        let fold_ws = rio::fold_path(&ws_norm);
+        if fold_ws == fold_target || fold_ws.starts_with(&target_prefix) {
+            exact_or_prefix.push(ws_norm);
+        } else {
+            other_ws.push(ws_norm);
+        }
+    }
+    let has_matching_worker = exact_or_prefix.into_iter().chain(other_ws).any(|ws_norm| {
+        let ws_root = rio::git_toplevel(&ws_norm, false)
+            .or_else(|| find_enclosing_git_root(&ws_norm))
+            .unwrap_or(ws_norm);
+        rio::fold_path(&ws_root) == fold_target
+    });
+    has_matching_worker && !marker_remaining_roots_match(marker, &fold_target)
+}
+
+/// Returns whether `root` exists on disk as a live git repository or intact linked worktree.
+pub fn is_live_git_root_dir(root: &str) -> bool {
+    let norm = rio::normalize_path(root.trim());
+    if norm.is_empty() || !Path::new(&norm).is_dir() {
+        return false;
+    }
+    Path::new(&norm).join(".git").is_dir() || is_linked_git_worktree(&norm)
+}
+
+/// Returns the preferred live review root from candidate context, falling back to `review_git_root`.
+pub fn preferred_live_review_root(cctx: &Value) -> String {
+    let rr = val_to_str(cctx.get("review_git_root"));
+    let rr_fold = rio::fold_path(&rr);
+    let mut rr_in_allowed = false;
+    let mut alt_candidates: Vec<String> = Vec::new();
+    if let Some(arr) = cctx.get("review_git_roots").and_then(Value::as_array) {
+        for item in arr {
+            let cand = val_to_str(Some(item));
+            if cand.is_empty() {
+                continue;
+            }
+            let fold = rio::fold_path(&cand);
+            if !rr_fold.is_empty() && fold == rr_fold {
+                rr_in_allowed = true;
+            } else {
+                alt_candidates.push(cand);
+            }
+        }
+    }
+    if alt_candidates.is_empty() || (rr_in_allowed && is_live_git_root_dir(&rr)) {
+        return rr;
+    }
+    for cand in alt_candidates {
+        if is_live_git_root_dir(&cand) {
+            return cand;
+        }
+    }
+    rr
+}
+
+fn single_review_root(root: String) -> (String, Vec<String>) {
+    let list = if root.is_empty() {
+        Vec::new()
+    } else {
+        vec![root.clone()]
+    };
+    (root, list)
+}
+
+fn filter_live_roots<F>(roots: &HashMap<String, String>, is_live: &mut F) -> HashMap<String, String>
+where
+    F: FnMut(&str) -> bool,
+{
+    roots
+        .iter()
+        .filter(|(_, r)| is_live(r))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn default_pool_root(
+    latched_is_hist: bool,
+    latched: &str,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    if latched_is_hist {
+        latched.to_string()
+    } else {
+        fallback()
+    }
+}
+
+fn sorted_root_values(roots: &HashMap<String, String>) -> Vec<String> {
+    let mut vals: Vec<String> = roots.values().cloned().collect();
+    vals.sort();
+    vals
+}
+
+fn top_risk_roots_subset(
+    roots: &HashMap<String, String>,
+    root_max_risk: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    if roots.is_empty() {
+        return HashMap::new();
+    }
+    let vals: Vec<String> = roots
+        .keys()
+        .filter_map(|fgr| root_max_risk.get(fgr).cloned())
+        .collect();
+    if vals.is_empty() {
+        return HashMap::new();
+    }
+    let top = max_risk(&vals);
+    roots
+        .iter()
+        .filter(|(fgr, _)| root_max_risk.get(*fgr).is_some_and(|r| *r == top))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn highest_live_risk_roots_subset<F>(
+    roots: &HashMap<String, String>,
+    root_max_risk: &HashMap<String, String>,
+    is_live: &mut F,
+) -> HashMap<String, String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut tiers: BTreeMap<std::cmp::Reverse<usize>, HashMap<String, String>> = BTreeMap::new();
+    for (fgr, path) in roots {
+        if let Some(risk) = root_max_risk.get(fgr) {
+            tiers
+                .entry(std::cmp::Reverse(risk_rank(risk)))
+                .or_default()
+                .insert(fgr.clone(), path.clone());
+        }
+    }
+    for (_, tier_roots) in tiers {
+        let live_tier = filter_live_roots(&tier_roots, is_live);
+        if !live_tier.is_empty() {
+            return live_tier;
+        }
+    }
+    HashMap::new()
+}
+
+fn select_pool_review_roots(
+    pool: &HashMap<String, String>,
+    latched: &str,
+    preferred: Option<&str>,
+) -> (String, Vec<String>) {
+    if pool.len() == 1 {
+        return single_review_root(pool.values().next().cloned().unwrap_or_default());
+    }
+    if !latched.is_empty() && pool.contains_key(&rio::fold_path(latched)) {
+        return single_review_root(latched.to_string());
+    }
+    let roots = sorted_root_values(pool);
+    let def_root = preferred
+        .filter(|gr| pool.contains_key(&rio::fold_path(gr)))
+        .map(str::to_string)
+        .unwrap_or_else(|| roots.first().cloned().unwrap_or_default());
+    (def_root, roots)
+}
+
+fn select_live_pool_with_fallback(
+    pool: &HashMap<String, String>,
+    latched: &str,
+    latched_fold: &str,
+    latched_is_hist: bool,
+    preferred: Option<&str>,
+) -> (String, Vec<String>) {
+    if !latched_fold.is_empty() && pool.contains_key(latched_fold) {
+        return single_review_root(latched.to_string());
+    }
+    if latched_is_hist {
+        return (latched.to_string(), sorted_root_values(pool));
+    }
+    select_pool_review_roots(pool, "", preferred)
+}
+
+fn resolve_single_root_or_live_fallback<F>(
+    root: String,
+    latched: &str,
+    latched_fold: &str,
+    all_edited_roots: &HashMap<String, String>,
+    root_max_risk: &HashMap<String, String>,
+    is_live: &mut F,
+) -> (String, Vec<String>)
+where
+    F: FnMut(&str) -> bool,
+{
+    if is_live(&root) {
+        return single_review_root(root);
+    }
+    let top_live = highest_live_risk_roots_subset(all_edited_roots, root_max_risk, is_live);
+    if !latched_fold.is_empty() && top_live.contains_key(latched_fold) {
+        return single_review_root(latched.to_string());
+    }
+    if !top_live.is_empty() {
+        return (root, sorted_root_values(&top_live));
+    }
+    single_review_root(root)
+}
+
+fn resolve_candidate_review_roots(
+    marker: &Value,
+    items: &[(String, Value, String)],
+    known_roots: &[String],
+    git_root_opt: Option<&str>,
+) -> (String, Vec<String>) {
+    // INVARIANT: Bind Codex review lookup to the unique review-requiring edited worktree root (so a STANDARD worktree can never approve a HIGH one), falling back to remaining live edited roots when the pinned or opening worktree has been removed from disk so deleted historical worktrees never deadlock live reviews.
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut review_roots: HashMap<String, String> = HashMap::new();
+    let mut all_edited_roots: HashMap<String, String> = HashMap::new();
+    let mut root_max_risk: HashMap<String, String> = HashMap::new();
+    for (abs_p, p_pol, p_risk) in items {
+        if let Some(gr) = resolve_enclosing_git_root_cached(abs_p, known_roots, &mut root_cache) {
+            let fgr = rio::fold_path(&gr);
+            all_edited_roots
+                .entry(fgr.clone())
+                .or_insert_with(|| gr.clone());
+            root_max_risk
+                .entry(fgr.clone())
+                .and_modify(|cur| *cur = max_risk(&[cur.clone(), p_risk.clone()]))
+                .or_insert_with(|| p_risk.clone());
+            if requires_review(p_risk, Some(p_pol)) {
+                review_roots.entry(fgr).or_insert(gr);
+            }
+        }
+    }
+    let mut live_cache: HashMap<String, bool> = HashMap::new();
+    let mut is_live_root = |r: &str| -> bool {
+        let fold = rio::fold_path(r.trim());
+        if fold.is_empty() {
+            return false;
+        }
+        *live_cache
+            .entry(fold)
+            .or_insert_with(|| is_live_git_root_dir(r))
+    };
+    let latched = active_marker_review_root(marker);
+    let latched_fold = rio::fold_path(&latched);
+    if review_roots.len() == 1 {
+        let r0 = review_roots.values().next().cloned().unwrap_or_default();
+        return resolve_single_root_or_live_fallback(
+            r0,
+            &latched,
+            &latched_fold,
+            &all_edited_roots,
+            &root_max_risk,
+            &mut is_live_root,
+        );
+    }
+    if review_roots.len() > 1 {
+        let latched_is_hist_root = !latched_fold.is_empty()
+            && (review_roots.contains_key(&latched_fold)
+                || git_root_opt.is_some_and(|gr| rio::fold_path(gr) == latched_fold));
+        let mut live_pool = filter_live_roots(&review_roots, &mut is_live_root);
+        if !live_pool.is_empty() {
+            let live_git_root_opt = git_root_opt.filter(|gr| is_live_root(gr));
+            if let Some(live_gr) = live_git_root_opt {
+                live_pool.insert(rio::fold_path(live_gr), live_gr.to_string());
+            }
+            return select_live_pool_with_fallback(
+                &live_pool,
+                &latched,
+                &latched_fold,
+                latched_is_hist_root,
+                live_git_root_opt,
+            );
+        }
+        let top_live =
+            highest_live_risk_roots_subset(&all_edited_roots, &root_max_risk, &mut is_live_root);
+        if !latched_fold.is_empty() && top_live.contains_key(&latched_fold) {
+            return single_review_root(latched);
+        }
+        let hist_default = default_pool_root(latched_is_hist_root, &latched, || {
+            git_root_opt.unwrap_or_default().to_string()
+        });
+        return if !top_live.is_empty() {
+            (hist_default, sorted_root_values(&top_live))
+        } else {
+            single_review_root(hist_default)
+        };
+    }
+    let max_risk_roots = top_risk_roots_subset(&all_edited_roots, &root_max_risk);
+    if max_risk_roots.len() == 1 {
+        let r0 = max_risk_roots.values().next().cloned().unwrap_or_default();
+        return resolve_single_root_or_live_fallback(
+            r0,
+            &latched,
+            &latched_fold,
+            &all_edited_roots,
+            &root_max_risk,
+            &mut is_live_root,
+        );
+    }
+    if max_risk_roots.len() > 1 {
+        let latched_in_max = !latched_fold.is_empty() && max_risk_roots.contains_key(&latched_fold);
+        let live_max_risk_roots = filter_live_roots(&max_risk_roots, &mut is_live_root);
+        if !live_max_risk_roots.is_empty() {
+            return select_live_pool_with_fallback(
+                &live_max_risk_roots,
+                &latched,
+                &latched_fold,
+                latched_in_max,
+                git_root_opt,
+            );
+        }
+        let top_live =
+            highest_live_risk_roots_subset(&all_edited_roots, &root_max_risk, &mut is_live_root);
+        if !latched_fold.is_empty() && top_live.contains_key(&latched_fold) {
+            return single_review_root(latched);
+        }
+        if !top_live.is_empty() {
+            let def_root = default_pool_root(latched_in_max, &latched, || {
+                select_pool_review_roots(&max_risk_roots, "", git_root_opt).0
+            });
+            return (def_root, sorted_root_values(&top_live));
+        }
+        return select_pool_review_roots(&max_risk_roots, &latched, git_root_opt);
+    }
+    single_review_root(git_root_opt.unwrap_or_default().to_string())
+}
+
+enum ReviewRootEval {
+    AllowedNoWrite,
+    AllowedAlreadyLatched,
+    AllowedNeedsLatch,
+    Mismatch(String),
+    Unallowed { cctx: Value },
+}
+
+fn evaluate_review_root_for_marker(marker: &Value, fold_target: &str) -> ReviewRootEval {
+    let cctx = resolve_candidate_context(marker, false);
+    let exp_rr = val_to_str(cctx.get("review_git_root"));
+    let (allowed_len, allowed_folds): (usize, HashSet<String>) = cctx
+        .get("review_git_roots")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let folds = arr
+                .iter()
+                .map(|r| rio::fold_path(&val_to_str(Some(r))))
+                .collect();
+            (arr.len(), folds)
+        })
+        .unwrap_or_else(|| (0, HashSet::new()));
+    if allowed_folds.is_empty() {
+        return ReviewRootEval::AllowedNoWrite;
+    }
+    if !allowed_folds.contains(fold_target) {
+        return ReviewRootEval::Unallowed { cctx };
+    }
+    let cur_rr = active_marker_review_root(marker);
+    let cur_fold = rio::fold_path(&cur_rr);
+    // INVARIANT: Single-root candidates targeting `exp_rr` need no latch write, avoiding lock contention and marker churn on the hot path.
+    if allowed_len == 1
+        && rio::fold_path(&exp_rr) == fold_target
+        && (cur_rr.is_empty() || cur_fold == fold_target)
+    {
+        return ReviewRootEval::AllowedNoWrite;
+    }
+    if !cur_rr.is_empty() && allowed_folds.contains(&cur_fold) {
+        if cur_fold != fold_target {
+            return ReviewRootEval::Mismatch(cur_rr);
+        }
+        return ReviewRootEval::AllowedAlreadyLatched;
+    }
+    ReviewRootEval::AllowedNeedsLatch
+}
+
+fn resolve_unallowed_review_root(
+    session: &str,
+    norm_root: &str,
+    marker: &Value,
+    cctx: &Value,
+) -> ReviewRootGateResult {
+    if is_independent_swarm_worker_worktree(session, norm_root, marker) {
+        ReviewRootGateResult::IndependentSwarmWorktree
+    } else {
+        ReviewRootGateResult::Mismatch(preferred_live_review_root(cctx))
+    }
+}
+
+fn classify_open_marker_review_root(
+    session: &str,
+    norm_root: &str,
+    marker: &Value,
+) -> ReviewRootGateResult {
+    let fold_target = rio::fold_path(norm_root);
+    match evaluate_review_root_for_marker(marker, &fold_target) {
+        ReviewRootEval::AllowedNoWrite
+        | ReviewRootEval::AllowedAlreadyLatched
+        | ReviewRootEval::AllowedNeedsLatch => ReviewRootGateResult::Allowed,
+        ReviewRootEval::Mismatch(cur_rr) => ReviewRootGateResult::Mismatch(cur_rr),
+        ReviewRootEval::Unallowed { cctx } => {
+            resolve_unallowed_review_root(session, norm_root, marker, &cctx)
+        }
+    }
+}
+
+/// Read-only preflight checking whether `git_root` is admissible for `session` without mutating marker state.
+pub fn check_review_root_for_session(session: &str, git_root: &str) -> ReviewRootGateResult {
+    let norm_root = rio::normalize_path(git_root.trim());
+    if session.trim().is_empty() || norm_root.is_empty() {
+        return ReviewRootGateResult::Allowed;
+    }
+    let Some(marker) = read_active_marker_with_pending(session) else {
+        return ReviewRootGateResult::Allowed;
+    };
+    if !is_open_persistent_marker(&marker) {
+        return ReviewRootGateResult::Allowed;
+    }
+    classify_open_marker_review_root(session, &norm_root, &marker)
+}
+
+#[cfg(test)]
+pub(crate) fn classify_review_root_for_marker(
+    session: &str,
+    git_root: &str,
+    marker: &Value,
+) -> ReviewRootGateResult {
+    if !is_open_persistent_marker(marker) {
+        return ReviewRootGateResult::Allowed;
+    }
+    let norm_root = rio::normalize_path(git_root.trim());
+    classify_open_marker_review_root(session, &norm_root, marker)
+}
+
+pub fn is_independent_swarm_worktree_for_session(session: &str, git_root: &str) -> bool {
+    let norm_root = rio::normalize_path(git_root.trim());
+    if session.trim().is_empty() || norm_root.is_empty() {
+        return false;
+    }
+    let Some(marker) = read_active_marker_with_pending(session) else {
+        return false;
+    };
+    if !is_open_persistent_marker(&marker)
+        || !is_independent_swarm_worker_worktree(session, &norm_root, &marker)
+    {
+        return false;
+    }
+    let fold_target = rio::fold_path(&norm_root);
+    matches!(
+        evaluate_review_root_for_marker(&marker, &fold_target),
+        ReviewRootEval::Unallowed { .. }
+    )
 }
 
 pub fn validate_and_latch_review_root(
@@ -6625,83 +8762,108 @@ pub fn validate_and_latch_review_root(
     expected_first_ts: Option<f64>,
     git_root: &str,
 ) -> ReviewRootGateResult {
+    enum LockOutcome {
+        Done(ReviewRootGateResult),
+        CheckSwarm { fresh: Value, cctx: Value },
+    }
     let norm_root = rio::normalize_path(git_root.trim());
     if session.trim().is_empty() || norm_root.is_empty() {
         return ReviewRootGateResult::Allowed;
     }
+    if expected_first_ts.is_none() && is_independent_swarm_worktree_for_session(session, &norm_root) {
+        return ReviewRootGateResult::IndependentSwarmWorktree;
+    }
     let fold_target = rio::fold_path(&norm_root);
     let skey = rio::safe_key(session, "default");
     let mpath = marker_path(&skey);
-    rio::with_file_lock(&marker_lock_path(&skey), 5.0, 30.0, |locked| {
+    let outcome = rio::with_file_lock(&marker_lock_path(&skey), 5.0, 30.0, |locked| {
         if !locked {
-            return ReviewRootGateResult::LatchFailed;
+            return LockOutcome::Done(ReviewRootGateResult::LatchFailed);
         }
         let raw = rio::read_json(&mpath);
         let (merged_opt, consumed_ids) = apply_pending_marker_deltas(&skey, raw.as_ref());
         let Some(mut fresh) = merged_opt else {
-            return ReviewRootGateResult::Allowed;
+            return LockOutcome::Done(ReviewRootGateResult::Allowed);
         };
-        if !fresh.is_object()
-            || json_truthy(fresh.get("closed"))
-            || candidate_class(&fresh) != WORK_PERSISTENT
-        {
-            return ReviewRootGateResult::Allowed;
+        if !is_open_persistent_marker(&fresh) {
+            return LockOutcome::Done(ReviewRootGateResult::Allowed);
         }
         let live_first_ts = val_to_f64(fresh.get("first_ts"));
         if live_first_ts <= 0.0 {
-            return ReviewRootGateResult::LatchFailed;
+            return LockOutcome::Done(ReviewRootGateResult::LatchFailed);
         }
         if let Some(exp_fts) = expected_first_ts {
             if (live_first_ts - exp_fts).abs() > TS_EPS {
-                return ReviewRootGateResult::LatchFailed;
+                return LockOutcome::Done(ReviewRootGateResult::LatchFailed);
             }
         }
-        // SAFETY: Validate allowed review roots and latch `cycle_review_root` atomically under `marker_lock_path` so concurrent multi-worktree reviews cannot race past the latch; replace any stale latch whose root fell out of the current max-risk allowed set.
-        let cctx = resolve_candidate_context(&fresh, false);
-        let allowed = cctx
-            .get("review_git_roots")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if allowed.is_empty() {
-            return ReviewRootGateResult::Allowed;
-        }
-        let allowed_folds: HashSet<String> = allowed
-            .iter()
-            .map(|r| rio::fold_path(&val_to_str(Some(r))))
-            .collect();
-        if !allowed_folds.contains(&fold_target) {
-            return ReviewRootGateResult::Mismatch(val_to_str(cctx.get("review_git_root")));
-        }
-        if allowed.len() == 1 {
-            return ReviewRootGateResult::Allowed;
-        }
-        let cur_rr = active_marker_review_root(&fresh);
-        if !cur_rr.is_empty() && allowed_folds.contains(&rio::fold_path(&cur_rr)) {
-            if rio::fold_path(&cur_rr) != fold_target {
-                return ReviewRootGateResult::Mismatch(cur_rr);
+        // SAFETY: Validate allowed review roots and latch `cycle_review_root` atomically under `marker_lock_path` so concurrent multi-worktree reviews cannot race past the lock; release the lock before probing external swarm worktrees or computing live fallback hints.
+        match evaluate_review_root_for_marker(&fresh, &fold_target) {
+            ReviewRootEval::AllowedNoWrite => {
+                return LockOutcome::Done(ReviewRootGateResult::Allowed);
             }
-            if consumed_ids.is_empty() {
-                return ReviewRootGateResult::Allowed;
+            ReviewRootEval::Mismatch(cur_rr) => {
+                return LockOutcome::Done(ReviewRootGateResult::Mismatch(cur_rr));
             }
-        } else if let Some(mobj) = fresh.as_object_mut() {
-            mobj.insert(
-                "cycle_review_root".to_string(),
-                json!({
-                    "candidate_first_ts": live_first_ts,
-                    "git_root": norm_root,
-                }),
-            );
+            ReviewRootEval::Unallowed { cctx } => {
+                return LockOutcome::CheckSwarm { fresh, cctx };
+            }
+            ReviewRootEval::AllowedAlreadyLatched => {
+                if consumed_ids.is_empty() {
+                    return LockOutcome::Done(ReviewRootGateResult::Allowed);
+                }
+            }
+            ReviewRootEval::AllowedNeedsLatch => {
+                let mut prior_roots: Vec<String> = Vec::new();
+                let mut seen_folds: HashSet<String> = HashSet::new();
+                seen_folds.insert(fold_target.clone());
+                let mut push_prior = |raw: &str| {
+                    let norm = rio::normalize_path(raw.trim());
+                    let fold = rio::fold_path(&norm);
+                    if !fold.is_empty() && seen_folds.insert(fold) {
+                        prior_roots.push(norm);
+                    }
+                };
+                for old in active_marker_prior_review_roots(&fresh) {
+                    push_prior(&old);
+                }
+                let prev_rr = active_marker_review_root(&fresh);
+                if !prev_rr.is_empty() {
+                    push_prior(&prev_rr);
+                }
+                if prior_roots.len() > 16 {
+                    let drop_n = prior_roots.len() - 16;
+                    prior_roots.drain(0..drop_n);
+                }
+                if let Some(mobj) = fresh.as_object_mut() {
+                    let mut latch = json!({
+                        "candidate_first_ts": live_first_ts,
+                        "git_root": norm_root,
+                    });
+                    if !prior_roots.is_empty() {
+                        if let Some(lobj) = latch.as_object_mut() {
+                            lobj.insert("prior_git_roots".to_string(), json!(prior_roots));
+                        }
+                    }
+                    mobj.insert("cycle_review_root".to_string(), latch);
+                }
+            }
         }
         if rio::write_json(&mpath, &fresh).is_ok() {
             if !consumed_ids.is_empty() {
                 ack_pending_marker_deltas(&skey, &consumed_ids);
             }
-            ReviewRootGateResult::Allowed
+            LockOutcome::Done(ReviewRootGateResult::Allowed)
         } else {
-            ReviewRootGateResult::LatchFailed
+            LockOutcome::Done(ReviewRootGateResult::LatchFailed)
         }
-    })
+    });
+    match outcome {
+        LockOutcome::Done(res) => res,
+        LockOutcome::CheckSwarm { fresh, cctx } => {
+            resolve_unallowed_review_root(session, &norm_root, &fresh, &cctx)
+        }
+    }
 }
 
 pub fn active_marker_declared_risk(marker: &Value) -> String {
@@ -6730,38 +8892,16 @@ pub fn latch_marker_declared_risk(
     if session.trim().is_empty() || !is_valid_risk(&risk_up) {
         return false;
     }
-    let skey = rio::safe_key(session, "default");
-    let mpath = marker_path(&skey);
-    rio::with_file_lock(&marker_lock_path(&skey), 5.0, 30.0, |locked| {
-        if !locked {
-            return false;
-        }
-        let raw = rio::read_json(&mpath);
-        let (merged_opt, consumed_ids) = apply_pending_marker_deltas(&skey, raw.as_ref());
-        let Some(mut fresh) = merged_opt else {
-            return false;
-        };
-        if !fresh.is_object() || json_truthy(fresh.get("closed")) {
-            return false;
-        }
+    update_active_marker_locked(session, 5.0, expected_first_ts, None, |fresh, live_first_ts| {
         // SAFETY: Bind cycle-escalated risk (`--xhigh` or cycle receipt) inside `marker.json` under `marker_lock_path` to `candidate_first_ts` so concurrent candidate turnover never inherits a stale cycle's risk.
-        let live_first_ts = val_to_f64(fresh.get("first_ts"));
-        if live_first_ts <= 0.0 {
-            return false;
-        }
-        if let Some(exp_fts) = expected_first_ts {
-            if (live_first_ts - exp_fts).abs() > TS_EPS {
-                return false;
-            }
-        }
-        let cur_risk = active_marker_declared_risk(&fresh);
+        let cur_risk = active_marker_declared_risk(fresh);
         let merged_risk = if cur_risk.is_empty() {
             risk_up
         } else {
             max_risk(&[cur_risk.clone(), risk_up])
         };
-        if cur_risk == merged_risk && consumed_ids.is_empty() {
-            return true;
+        if cur_risk == merged_risk {
+            return false;
         }
         if let Some(mobj) = fresh.as_object_mut() {
             mobj.insert(
@@ -6772,13 +8912,7 @@ pub fn latch_marker_declared_risk(
                 }),
             );
         }
-        if rio::write_json(&mpath, &fresh).is_ok() {
-            if !consumed_ids.is_empty() {
-                ack_pending_marker_deltas(&skey, &consumed_ids);
-            }
-            return true;
-        }
-        false
+        true
     })
 }
 
@@ -7228,30 +9362,53 @@ pub fn research_status_between(
     ResearchWindowStatus::Incomplete
 }
 
+enum SwarmWorkerReviewKind {
+    Review,
+    Candidate { is_simplify: bool },
+    NonReview,
+}
+
+fn classify_swarm_worker_with_brief(
+    name: &str,
+    meta: Option<&Value>,
+    brief: &str,
+) -> SwarmWorkerReviewKind {
+    let low = name.trim().to_ascii_lowercase();
+    if is_simplify_worker_name(&low) {
+        if !brief.contains(SIMPLIFY_FIXED_LENS_MARKER_PREFIX)
+            && !brief.trim().is_empty()
+            && is_review_brief_hint(brief)
+        {
+            return SwarmWorkerReviewKind::Review;
+        }
+        return SwarmWorkerReviewKind::Candidate { is_simplify: true };
+    }
+    if is_review_worker_name_low(&low) {
+        return SwarmWorkerReviewKind::Review;
+    }
+    let mdl = worker_meta_model(meta);
+    match classify_review_model(&mdl) {
+        ReviewModelClass::OpusHigh => SwarmWorkerReviewKind::Review,
+        ReviewModelClass::NonReview => SwarmWorkerReviewKind::NonReview,
+        ReviewModelClass::UnsetOrInherit | ReviewModelClass::OtherGateReview => {
+            if !brief.trim().is_empty() && is_review_brief_hint(brief) {
+                SwarmWorkerReviewKind::Review
+            } else {
+                SwarmWorkerReviewKind::Candidate { is_simplify: false }
+            }
+        }
+    }
+}
+
 pub fn is_review_swarm_worker_with_brief(
     name: &str,
     meta: Option<&Value>,
     brief: &str,
 ) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    if is_simplify_worker_name(&low) {
-        if brief.contains(SIMPLIFY_FIXED_LENS_MARKER_PREFIX) {
-            return false;
-        }
-        return !brief.trim().is_empty() && is_review_worker_hint(name, brief);
-    }
-    let mdl = meta
-        .and_then(|m| {
-            m.get("model")
-                .or_else(|| m.get("applied_model"))
-                .or_else(|| m.get("desired_model"))
-        })
-        .map(|v| val_to_str(Some(v)).trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if mdl == OPUS_HIGH_MODEL || is_review_worker_name(&low) {
-        return true;
-    }
-    !brief.trim().is_empty() && is_review_worker_hint(name, brief)
+    matches!(
+        classify_swarm_worker_with_brief(name, meta, brief),
+        SwarmWorkerReviewKind::Review
+    )
 }
 
 pub fn extract_worker_scoped_brief(
@@ -7847,9 +10004,8 @@ pub fn active_review_workers_with_members(
     session: &str,
     members: &Map<String, Value>,
 ) -> Vec<String> {
-    let known_workers = rio::swarm_worker_names(members);
     let mut alive: Vec<String> = Vec::new();
-    let mut candidates: Vec<(&str, &Value)> = Vec::new();
+    let mut candidates: Vec<(&str, bool)> = Vec::new();
     for (name, meta) in members {
         if !meta.is_object()
             || rio::is_swarm_role_member(name, Some(meta))
@@ -7857,49 +10013,51 @@ pub fn active_review_workers_with_members(
         {
             continue;
         }
-        let meta_brief = val_to_str(meta.get("brief"));
-        if is_review_swarm_worker_with_brief(name, Some(meta), &meta_brief) {
-            alive.push(name.clone());
-        } else {
-            candidates.push((name.as_str(), meta));
+        let meta_brief = meta.get("brief").and_then(Value::as_str).unwrap_or("");
+        match classify_swarm_worker_with_brief(name, Some(meta), meta_brief) {
+            SwarmWorkerReviewKind::Review => alive.push(name.clone()),
+            SwarmWorkerReviewKind::Candidate { is_simplify } => {
+                candidates.push((name.as_str(), is_simplify));
+            }
+            SwarmWorkerReviewKind::NonReview => {}
         }
     }
     if !candidates.is_empty() {
+        let known_workers = rio::swarm_worker_names(members);
         let total_cands = candidates.len();
         let mut flagged = vec![false; total_cands];
         let mut flagged_count = 0usize;
         // INVARIANT: Scan `board.jsonl` in a single O(1)-memory streaming pass with early exit once every live candidate is classified.
         for_each_swarm_board_row(brain_root, session, |_orig_ord, bp| {
-            let poster = val_to_str(bp.get("agent"));
-            let btext = val_to_str(bp.get("text"));
+            let poster = bp.get("agent").and_then(Value::as_str).unwrap_or("");
+            let btext = bp.get("text").and_then(Value::as_str).unwrap_or("");
             if btext.trim().is_empty() {
                 return true;
             }
             if poster == "coordinator" {
-                let mentions_all = rio::text_contains_mention(&btext, "all");
-                for (c_idx, &(cname, cmeta)) in candidates.iter().enumerate() {
+                let mentions_all = rio::text_contains_mention(btext, "all");
+                for (c_idx, &(cname, is_simplify)) in candidates.iter().enumerate() {
                     if flagged[c_idx]
-                        || (!mentions_all && !rio::text_mentions_swarm_worker(&btext, cname))
+                        || (!mentions_all && !rio::text_mentions_swarm_worker(btext, cname))
                     {
                         continue;
                     }
-                    let scoped = extract_worker_scoped_brief(&btext, cname, &known_workers);
+                    let scoped = extract_worker_scoped_brief(btext, cname, &known_workers);
                     if !scoped.is_empty()
-                        && is_review_swarm_worker_with_brief(cname, Some(cmeta), &scoped)
+                        && (!is_simplify || !scoped.contains(SIMPLIFY_FIXED_LENS_MARKER_PREFIX))
+                        && is_review_brief_hint(&scoped)
                     {
                         flagged[c_idx] = true;
                         flagged_count += 1;
                     }
                 }
-            } else {
-                for (c_idx, &(cname, _cmeta)) in candidates.iter().enumerate() {
-                    if flagged[c_idx] {
-                        continue;
-                    }
-                    if poster == cname && extract_review_decision(&btext).0.is_some() {
-                        flagged[c_idx] = true;
-                        flagged_count += 1;
-                    }
+            } else if let Some(c_idx) = candidates
+                .iter()
+                .position(|&(cname, _)| cname == poster)
+            {
+                if !flagged[c_idx] && extract_review_decision(btext).0.is_some() {
+                    flagged[c_idx] = true;
+                    flagged_count += 1;
                 }
             }
             flagged_count < total_cands
@@ -7960,6 +10118,28 @@ mod tests {
         assert_eq!(op["kind"], "operational");
         assert_eq!(op["precheck"], "checked ps");
         assert_eq!(op["effect"], "restarted worker");
+
+        for empty_hdr in [
+            "[gate] verified:",
+            "[gate] verified:   ",
+            "[gate] operational:",
+            "[gate] no-change:",
+            "[gate] pr-ready:",
+            "[gate] draft-blocked:",
+            "[gate] anomaly-reported:",
+        ] {
+            let r = parse_terminal_receipt(empty_hdr)
+                .unwrap_or_else(|| panic!("empty-body `{}` must parse as malformed, not None", empty_hdr));
+            assert_eq!(r["kind"], "malformed", "expected malformed for `{}`: {:?}", empty_hdr, r);
+            assert!(
+                !val_to_str(r.get("expected")).trim().is_empty(),
+                "expected non-empty guidance for `{}`: {:?}",
+                empty_hdr,
+                r
+            );
+        }
+        let empty_misplaced = parse_terminal_receipt("[gate] verified:\nextra trailing line").unwrap();
+        assert_eq!(empty_misplaced["kind"], "misplaced");
     }
 
     #[test]
@@ -8007,6 +10187,78 @@ mod tests {
             "neon-audit",
             "Audit auth. Return VERDICT: APPROVED or REVISE. Do NOT edit files."
         ));
+        for reported_remediation in [
+            "Track 4 (#752, Draft MR !1599) Round 3 (cwg-9375d6c1111d) returned `VERDICT: REVISE` with 2 blocking findings on commit 098041d65:",
+            "Codex --closure Pass 1 (cwg-43172f1d2c69) вернул `CLOSURE_VALIDATION: BLOCKED` по 1 конкретному сценарию",
+            "устрани замечания visual-qa-reviewer (`VERDICT: NEEDS_WORK` по скриншотам Track 5):",
+            "Fix 2 findings from Round 3 (`VERDICT: REVISE`) on MR !1599",
+            "устрани замечания codex (`VERDICT: REVISE` по Track 4)",
+            "Round 2 ended in VERDICT: REVISE",
+            "Fix findings from VERDICT: REVISE",
+            "Исправь ошибки после VERDICT: REVISE",
+            "Исправь замечания (Codex Round 3: «VERDICT: REVISE»).",
+            "Исправь замечания (Track 4, Codex Round 3: «VERDICT: REVISE»).",
+            "Исправь замечания (по Track 4, «VERDICT: REVISE»).",
+            "Исправь замечания — Codex Round 3: «VERDICT: REVISE».",
+            "Fix findings [Codex R3: VERDICT: REVISE] in src/gate.rs.",
+            "Проверь и исправь замечания (VERDICT: REVISE).",
+            "По замечаниям ревью (VERDICT: REVISE) доработай код.",
+            "Проверь замечания (VERDICT: REVISE) и исправь код.",
+            "Проверь замечания (VERDICT: REVISE). Исправь код и прогони тесты.",
+            "Check findings (VERDICT: REVISE) and fix the code.",
+            "Check findings (VERDICT: REVISE), fix the code.",
+            "Перепроверь исправление (Codex Round 3: «VERDICT: REVISE»).",
+            "Fix the race found in the previous review. Round 3: “VERDICT: REVISE” when two workers start at once.",
+            "Fix the race found in the previous review. Round 3: “VERDICT: REVISE” if two workers start at once.",
+            "Исправь гонку из прошлого ревью. Раунд 3: «VERDICT: REVISE», когда два воркера стартуют одновременно.",
+            "Re-verify the fix. Round 3: “VERDICT: REVISE” when two workers start at once.",
+            "Inspect the failure in Round 3: VERDICT: REVISE — fix the race.",
+            "Check findings (VERDICT: REVISE), list which tests failed and then fix the code.",
+            "Check findings (VERDICT: REVISE), list which tests failed to pass and fix the code.",
+            "Проверь замечания (VERDICT: REVISE), перечисли какие тесты упали и исправь код.",
+        ] {
+            assert!(
+                !is_review_worker_hint("neon-remediator", reported_remediation),
+                "remediation citation must NOT trigger review hint: {}",
+                reported_remediation
+            );
+        }
+        for actual_review in [
+            "Review the diff from HEAD and return `VERDICT: APPROVED` or `VERDICT: REVISE`.",
+            "Check what the handler returned and emit VERDICT: APPROVED",
+            "Codex returned `VERDICT: REVISE` and now re-audit the fix and return `VERDICT: APPROVED`",
+            "Audit auth (VERDICT: APPROVED or REVISE)",
+            "Перепроверь исправление (VERDICT: REVISE, если остался блокер).",
+            "@neon-audit Перепроверь исправление (VERDICT: REVISE, если остался блокер).",
+            "Перепроверь правку в src/gate.rs (VERDICT: REVISE, если остался блокер).",
+            "Re-verify the fix (VERDICT: REVISE if blocker remains).",
+            "Перепроверь исправление (верни VERDICT: REVISE, если остался блокер).",
+            "Повтори ревью фикса (VERDICT: REVISE, если остался блокер).",
+            "Re-verify the fix (Round 4: VERDICT: REVISE if a blocker remains).",
+            "@neon-audit Re-verify the fix (Round 4: VERDICT: REVISE if a blocker remains).",
+            "Перепроверь исправление (Раунд 4: VERDICT: REVISE, если остался блокер).",
+            "Re-verify the fix (Round 4: VERDICT: REVISE or APPROVED).",
+            "Re-verify the fix (Round 4: VERDICT: REVISE if a blocker remains). Do not edit files.",
+            "Перепроверь исправление (VERDICT: REVISE, если остался блокер). Если найдёшь баг, опиши что исправить.",
+            "Re-verify the fix. Round 4: VERDICT: REVISE if a blocker remains.",
+            "Re-verify the fix (VERDICT: REVISE if a blocker remains). If you find a blocker, list which files to edit.",
+            "@neon-audit Re-verify the fix (VERDICT: REVISE if a blocker remains). If you find a blocker, list which files to edit.",
+            "Re-verify the fix (VERDICT: REVISE if a blocker remains). If broken, explain how to fix or refactor the handler.",
+            "Перепроверь исправление (VERDICT: REVISE, если остался блокер). Если найдёшь блокер, перечисли, какие файлы нужно отредактировать.",
+            "Re-verify the fix. Round 4: `VERDICT: REVISE` if a blocker remains.",
+            "Re-verify the fix (Round 4: VERDICT: REVISE when a blocker remains).",
+            "@neon-audit Re-verify the fix (Round 4: VERDICT: REVISE when a blocker remains).",
+            "Перепроверь исправление (Раунд 4: VERDICT: REVISE, когда остаётся блокер).",
+            "Re-verify the fix (VERDICT: REVISE if a blocker remains). List which files to edit and update.",
+            "Re-verify the fix (VERDICT: REVISE if a blocker remains). List what could regress in the next update.",
+            "Перепроверь исправление (VERDICT: REVISE, если остался блокер). Если найдёшь блокер, перечисли, какие файлы и функции нужно отредактировать.",
+        ] {
+            assert!(
+                is_review_worker_hint("neon-audit", actual_review),
+                "actual review prompt must still trigger review hint: {}",
+                actual_review
+            );
+        }
         assert!(is_review_worker_name("adversarial-check"));
         assert!(review_escalation_chain("HIGH").contains(NEON_XHIGH_MODEL));
         assert!(!review_escalation_chain("XHIGH").contains(NEON_XHIGH_MODEL));
@@ -8034,6 +10286,28 @@ mod tests {
             "neon-builder",
             Some(&neon_meta),
             "Do not emit VERDICT:"
+        ));
+        let helium_builder_meta = json!({
+            "role": "worker",
+            "model": HELIUM_HIGH_MODEL,
+            "workspace_mode": "share",
+            "killed": false
+        });
+        assert!(!is_review_swarm_worker_with_brief(
+            "wechat-egress-3",
+            Some(&helium_builder_meta),
+            "Return VERDICT: REVISE fixes from Round 3"
+        ));
+        let opus_meta = json!({"role": "worker", "model": OPUS_HIGH_MODEL, "killed": false});
+        assert!(is_review_swarm_worker_with_brief(
+            "opus-helper",
+            Some(&opus_meta),
+            "Inspect code"
+        ));
+        assert!(is_review_swarm_worker_with_brief(
+            "review-custom",
+            Some(&helium_builder_meta),
+            "Inspect code"
         ));
 
         let scoped_multi = extract_worker_scoped_brief(
@@ -8288,7 +10562,16 @@ mod tests {
                     "neon-trailing": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
                     "test-author": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
                     "neon-builder": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
-                    "neon-killed": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": true, "brief": "Reply VERDICT: REVISE"}
+                    "neon-killed": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": true, "brief": "Reply VERDICT: REVISE"},
+                    "neon-remediator": {"role": "worker", "model": NEON_XHIGH_MODEL, "workspace_mode": "share", "killed": false},
+                    "neon-recheck": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
+                    "neon-round4-audit": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
+                    "neon-check-and-fix": {"role": "worker", "model": NEON_XHIGH_MODEL, "workspace_mode": "share", "killed": false},
+                    "neon-list-files": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
+                    "neon-race-fix": {"role": "worker", "model": NEON_XHIGH_MODEL, "workspace_mode": "share", "killed": false},
+                    "neon-when-blocker": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false},
+                    "neon-list-then-fix": {"role": "worker", "model": NEON_XHIGH_MODEL, "workspace_mode": "share", "killed": false},
+                    "wechat-egress-3": {"role": "worker", "model": HELIUM_HIGH_MODEL, "workspace_mode": "share", "killed": false}
                 }
             })
             .to_string(),
@@ -8300,6 +10583,17 @@ mod tests {
                 json!({"seq": 1, "agent": "coordinator", "text": "@neon-audit Return VERDICT: APPROVED\n@test-author Report test results"}),
                 json!({"seq": 2, "agent": "coordinator", "text": "@neon-builder Implement UI. Do not emit VERDICT:"}),
                 json!({"seq": 3, "agent": "coordinator", "text": "Повтори ревью и верни VERDICT: APPROVED или REVISE, @neon-trailing"}),
+                json!({"seq": 4, "agent": "coordinator", "text": "@wechat-egress-3 Track 4 (#752, Draft MR !1599) Round 3 (cwg-9375d6c1111d) returned `VERDICT: REVISE` with 2 blocking findings on commit 098041d65:"}),
+                json!({"seq": 5, "agent": "wechat-egress-3", "text": "@coordinator [done] Addressed VERDICT: REVISE findings and pushed commit."}),
+                json!({"seq": 6, "agent": "coordinator", "text": "@neon-remediator Codex --closure Pass 1 вернул `CLOSURE_VALIDATION: BLOCKED` по 1 сценарию — исправь код."}),
+                json!({"seq": 7, "agent": "coordinator", "text": "@neon-remediator Исправь замечания (Codex Round 3: «VERDICT: REVISE»)."}),
+                json!({"seq": 8, "agent": "coordinator", "text": "@neon-recheck Перепроверь исправление (VERDICT: REVISE, если остался блокер)."}),
+                json!({"seq": 9, "agent": "coordinator", "text": "@neon-round4-audit Re-verify the fix (Round 4: VERDICT: REVISE if a blocker remains)."}),
+                json!({"seq": 10, "agent": "coordinator", "text": "@neon-check-and-fix Проверь замечания (VERDICT: REVISE) и исправь код."}),
+                json!({"seq": 11, "agent": "coordinator", "text": "@neon-list-files Re-verify the fix (VERDICT: REVISE if a blocker remains). If you find a blocker, list which files to edit."}),
+                json!({"seq": 12, "agent": "coordinator", "text": "@neon-race-fix Fix the race found in the previous review. Round 3: “VERDICT: REVISE” when two workers start at once."}),
+                json!({"seq": 13, "agent": "coordinator", "text": "@neon-when-blocker Re-verify the fix (Round 4: VERDICT: REVISE when a blocker remains)."}),
+                json!({"seq": 14, "agent": "coordinator", "text": "@neon-list-then-fix Check findings (VERDICT: REVISE), list which tests failed and then fix the code."}),
             ]
             .iter()
             .map(|v| v.to_string())
@@ -8310,7 +10604,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             active_review_workers(&root, sess),
-            vec!["neon-audit".to_string(), "neon-trailing".to_string()]
+            vec![
+                "neon-audit".to_string(),
+                "neon-list-files".to_string(),
+                "neon-recheck".to_string(),
+                "neon-round4-audit".to_string(),
+                "neon-trailing".to_string(),
+                "neon-when-blocker".to_string(),
+            ]
         );
 
         // Split two-message review revoker helper coverage (prose, closure, split JSON, and non-crossing guard).
@@ -8505,6 +10806,63 @@ mod tests {
     }
 
     #[test]
+    fn test_review_model_allowlist_and_hint_edge_cases() {
+        assert_eq!(classify_review_model("Claude Opus 5.5 (High)"), ReviewModelClass::OpusHigh);
+        assert_eq!(classify_review_model("Claude Opus 5.5 (XHigh)"), ReviewModelClass::NonReview);
+        assert_eq!(classify_review_model("Gemini 4 Carbon (High)"), ReviewModelClass::OtherGateReview);
+        assert_eq!(classify_review_model("Gemini 4 Neon (XHigh)"), ReviewModelClass::OtherGateReview);
+        assert_eq!(classify_review_model("inherit"), ReviewModelClass::UnsetOrInherit);
+        assert_eq!(classify_review_model(""), ReviewModelClass::UnsetOrInherit);
+        assert_eq!(classify_review_model(HELIUM_HIGH_MODEL), ReviewModelClass::NonReview);
+        assert_eq!(classify_review_model(SONNET_HIGH_MODEL), ReviewModelClass::NonReview);
+
+        assert!(is_review_worker_hint("worker-1", "примечание: VERDICT: APPROVED"));
+        assert!(is_review_worker_hint("worker-1", "End with VERDICT:\nNEEDS_WORK"));
+        assert!(!is_review_worker_hint("worker-1", "foo_verdict: APPROVED"));
+
+        let unset_applied = json!({"role": "worker", "applied_model": OPUS_HIGH_MODEL, "killed": false});
+        assert!(is_review_swarm_worker_with_brief("opus-applied", Some(&unset_applied), "Check"));
+        let inherit_meta = json!({"role": "worker", "model": "inherit", "killed": false});
+        assert!(is_review_swarm_worker_with_brief("dyn-auditor", Some(&inherit_meta), "Return VERDICT: APPROVED"));
+
+        let root = std::env::temp_dir().join(format!("cwg-common-h2-gate-{}", std::process::id()));
+        let sess = "sess-h2-candidates-gate";
+        let sdir = rio::swarm_dir(&root, sess);
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("members.json"),
+            json!({
+                "members": {
+                    "wechat-egress-3": {"role": "worker", "model": HELIUM_HIGH_MODEL, "workspace_mode": "share", "killed": false},
+                    "neon-reviewer": {"role": "worker", "model": NEON_XHIGH_MODEL, "killed": false}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sdir.join("board.jsonl"),
+            [
+                json!({"seq": 1, "agent": "coordinator", "text": "@wechat-egress-3 Return VERDICT: REVISE"}),
+                json!({"seq": 2, "agent": "wechat-egress-3", "text": "Summary:\nVERDICT: REVISE"}),
+                json!({"seq": 3, "agent": "coordinator", "text": "@neon-reviewer Check diff.\nReturn VERDICT: APPROVED"}),
+            ]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(
+            active_review_workers(&root, sess),
+            vec!["neon-reviewer".to_string()],
+            "Helium worker must stay excluded from candidates even on imperative brief or line-leading VERDICT post"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_find_research_evidence_since_async_and_window_status() {
         let tmp = std::env::temp_dir().join(format!(
             "cwg-res-win-{}-{}",
@@ -8607,6 +10965,31 @@ mod tests {
         assert!(completed_tags.contains(&"subagent:research".to_string()));
         assert!(completed_tags.contains(&"cli:research".to_string()));
 
+        let pretty_sub_steps = vec![
+            json!({"step_index": 20, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-20T01:00:10Z", "tool_calls": [
+                {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Docs Scout", "Prompt": "Check docs"}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "code-mode", "ToolName": "execute_code", "Arguments": {"code": "return await mcp.context7.queryDocs({ libraryId: '/a/b' });"}}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "code-mode", "ToolName": "execute_code", "Arguments": {"code": "return await mcp.gitlab.listMrs({});"}}}
+            ]}),
+            json!({"step_index": 21, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": "2026-11-20T01:00:11Z", "content": "{\n  \"conversationId\":  \"sub-pretty-77\"\n}"}),
+            json!({"step_index": 22, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": "2026-11-20T01:00:12Z", "content": "docs"}),
+            json!({"step_index": 23, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": "2026-11-20T01:00:13Z", "content": "mr"}),
+            json!({"step_index": 24, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-11-20T01:00:20Z", "content": "[Message] timestamp=2026-11-20T01:00:20Z sender=sub-pretty-77 content=Findings"}),
+        ];
+        let pretty_tags = find_research_evidence_since(&pretty_sub_steps, blk2, Some(rst2));
+        assert!(pretty_tags.contains(&"subagent:research".to_string()), "pretty-printed conversationId must match: {:?}", pretty_tags);
+        assert!(pretty_tags.contains(&"call_mcp_tool:code-mode-research".to_string()), "code-mode context7 call must match: {:?}", pretty_tags);
+
+        let non_research_code_mode = vec![
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-20T01:00:10Z", "tool_calls": [
+                {"name": "call_mcp_tool", "args": {"ServerName": "code-mode", "ToolName": "execute_code", "Arguments": {"code": "return await mcp.example.foo();"}}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "code-mode", "ToolName": "execute_code", "Arguments": {"code": "return await mcp.gitlab.listMrs({});"}}}
+            ]}),
+            json!({"step_index": 2, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": "2026-11-20T01:00:11Z", "content": "ok"}),
+            json!({"step_index": 3, "source": "SYSTEM", "type": "GENERIC", "status": "DONE", "created_at": "2026-11-20T01:00:12Z", "content": "ok"}),
+        ];
+        assert!(find_research_evidence_since(&non_research_code_mode, blk2, Some(rst2)).is_empty());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -8621,11 +11004,12 @@ mod tests {
         assert!(high_summary.contains("simplify-reuse, simplify-quality, simplify-efficiency"));
         assert!(high_summary.contains(SONNET_HIGH_MODEL));
         assert!(high_summary.contains(NEON_XHIGH_MODEL));
-        assert!(high_summary.contains(HYDROGEN_XHIGH_MODEL));
+        assert!(high_summary.contains(HELIUM_XHIGH_MODEL));
         assert!(high_summary.contains("primary independent APPROVED review"));
         assert!(high_summary.contains("APPROVED closes gate"));
         assert!(high_summary.contains("focused research -> fix + re-test -> <=2 `--closure` passes"));
-        assert!(!high_summary.contains("redesign-reset"));
+        assert!(high_summary.contains("--fresh-cycle"));
+        assert!(high_summary.contains("objective external blockers"));
 
         assert_eq!(canonical_simplify_lane_for_worker("simplify-reviewer"), Some(SIMPLIFY_LANE));
         assert_eq!(canonical_simplify_lane_for_worker("simplify-reviewer-621-fix"), Some(SIMPLIFY_LANE));
@@ -8717,7 +11101,47 @@ mod tests {
         let xhigh_summary = receipt_requirements_summary("XHIGH", None, false);
         assert!(xhigh_summary.contains("mandatory 3-lens simplify"));
         assert!(xhigh_summary.contains("primary XHIGH APPROVED review"));
-        assert!(!xhigh_summary.contains("redesign-reset"));
+        assert!(xhigh_summary.contains("--fresh-cycle"));
+        assert!(xhigh_summary.contains("objective external blockers"));
+
+        {
+            let _lock = crate::win32_sqlite::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let td_rr = env::temp_dir().join(format!("cwg-rec-reset-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&td_rr);
+            let prev_home = env::var_os("CARBON_STACK_HOME");
+            unsafe { env::set_var("CARBON_STACK_HOME", &td_rr) };
+            let sess_rr = "sess-rec-reset-common";
+            let mfile_rr = marker_path(sess_rr);
+            let m_init = json!({
+                "session": sess_rr,
+                "first_ts": 500.0,
+                "round_start_msg_id": 7,
+                "closed": false,
+            });
+            rio::write_json(&mfile_rr, &m_init).unwrap();
+            assert_eq!(active_marker_recovery_reset_ts(&m_init), 0.0);
+            assert!(latch_marker_recovery_reset(sess_rr, 500.0, 7, 550.0));
+            let m_c2 = rio::read_json(&mfile_rr).unwrap();
+            assert_eq!(active_marker_recovery_reset_ts(&m_c2), 550.0);
+            assert_eq!(m_c2["recovery_cycle_reset"]["cycle_num"], json!(2));
+            // Monotonic: lower timestamp cannot regress existing higher reset_ts
+            assert!(latch_marker_recovery_reset(sess_rr, 500.0, 7, 520.0));
+            let m_still = rio::read_json(&mfile_rr).unwrap();
+            assert_eq!(active_marker_recovery_reset_ts(&m_still), 550.0);
+            assert_eq!(m_still["recovery_cycle_reset"]["cycle_num"], json!(2));
+            // Mismatched candidate_first_ts cannot latch or activate reset
+            assert!(!latch_marker_recovery_reset(sess_rr, 999.0, 7, 600.0));
+            let mut m_bad_cts = m_still.clone();
+            m_bad_cts["first_ts"] = json!(600.0);
+            assert_eq!(active_marker_recovery_reset_ts(&m_bad_cts), 0.0);
+            match prev_home {
+                Some(v) => unsafe { env::set_var("CARBON_STACK_HOME", v) },
+                None => unsafe { env::remove_var("CARBON_STACK_HOME") },
+            }
+            let _ = fs::remove_dir_all(&td_rr);
+        }
 
         for srv in [
             "exa",

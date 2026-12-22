@@ -11,12 +11,15 @@ Rules for **Windows NT + PowerShell 5.1 + Python 3.12 + Git for Windows**.
 
 | Avoid (Linux/bash habits) | Use in Windows PowerShell 5.1 |
 |---|---|
-| `cmd1 && cmd2` or `cmd1 \|\| cmd2` | `cmd1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cmd2` |
+| `cmd1 && cmd2` | `cmd1; if (-not $?) { exit 1 }; cmd2` (native runner exit code: `<runner>; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }`) |
+| `cmd1 \|\| cmd2` | `cmd1; if (-not $?) { cmd2 }` |
 | `python - <<'EOF' ... EOF` or `< file` | `@' ... '@ \| C:\Users\in\AppData\Local\Programs\Python\Python312\python.exe -` |
 | Colon range syntax inside `[...]` | PowerShell range `(Get-Content f)[10..20]` or `read_file(Path=..., StartLine=11, EndLine=21)` |
 | GNU `sed`, `awk`, `head`, `tail` | `read_file`, `rg`, `carbon-stack code-search`, `git grep -n`, `Select-String`, `Select-Object -First/-Last` |
 | `python -m pyflakes ...` | `python -X utf8 -m py_compile ...` or `ast.parse` |
 | `2>/dev/null` or piped `unittest \| Select-Object` | `$null \| ...` / `2>$null`, run `unittest` directly |
+
+- **Worktree verification runs:** Run each gate test/build/lint check as a single command without chaining or trailing exit guards (`Set-Location "<worktree>"; $null | <runner>`).
 
 - **Machine paths & PATH shadowing:** Verify which executable runs when native and npm/venv installs coexist. Use Python 3.12 (`C:\Users\in\AppData\Local\Programs\Python\Python312\python.exe`), Ripgrep (`C:\tools\ripgrep-15.1.0-x86_64-pc-windows-msvc\ripgrep-15.1.0-x86_64-pc-windows-msvc\rg.exe`, also in `PATH`), and Rust GNU toolchain (`+stable-x86_64-pc-windows-gnu`). Close `stdin` on CLIs (`$null | <cmd>`).
 

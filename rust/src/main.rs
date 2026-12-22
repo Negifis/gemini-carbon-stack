@@ -1,6 +1,7 @@
 mod carbon_memory;
 mod chip_handoff;
 mod chip_hooks;
+mod ci_verify;
 mod claude_importer;
 mod code_search;
 mod codex_lane;
@@ -37,6 +38,7 @@ fn print_help() {
             "  continuity            Session continuity ledger and resume directives\n",
             "  codex-lane            External Codex adversarial review lane and status\n",
             "  gate-inbox            Code Work Gate anomaly inbox (report/list/show/resolve)\n",
+            "  verify-ci             Verify and credit passing GitLab CI jobs against clean HEAD\n",
             "  swarm-cache           Swarm shared context snapshot cache\n",
             "  swarm-ctl             Swarm worker lifecycle and worktree control\n",
             "  worktree-guard        Safe git worktree audit, snapshot, removal, and link unlinking\n",
@@ -60,7 +62,7 @@ fn main() {
     let all_args: Vec<String> = env::args().collect();
     if all_args.len() < 2 {
         eprintln!(
-            "usage: carbon-stack <install|hook|safety-guards|comment-density-guard|continuity|chip-hooks|cwg-pre-invocation|cwg-mark|cwg-stop|codex-lane|gate-inbox|swarm-cache|swarm-ctl|worktree-guard|carbon-memory|chip-handoff|code-search|stack-doctor|claude-chat-importer|--version|--help> [args...]"
+            "usage: carbon-stack <install|hook|safety-guards|comment-density-guard|continuity|chip-hooks|cwg-pre-invocation|cwg-mark|cwg-stop|codex-lane|gate-inbox|verify-ci|swarm-cache|swarm-ctl|worktree-guard|carbon-memory|chip-handoff|code-search|stack-doctor|claude-chat-importer|--version|--help> [args...]"
         );
         process::exit(2);
     }
@@ -86,6 +88,7 @@ fn main() {
         "cwg-stop" | "cwg_stop" => cwg_stop::run_cli(rest),
         "codex-lane" | "codex_lane" => codex_lane::run_cli(rest),
         "gate-inbox" | "gate_inbox" => gate_inbox::run_cli(rest),
+        "verify-ci" | "verify_ci" => ci_verify::run_cli(rest),
         "swarm-cache" | "swarm_cache" => swarm_cache::run_cli(rest),
         "swarm-ctl" | "swarm_ctl" => swarm_ctl::run_cli(rest),
         "worktree-guard" | "worktree_guard" => worktree_guard::run_cli(rest),

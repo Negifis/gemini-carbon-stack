@@ -1,11 +1,17 @@
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Prefix;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
@@ -145,6 +151,185 @@ pub fn resolve_abs_path(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+// Win32 directory MAX_PATH (260) reserves 12 chars (8.3 filename + NUL).
+#[cfg(windows)]
+const WIN32_VERBATIM_LEN_THRESHOLD: usize = 248;
+
+#[cfg(windows)]
+fn win32_component_needs_verbatim(seg: &OsStr) -> bool {
+    let s = seg.to_string_lossy();
+    if s.ends_with('.') || s.ends_with(' ') {
+        return true;
+    }
+    let before_colon = s.split(':').next().unwrap_or("");
+    let stem = before_colon
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            b.eq_ignore_ascii_case(b"CON")
+                || b.eq_ignore_ascii_case(b"PRN")
+                || b.eq_ignore_ascii_case(b"AUX")
+                || b.eq_ignore_ascii_case(b"NUL")
+        }
+        4 => {
+            (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+                && b[3].is_ascii_digit()
+        }
+        5 => {
+            (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(&b[3..], [0xC2, 0xB9 | 0xB2 | 0xB3])
+        }
+        6 => b.eq_ignore_ascii_case(b"CONIN$") || b.eq_ignore_ascii_case(b"CLOCK$"),
+        7 => b.eq_ignore_ascii_case(b"CONOUT$"),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_verbatim_or_device_prefix(kind: Prefix<'_>) -> bool {
+    matches!(
+        kind,
+        Prefix::Verbatim(_)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::VerbatimDisk(_)
+            | Prefix::DeviceNS(_)
+    )
+}
+
+pub fn win32_fs_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(path)
+    }
+    #[cfg(windows)]
+    {
+        let mut in_comps = path.components();
+        let first = in_comps.next();
+        if matches!(first, Some(Component::Prefix(pre)) if is_verbatim_or_device_prefix(pre.kind()))
+        {
+            return Cow::Borrowed(path);
+        }
+        let needs_verbatim = path.as_os_str().len() >= WIN32_VERBATIM_LEN_THRESHOLD
+            || matches!(first, Some(Component::Normal(seg)) if win32_component_needs_verbatim(seg))
+            || in_comps.any(
+                |c| matches!(c, Component::Normal(seg) if win32_component_needs_verbatim(seg)),
+            );
+        if !needs_verbatim {
+            return Cow::Borrowed(path);
+        }
+        let abs = resolve_abs_path(path);
+        let mut comps = abs.components();
+        let Some(Component::Prefix(pre)) = comps.next() else {
+            return Cow::Borrowed(path);
+        };
+        if is_verbatim_or_device_prefix(pre.kind()) {
+            return Cow::Owned(abs);
+        }
+        if !matches!(comps.next(), Some(Component::RootDir)) {
+            return Cow::Borrowed(path);
+        }
+        let (mut out, mut need_sep) = match pre.kind() {
+            Prefix::Disk(drive) => (
+                OsString::from(format!(r"\\?\{}:\", (drive as char).to_ascii_uppercase())),
+                false,
+            ),
+            Prefix::UNC(server, share) => {
+                let mut unc = OsString::from(r"\\?\UNC\");
+                unc.push(server);
+                unc.push(r"\");
+                unc.push(share);
+                (unc, true)
+            }
+            _ => return Cow::Borrowed(path),
+        };
+        for comp in comps {
+            if let Component::Normal(seg) = comp {
+                if need_sep {
+                    out.push(r"\");
+                }
+                out.push(seg);
+                need_sep = true;
+            }
+        }
+        Cow::Owned(PathBuf::from(out))
+    }
+}
+
+pub(crate) fn path_has_win32_reserved_component(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.components()
+            .any(|c| matches!(c, Component::Normal(seg) if win32_component_needs_verbatim(seg)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) enum SafeRelPathState {
+    Missing,
+    ParentReplacedByLink { link_rel: String },
+    ParentNotDir,
+    Leaf(fs::Metadata),
+}
+
+pub(crate) fn inspect_rel_path_no_follow(root: &Path, rel: &str) -> Result<SafeRelPathState, ()> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(());
+    }
+    #[cfg(windows)]
+    if rel.contains('\\') || rel.contains(':') {
+        return Err(());
+    }
+    let mut segs: Vec<&OsStr> = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(());
+                }
+                segs.push(seg);
+            }
+            _ => return Err(()),
+        }
+    }
+    if segs.is_empty() {
+        return Err(());
+    }
+    let mut cur = root.to_path_buf();
+    let mut prefix_segs: Vec<String> = Vec::with_capacity(segs.len().saturating_sub(1));
+    for seg in &segs[..segs.len() - 1] {
+        cur.push(seg);
+        prefix_segs.push(seg.to_string_lossy().into_owned());
+        let fs_cur = win32_fs_path(&cur);
+        match fs::symlink_metadata(fs_cur.as_ref()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SafeRelPathState::Missing),
+            Err(_) => return Err(()),
+            Ok(m) if crate::win32_sqlite::is_path_link_or_junction(&cur, &m) => {
+                return Ok(SafeRelPathState::ParentReplacedByLink {
+                    link_rel: prefix_segs.join("/"),
+                });
+            }
+            Ok(m) if !m.is_dir() => return Ok(SafeRelPathState::ParentNotDir),
+            Ok(_) => {}
+        }
+    }
+    cur.push(segs[segs.len() - 1]);
+    let fs_leaf = win32_fs_path(&cur);
+    match fs::symlink_metadata(fs_leaf.as_ref()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(SafeRelPathState::Missing),
+        Err(_) => Err(()),
+        Ok(m) => Ok(SafeRelPathState::Leaf(m)),
+    }
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -1258,6 +1443,46 @@ pub fn resolve_transcript_path(transcript_path: &str) -> Option<PathBuf> {
     }
 }
 
+fn split_compact_truncation_suffix(s: &str) -> Option<(&str, &str)> {
+    let idx = s.rfind("\n<truncated ")?;
+    let marker = &s[idx..];
+    let digits = marker.strip_prefix("\n<truncated ")?.strip_suffix(" bytes>")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((&s[..idx], marker))
+}
+
+fn decode_compact_truncated_value(s: &str) -> Option<Value> {
+    let (prefix, marker) = split_compact_truncation_suffix(s)?;
+    let bytes = prefix.as_bytes();
+    match bytes.first().copied()? {
+        b'[' | b'{' => Some(Value::String(s.to_string())),
+        b'"' => {
+            // INVARIANT: Any valid JSON string truncated at a UTF-8 boundary can only fail to close
+            // inside a trailing incomplete escape (`\`, `\uXXX`, or lone UTF-16 high surrogate
+            // `\uD800..\uDBFF` plus partial low surrogate, at most 11 bytes); only cut at `\` boundaries
+            // so unescaped non-JSON strings fail closed.
+            let min_end = prefix.len().saturating_sub(11).max(1);
+            let mut candidate = String::with_capacity(prefix.len() + 1);
+            for end in (min_end..=prefix.len()).rev() {
+                if !prefix.is_char_boundary(end) || (end < prefix.len() && bytes[end] != b'\\') {
+                    continue;
+                }
+                candidate.clear();
+                candidate.push_str(&prefix[..end]);
+                candidate.push('"');
+                if let Ok(mut unescaped) = serde_json::from_str::<String>(&candidate) {
+                    unescaped.push_str(marker);
+                    return Some(Value::String(unescaped));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn decode_compact_arg_map(raw_args: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut decoded = Map::with_capacity(raw_args.len());
     for (k, v) in raw_args {
@@ -1270,7 +1495,10 @@ fn decode_compact_arg_map(raw_args: &Map<String, Value>) -> Option<Map<String, V
         {
             return None;
         }
-        let parsed: Value = serde_json::from_str(s).ok()?;
+        let parsed: Value = match serde_json::from_str(s) {
+            Ok(val) => val,
+            Err(_) => decode_compact_truncated_value(s)?,
+        };
         decoded.insert(k.clone(), parsed);
     }
     Some(decoded)
@@ -2791,7 +3019,7 @@ pub fn extract_cd_prefix_or_git_c(cmd: &str) -> (Option<String>, Option<String>)
     (cd_dir, git_c_dir)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -2950,13 +3178,31 @@ pub fn run_git_env(
     (rc, String::from_utf8_lossy(&out).into_owned(), err)
 }
 
-pub fn collect_masked_index_paths(
+struct MaskedIndexPaths {
+    assume_paths: Vec<String>,
+    skip_paths: Vec<String>,
+    preserved_sparse_skip: HashSet<String>,
+}
+
+fn collect_masked_index_paths_detailed(
     git_root: &str,
     timeout_sec: f64,
     extra_env: &[(&str, &str)],
-) -> Result<(Vec<String>, Vec<String>), ()> {
+) -> Result<MaskedIndexPaths, ()> {
     // INVARIANT: Partition `CE_VALID` (`--assume-unchanged`, lowercase `ls-files -v` tag) and non-sparse `CE_SKIP_WORKTREE` (`--skip-worktree`, `S`/`s` tag) separately because `git update-index` returns early after `--no-assume-unchanged` if both flags are combined in one invocation.
-    let (rc, out, _) = run_git_raw(git_root, &["ls-files", "-v", "-z"], timeout_sec, None, extra_env);
+    #[cfg(windows)]
+    let ls_v_args: &[&str] = &[
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "core.sparseCheckout=false",
+        "ls-files",
+        "-v",
+        "-z",
+    ];
+    #[cfg(not(windows))]
+    let ls_v_args: &[&str] = &["-c", "core.sparseCheckout=false", "ls-files", "-v", "-z"];
+    let (rc, out, _) = run_git_raw(git_root, ls_v_args, timeout_sec, None, extra_env);
     if rc != 0 {
         return Err(());
     }
@@ -2964,6 +3210,7 @@ pub fn collect_masked_index_paths(
     let mut sparse_enabled: Option<bool> = None;
     let mut assume_paths: Vec<String> = Vec::new();
     let mut skip_paths: Vec<String> = Vec::new();
+    let mut preserved_sparse_skip: HashSet<String> = HashSet::new();
     for entry in out.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         if entry.len() <= 2 || entry[1] != b' ' {
             return Err(());
@@ -2979,7 +3226,7 @@ pub fn collect_masked_index_paths(
         if tag == b'S' || tag == b's' {
             if tag == b'S'
                 && sparse_enabled != Some(false)
-                && root_path.join(rel).symlink_metadata().is_err()
+                && !matches!(inspect_rel_path_no_follow(root_path, rel), Ok(SafeRelPathState::Leaf(_)))
             {
                 let is_sparse = *sparse_enabled.get_or_insert_with(|| {
                     let (cfg_rc, cfg_out, _) = run_git_env(
@@ -2991,13 +3238,27 @@ pub fn collect_masked_index_paths(
                     cfg_rc == 0 && cfg_out.trim().eq_ignore_ascii_case("true")
                 });
                 if is_sparse {
+                    preserved_sparse_skip.insert(rel.to_string());
                     continue;
                 }
             }
             skip_paths.push(rel.to_string());
         }
     }
-    Ok((assume_paths, skip_paths))
+    Ok(MaskedIndexPaths {
+        assume_paths,
+        skip_paths,
+        preserved_sparse_skip,
+    })
+}
+
+pub fn collect_masked_index_paths(
+    git_root: &str,
+    timeout_sec: f64,
+    extra_env: &[(&str, &str)],
+) -> Result<(Vec<String>, Vec<String>), ()> {
+    let res = collect_masked_index_paths_detailed(git_root, timeout_sec, extra_env)?;
+    Ok((res.assume_paths, res.skip_paths))
 }
 
 pub fn run_git(cwd: &str, args: &[&str], timeout_sec: f64) -> (i32, String, String) {
@@ -3059,6 +3320,436 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn seed_temp_index(
+    git_root: &str,
+    src_idx: &Path,
+    tmp_index: &Path,
+    copied_existing_index: bool,
+    timeout_sec: f64,
+    extra_env: &[(&str, &str)],
+) -> Option<HashSet<String>> {
+    if copied_existing_index {
+        if fs::copy(src_idx, tmp_index).is_err() {
+            return None;
+        }
+    } else if fs::symlink_metadata(tmp_index).is_ok() && fs::remove_file(tmp_index).is_err() {
+        return None;
+    }
+    if copied_existing_index {
+        let Ok(masked) = collect_masked_index_paths_detailed(git_root, timeout_sec, extra_env) else {
+            return None;
+        };
+        for (flag, list) in [
+            ("--no-assume-unchanged", &masked.assume_paths),
+            ("--no-skip-worktree", &masked.skip_paths),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            let mut stdin_buf: Vec<u8> = Vec::new();
+            for p in list {
+                stdin_buf.extend_from_slice(p.as_bytes());
+                stdin_buf.push(0);
+            }
+            let (rc_unmask, _, _) = run_git_raw(
+                git_root,
+                &[
+                    "-c",
+                    "core.sparseCheckout=false",
+                    "update-index",
+                    flag,
+                    "-z",
+                    "--stdin",
+                ],
+                timeout_sec,
+                Some(&stdin_buf),
+                extra_env,
+            );
+            if rc_unmask != 0 {
+                return None;
+            }
+        }
+        return Some(masked.preserved_sparse_skip);
+    }
+    Some(HashSet::new())
+}
+
+#[cfg(windows)]
+fn stage_link_rel_index_entry(
+    git_root: &str,
+    root_path: &Path,
+    p_rel: &str,
+    timeout_sec: f64,
+    index_info_buf: &mut Vec<u8>,
+) -> bool {
+    let Ok(SafeRelPathState::Leaf(lmeta)) = inspect_rel_path_no_follow(root_path, p_rel) else {
+        return false;
+    };
+    let full = root_path.join(p_rel);
+    if !crate::win32_sqlite::is_path_link_or_junction(&full, &lmeta) {
+        return false;
+    }
+    let Ok(target) = fs::read_link(win32_fs_path(&full).as_ref()) else {
+        return false;
+    };
+    let (rc_ho, out_ho, _) = run_git_raw(
+        git_root,
+        &["hash-object", "-w", "--stdin", "--no-filters"],
+        timeout_sec,
+        Some(target.to_string_lossy().as_bytes()),
+        &[],
+    );
+    let oid = String::from_utf8_lossy(&out_ho).trim().to_string();
+    if rc_ho != 0 || oid.is_empty() {
+        return false;
+    }
+    index_info_buf.extend_from_slice(format!("120000 {} 0\t", oid).as_bytes());
+    index_info_buf.extend_from_slice(p_rel.as_bytes());
+    index_info_buf.push(0);
+    true
+}
+
+fn has_incomplete_ls_files_stderr(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("could not open directory")
+        || lower.contains("filename too long")
+        || lower.contains("unable to read")
+        || lower.contains("permission denied")
+        || lower.contains("failed to open")
+        || lower.contains("fatal:")
+}
+
+#[cfg(windows)]
+fn scan_worktree_reparse_and_reserved_paths(
+    git_root: &str,
+    timeout_sec: f64,
+    extra_env: &[(&str, &str)],
+) -> Result<(BTreeSet<String>, BTreeSet<String>), ()> {
+    let mut ls_env: Vec<(&str, &str)> = extra_env.to_vec();
+    ls_env.push(("LC_ALL", "C"));
+    let (rc_ls, raw_ls, err_ls) = run_git_raw(
+        git_root,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+        timeout_sec,
+        None,
+        &ls_env,
+    );
+    if rc_ls != 0 || has_incomplete_ls_files_stderr(&err_ls) {
+        return Err(());
+    }
+    let root_path = Path::new(git_root);
+    let mut checked_dirs: HashMap<String, bool> = HashMap::new();
+    let mut junction_link_rels: BTreeSet<String> = BTreeSet::new();
+    let mut reserved_rels: BTreeSet<String> = BTreeSet::new();
+    for raw_rel in raw_ls.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Ok(rel) = std::str::from_utf8(raw_rel) else {
+            return Err(());
+        };
+        if path_has_win32_reserved_component(Path::new(rel)) {
+            reserved_rels.insert(rel.to_string());
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        let mut prefix = String::new();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if junction_link_rels.contains(&prefix) {
+                break;
+            }
+            if let Some(&is_real_dir) = checked_dirs.get(&prefix) {
+                if is_real_dir {
+                    continue;
+                }
+                break;
+            }
+            let prefix_path = root_path.join(&prefix);
+            match fs::symlink_metadata(win32_fs_path(&prefix_path).as_ref()) {
+                Ok(m) if crate::win32_sqlite::is_path_link_or_junction(&prefix_path, &m) => {
+                    junction_link_rels.insert(prefix.clone());
+                    checked_dirs.insert(prefix, false);
+                    break;
+                }
+                Ok(m) if m.is_dir() => {
+                    checked_dirs.insert(prefix.clone(), true);
+                }
+                Ok(_) => {
+                    checked_dirs.insert(prefix, false);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    checked_dirs.insert(prefix, false);
+                    break;
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    Ok((reserved_rels, junction_link_rels))
+}
+
+#[cfg(windows)]
+fn stage_worktree_excluding_links_and_reserved(
+    git_root: &str,
+    timeout_sec: f64,
+    extra_env: &[(&str, &str)],
+    preserved_sparse_skip: &HashSet<String>,
+    reserved_rels: &BTreeSet<String>,
+    junction_link_rels: &BTreeSet<String>,
+) -> bool {
+    const MAX_HASH_OBJ_BYTES: u64 = 128 * 1024 * 1024;
+    if reserved_rels.is_empty() && junction_link_rels.is_empty() {
+        return false;
+    }
+
+    let (rc_st, raw_st, _) = run_git_raw(
+        git_root,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--stage",
+            "-z",
+        ],
+        timeout_sec,
+        None,
+        extra_env,
+    );
+    if rc_st != 0 {
+        return false;
+    }
+    let mut cached_modes: HashMap<String, String> = HashMap::new();
+    for rec in raw_st.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if let Some(tab) = rec.iter().position(|&b| b == b'\t') {
+            let meta_s = std::str::from_utf8(&rec[..tab]).unwrap_or("");
+            let rel_s = std::str::from_utf8(&rec[tab + 1..]).unwrap_or("");
+            if let Some(mode) = meta_s.split_whitespace().next() {
+                if !rel_s.is_empty() {
+                    cached_modes.insert(rel_s.to_string(), mode.to_string());
+                }
+            }
+        }
+    }
+
+    let root_path = Path::new(git_root);
+    let mut pre_remove_rels: BTreeSet<String> = BTreeSet::new();
+    let mut exclude_pathspecs: BTreeSet<String> = BTreeSet::new();
+    let mut link_rels_to_stage: BTreeSet<String> = BTreeSet::new();
+    let mut leaf_reserved_rels: Vec<String> = Vec::new();
+
+    for link_rel in junction_link_rels {
+        exclude_pathspecs.insert(link_rel.clone());
+        link_rels_to_stage.insert(link_rel.clone());
+        let child_prefix = format!("{}/", link_rel);
+        for k in cached_modes.keys() {
+            if k == link_rel || k.starts_with(&child_prefix) {
+                pre_remove_rels.insert(k.clone());
+            }
+        }
+    }
+
+    for rel in reserved_rels {
+        if junction_link_rels
+            .iter()
+            .any(|l| rel == l || (rel.len() > l.len() && rel.starts_with(l) && rel.as_bytes()[l.len()] == b'/'))
+        {
+            continue;
+        }
+        match inspect_rel_path_no_follow(root_path, rel) {
+            Err(()) => return false,
+            Ok(SafeRelPathState::Missing) => {
+                exclude_pathspecs.insert(rel.clone());
+                if !preserved_sparse_skip.contains(rel) && cached_modes.contains_key(rel) {
+                    pre_remove_rels.insert(rel.clone());
+                }
+            }
+            Ok(SafeRelPathState::ParentReplacedByLink { link_rel }) => {
+                exclude_pathspecs.insert(rel.clone());
+                exclude_pathspecs.insert(link_rel.clone());
+                link_rels_to_stage.insert(link_rel.clone());
+                if cached_modes.contains_key(rel) {
+                    pre_remove_rels.insert(rel.clone());
+                }
+                let child_prefix = format!("{}/", link_rel);
+                for k in cached_modes.keys() {
+                    if k.starts_with(&child_prefix) {
+                        pre_remove_rels.insert(k.clone());
+                    }
+                }
+            }
+            Ok(SafeRelPathState::ParentNotDir) => {
+                exclude_pathspecs.insert(rel.clone());
+                if cached_modes.contains_key(rel) {
+                    pre_remove_rels.insert(rel.clone());
+                }
+            }
+            Ok(SafeRelPathState::Leaf(meta)) => {
+                exclude_pathspecs.insert(rel.clone());
+                if meta.is_dir()
+                    && !crate::win32_sqlite::is_path_link_or_junction(&root_path.join(rel), &meta)
+                {
+                    if cached_modes.get(rel).map(String::as_str) != Some("160000")
+                        && cached_modes.contains_key(rel)
+                    {
+                        pre_remove_rels.insert(rel.clone());
+                    }
+                } else {
+                    leaf_reserved_rels.push(rel.clone());
+                }
+            }
+        }
+    }
+
+    if !pre_remove_rels.is_empty() {
+        let mut remove_buf: Vec<u8> = Vec::new();
+        for rel in &pre_remove_rels {
+            remove_buf.extend_from_slice(rel.as_bytes());
+            remove_buf.push(0);
+        }
+        let (rc_rm, _, _) = run_git_raw(
+            git_root,
+            &[
+                "-c",
+                "core.protectNTFS=false",
+                "update-index",
+                "--force-remove",
+                "-z",
+                "--stdin",
+            ],
+            timeout_sec,
+            Some(&remove_buf),
+            extra_env,
+        );
+        if rc_rm != 0 {
+            return false;
+        }
+    }
+
+    let mut pathspec_buf: Vec<u8> = b".\0".to_vec();
+    for rel in &exclude_pathspecs {
+        pathspec_buf.extend_from_slice(b":(top,literal,exclude)");
+        pathspec_buf.extend_from_slice(rel.as_bytes());
+        pathspec_buf.push(0);
+    }
+    let (rc_add, _, _) = run_git_raw(
+        git_root,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        timeout_sec,
+        Some(&pathspec_buf),
+        extra_env,
+    );
+    if rc_add != 0 {
+        return false;
+    }
+
+    let mut index_info_buf: Vec<u8> = Vec::new();
+    for link_rel in &link_rels_to_stage {
+        if !stage_link_rel_index_entry(
+            git_root,
+            root_path,
+            link_rel,
+            timeout_sec,
+            &mut index_info_buf,
+        ) {
+            return false;
+        }
+    }
+    for rel in &leaf_reserved_rels {
+        let Ok(SafeRelPathState::Leaf(meta)) = inspect_rel_path_no_follow(root_path, rel) else {
+            return false;
+        };
+        let full = root_path.join(rel);
+        if crate::win32_sqlite::is_path_link_or_junction(&full, &meta) {
+            if !stage_link_rel_index_entry(git_root, root_path, rel, timeout_sec, &mut index_info_buf) {
+                return false;
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_HASH_OBJ_BYTES {
+            return false;
+        }
+        let Ok(bytes) = fs::read(win32_fs_path(&full).as_ref()) else {
+            return false;
+        };
+        if bytes.len() as u64 > MAX_HASH_OBJ_BYTES {
+            return false;
+        }
+        let path_flag = format!("--path={}", rel);
+        let (rc_ho, out_ho, _) = run_git_raw(
+            git_root,
+            &[
+                "-c",
+                "core.protectNTFS=false",
+                "hash-object",
+                "-w",
+                "--stdin",
+                &path_flag,
+            ],
+            timeout_sec,
+            Some(&bytes),
+            &[],
+        );
+        let oid = String::from_utf8_lossy(&out_ho).trim().to_string();
+        if rc_ho != 0 || oid.is_empty() {
+            return false;
+        }
+        let mode = if cached_modes.get(rel).map(String::as_str) == Some("100755") {
+            "100755"
+        } else {
+            "100644"
+        };
+        index_info_buf.extend_from_slice(format!("{} {} 0\t", mode, oid).as_bytes());
+        index_info_buf.extend_from_slice(rel.as_bytes());
+        index_info_buf.push(0);
+    }
+
+    if !index_info_buf.is_empty() {
+        let (rc_ui, _, _) = run_git_raw(
+            git_root,
+            &[
+                "-c",
+                "core.protectNTFS=false",
+                "update-index",
+                "-z",
+                "--index-info",
+            ],
+            timeout_sec,
+            Some(&index_info_buf),
+            extra_env,
+        );
+        if rc_ui != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn capture_worktree_tree_oid(git_root: &str, timeout_sec: f64) -> String {
     if git_root.trim().is_empty() || !Path::new(git_root).is_dir() {
         return String::new();
@@ -3100,66 +3791,93 @@ pub fn capture_worktree_tree_oid(git_root: &str, timeout_sec: f64) -> String {
     let _guard = TempDirGuard(dir_path.clone());
     let tmp_index = dir_path.join("index");
     // INVARIANT: Abort snapshot capture if an existing Git index cannot be stat'd or copied so tracked gitignored files are never omitted.
-    let mut copied_existing_index = false;
-    match fs::metadata(&src_idx) {
+    let copied_existing_index = match fs::metadata(&src_idx) {
         Ok(meta) => {
-            if !meta.is_file() || fs::copy(&src_idx, &tmp_index).is_err() {
+            if !meta.is_file() {
                 return String::new();
             }
-            copied_existing_index = true;
+            true
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => return String::new(),
-    }
+    };
     let tmp_index_str = tmp_index.to_string_lossy().into_owned();
     let extra_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
-    if copied_existing_index {
-        let Ok((assume_paths, skip_paths)) =
-            collect_masked_index_paths(git_root, timeout_sec, &extra_env)
+    let Some(preserved_sparse_skip) = seed_temp_index(
+        git_root,
+        &src_idx,
+        &tmp_index,
+        copied_existing_index,
+        timeout_sec,
+        &extra_env,
+    ) else {
+        return String::new();
+    };
+    #[cfg(windows)]
+    {
+        let Ok((reserved_rels, junction_link_rels)) =
+            scan_worktree_reparse_and_reserved_paths(git_root, timeout_sec, &extra_env)
         else {
             return String::new();
         };
-        for (flag, list) in [
-            ("--no-assume-unchanged", &assume_paths),
-            ("--no-skip-worktree", &skip_paths),
-        ] {
-            if list.is_empty() {
-                continue;
+        if !reserved_rels.is_empty() || !junction_link_rels.is_empty() {
+            if !stage_worktree_excluding_links_and_reserved(
+                git_root,
+                timeout_sec,
+                &extra_env,
+                &preserved_sparse_skip,
+                &reserved_rels,
+                &junction_link_rels,
+            ) {
+                return String::new();
             }
-            let mut stdin_buf: Vec<u8> = Vec::new();
-            for p in list {
-                stdin_buf.extend_from_slice(p.as_bytes());
-                stdin_buf.push(0);
-            }
-            let (rc_unmask, _, _) = run_git_raw(
+        } else {
+            let (rc1, _, _) = run_git_env(
                 git_root,
                 &[
                     "-c",
+                    "core.longpaths=true",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
                     "core.sparseCheckout=false",
-                    "update-index",
-                    flag,
-                    "-z",
-                    "--stdin",
+                    "add",
+                    "-A",
                 ],
                 timeout_sec,
-                Some(&stdin_buf),
                 &extra_env,
             );
-            if rc_unmask != 0 {
+            if rc1 != 0 {
                 return String::new();
             }
         }
     }
-    let (rc1, _, _) = run_git_env(
+    #[cfg(not(windows))]
+    {
+        let _ = &preserved_sparse_skip;
+        let (rc1, _, _) = run_git_env(
+            git_root,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "add",
+                "-A",
+            ],
+            timeout_sec,
+            &extra_env,
+        );
+        if rc1 != 0 {
+            return String::new();
+        }
+    }
+    let (rc2, tree_sha, _) = run_git_env(
         git_root,
-        &["-c", "core.fsmonitor=false", "add", "-A"],
+        &["-c", "core.protectNTFS=false", "write-tree"],
         timeout_sec,
         &extra_env,
     );
-    if rc1 != 0 {
-        return String::new();
-    }
-    let (rc2, tree_sha, _) = run_git_env(git_root, &["write-tree"], timeout_sec, &extra_env);
     if rc2 != 0 {
         return String::new();
     }
@@ -3171,24 +3889,34 @@ pub fn capture_worktree_raw_digest(git_root: &str, timeout_sec: f64) -> String {
     if git_root.trim().is_empty() {
         return String::new();
     }
-    let (rc, raw_out, _) = run_git_raw(
-        git_root,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "core.sparseCheckout=false",
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-        timeout_sec,
-        None,
-        &[],
-    );
-    if rc != 0 {
+    #[cfg(windows)]
+    let ls_args: &[&str] = &[
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.sparseCheckout=false",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ];
+    #[cfg(not(windows))]
+    let ls_args: &[&str] = &[
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.sparseCheckout=false",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ];
+    let (rc, raw_out, err_ls) = run_git_raw(git_root, ls_args, timeout_sec, None, &[("LC_ALL", "C")]);
+    if rc != 0 || has_incomplete_ls_files_stderr(&err_ls) {
         return String::new();
     }
     let mut rels: Vec<String> = raw_out
@@ -3203,22 +3931,27 @@ pub fn capture_worktree_raw_digest(git_root: &str, timeout_sec: f64) -> String {
     for rel in &rels {
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        let full = root.join(rel);
-        match fs::symlink_metadata(&full) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+        match inspect_rel_path_no_follow(root, rel) {
+            Err(()) => return String::new(),
+            Ok(SafeRelPathState::Missing | SafeRelPathState::ParentNotDir) => {
                 hasher.update(b"MISSING\0");
             }
-            Err(_) => return String::new(),
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+            Ok(SafeRelPathState::ParentReplacedByLink { link_rel }) => {
+                hasher.update(format!("PARENT_LINK:{}\0", link_rel).as_bytes());
+            }
+            Ok(SafeRelPathState::Leaf(meta)) => {
+                let full = root.join(rel);
+                let fs_full = win32_fs_path(&full);
+                let full_ref = fs_full.as_ref();
+                if crate::win32_sqlite::is_path_link_or_junction(&full, &meta) {
                     hasher.update(b"SYMLINK\0");
-                    if let Ok(tgt) = fs::read_link(&full) {
+                    if let Ok(tgt) = fs::read_link(full_ref) {
                         hasher.update(tgt.to_string_lossy().as_bytes());
                     }
                     hasher.update(b"\0");
                 } else if meta.is_file() {
                     if meta.len() <= 32 * 1024 * 1024 {
-                        let Ok(bytes) = fs::read(&full) else {
+                        let Ok(bytes) = fs::read(full_ref) else {
                             return String::new();
                         };
                         hasher.update(format!("FILE:{}\0", bytes.len()).as_bytes());
@@ -3415,6 +4148,69 @@ mod tests {
         let snapshot = already_decoded.clone();
         decode_compact_step_args(&mut already_decoded);
         assert_eq!(already_decoded, snapshot);
+    }
+
+    #[test]
+    fn test_decode_compact_step_args_with_truncated_values() {
+        let mut steps = vec![
+            json!({
+                "step_index": 0,
+                "tool_calls": [{
+                    "name": "edit_file",
+                    "args": {
+                        "Path": r#""C:\\repo\\lib.rs""#,
+                        "Edits": "[{\"Replacement\":\"abc\n<truncated 16433 bytes>",
+                        "Replacement": "\"line1\\nC:\\\\repo\\\n<truncated 592 bytes>",
+                        "Note": "\"hi\\u04\n<truncated 12 bytes>"
+                    }
+                }]
+            }),
+            json!({
+                "step_index": 1,
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": r#""$null | C:\\Users\\in\\.gemini\\config\\plugins\\chat-bus\\bin\\chat-bus.exe wait --chat sess --timeout 86400""#,
+                        "IsDaemon": "true",
+                        "WaitMsBeforeAsync": "500"
+                    }
+                }]
+            }),
+        ];
+        decode_compact_step_args(&mut steps);
+        let args0 = steps[0]["tool_calls"][0]["args"].as_object().unwrap();
+        assert_eq!(args0.get("Path").unwrap(), &json!("C:\\repo\\lib.rs"));
+        assert_eq!(
+            args0.get("Edits").unwrap(),
+            &json!("[{\"Replacement\":\"abc\n<truncated 16433 bytes>")
+        );
+        assert_eq!(
+            args0.get("Replacement").unwrap(),
+            &json!("line1\nC:\\repo\n<truncated 592 bytes>")
+        );
+        assert_eq!(args0.get("Note").unwrap(), &json!("hi\n<truncated 12 bytes>"));
+
+        let args1 = steps[1]["tool_calls"][0]["args"].as_object().unwrap();
+        assert_eq!(
+            args1.get("CommandLine").unwrap(),
+            &json!("$null | C:\\Users\\in\\.gemini\\config\\plugins\\chat-bus\\bin\\chat-bus.exe wait --chat sess --timeout 86400")
+        );
+        assert_eq!(args1.get("IsDaemon").unwrap(), &json!(true));
+        assert_eq!(args1.get("WaitMsBeforeAsync").unwrap(), &json!(500));
+
+        let mut fail_closed = vec![json!({
+            "step_index": 0,
+            "tool_calls": [{
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "\"raw\nnewline\n<truncated 10 bytes>",
+                    "WaitMsBeforeAsync": "500"
+                }
+            }]
+        })];
+        let snapshot = fail_closed.clone();
+        decode_compact_step_args(&mut fail_closed);
+        assert_eq!(fail_closed, snapshot);
     }
 
     #[test]
@@ -4312,5 +5108,625 @@ mod tests {
             extract_cd_prefix_or_git_c(r#"$wt = 'C:\repo\папка'; Push-Location $wt"#),
             (Some(r"C:\repo\папка".to_string()), None)
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_anom_7555f123_win32_fs_path_and_nul_fingerprint() {
+        let short = Path::new(r"C:\tmp\normal.txt");
+        assert!(matches!(win32_fs_path(short), Cow::Borrowed(_)));
+        let already = Path::new(r"\\?\C:\tmp\NUL");
+        assert!(matches!(win32_fs_path(already), Cow::Borrowed(_)));
+
+        for (raw, expected) in [
+            (r"C:\tmp\NUL", r"\\?\C:\tmp\NUL"),
+            (r"c:/tmp/con", r"\\?\C:\tmp\con"),
+            (r"C:\tmp\PRN.txt", r"\\?\C:\tmp\PRN.txt"),
+            (r"C:\tmp\COM1", r"\\?\C:\tmp\COM1"),
+            (r"C:\tmp\LPT9", r"\\?\C:\tmp\LPT9"),
+            ("C:\\tmp\\com\u{00B9}", "\\\\?\\C:\\tmp\\com\u{00B9}"),
+            ("C:\\tmp\\LPT\u{00B3}.bin", "\\\\?\\C:\\tmp\\LPT\u{00B3}.bin"),
+            (r"C:\tmp\conin$", r"\\?\C:\tmp\conin$"),
+            (r"C:\tmp\CONOUT$", r"\\?\C:\tmp\CONOUT$"),
+            (r"C:\tmp\Clock$.txt", r"\\?\C:\tmp\Clock$.txt"),
+            (r"C:\tmp\aux ", r"\\?\C:\tmp\aux "),
+            (r"C:\tmp\foo.", r"\\?\C:\tmp\foo."),
+            (r"C:\tmp\NUL .log", r"\\?\C:\tmp\NUL .log"),
+            (r"\\server\share\NUL", r"\\?\UNC\server\share\NUL"),
+        ] {
+            let res = win32_fs_path(Path::new(raw));
+            assert!(matches!(res, Cow::Owned(_)), "expected Owned for {}", raw);
+            assert_eq!(res.as_os_str(), OsStr::new(expected), "input={}", raw);
+        }
+
+        let long_seg = "a".repeat(260);
+        let long_raw = format!(r"C:\tmp\{}", long_seg);
+        let long_res = win32_fs_path(Path::new(&long_raw));
+        assert!(matches!(long_res, Cow::Owned(_)));
+        assert_eq!(
+            long_res.as_os_str(),
+            OsStr::new(&format!(r"\\?\C:\tmp\{}", long_seg))
+        );
+
+        struct Cleanup {
+            base: PathBuf,
+            nul_file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(win32_fs_path(&self.nul_file).as_ref());
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!("rio-anom-7555f123-{}-{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let nul_file = repo.join("NUL");
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            nul_file: nul_file.clone(),
+        };
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        let (rc_init, _, _) = run_git(&repo_s, &["init"], 5.0);
+        assert_eq!(rc_init, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        fs::write(repo.join("README.md"), "base\n").unwrap();
+        assert_eq!(run_git(&repo_s, &["add", "README.md"], 5.0).0, 0);
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "init"], 5.0).0, 0);
+
+        {
+            let mut fh = File::create(win32_fs_path(&nul_file).as_ref()).unwrap();
+            fh.write_all(b"git-bash-env-out-nul\n").unwrap();
+        }
+        assert!(!crate::win32_sqlite::is_link_or_junction(&nul_file));
+
+        let nul_norm = normalize_path(&nul_file.to_string_lossy());
+        let fp_present = crate::cwg_common::content_fingerprint(
+            std::slice::from_ref(&nul_norm),
+            crate::cwg_common::MAX_FINGERPRINT_FILE_BYTES,
+        );
+        assert_eq!(fp_present.len(), 64, "fingerprint while NUL exists");
+
+        let s1 = crate::cwg_mark::take_git_snapshot(&repo_s, "", &[], None);
+        let tok1 = s1["entries"][&nul_norm].as_str().unwrap_or("");
+        assert!(
+            tok1.starts_with("??:21:"),
+            "expected hashed token for NUL, got {:?}",
+            tok1
+        );
+        let s2 = crate::cwg_mark::take_git_snapshot(&repo_s, "", &[], None);
+        let (changed, unmeasured) =
+            crate::cwg_mark::diff_git_snapshots_for_cmd(Some(&s1), Some(&s2), "git status -s");
+        assert!(changed.is_empty(), "unchanged NUL caused diff: {:?}", changed);
+        assert!(!unmeasured);
+
+        let raw_hex = capture_worktree_raw_digest(&repo_s, 5.0);
+        assert_eq!(raw_hex.len(), 64, "raw digest while NUL exists");
+
+        fs::remove_file(win32_fs_path(&nul_file).as_ref()).unwrap();
+        let fp_absent = crate::cwg_common::content_fingerprint(
+            std::slice::from_ref(&nul_norm),
+            crate::cwg_common::MAX_FINGERPRINT_FILE_BYTES,
+        );
+        assert_eq!(fp_absent.len(), 64, "fingerprint after NUL deleted");
+        assert_ne!(fp_absent, fp_present);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_anom_7555f123_parent_junction_never_leaks_external_file_into_tree() {
+        struct JunctionAndNulCleanup {
+            base: PathBuf,
+            junction: PathBuf,
+            nuls: Vec<PathBuf>,
+        }
+        impl Drop for JunctionAndNulCleanup {
+            fn drop(&mut self) {
+                let _ = crate::win32_sqlite::remove_junction_dir(&self.junction);
+                for n in &self.nuls {
+                    let _ = fs::remove_file(win32_fs_path(n).as_ref());
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!("rio-anom-7555f123-junc-{}-{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside_secrets");
+        let outside_sub = outside.join("sub");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside_sub).unwrap();
+        let outside_nul = outside_sub.join("NUL");
+        let root_nul = repo.join("NUL");
+        let cfg_dir = repo.join("cfg");
+        let _cleanup = JunctionAndNulCleanup {
+            base: base.clone(),
+            junction: cfg_dir.clone(),
+            nuls: vec![outside_nul.clone(), root_nul.clone()],
+        };
+        {
+            let mut fh = File::create(win32_fs_path(&outside_nul).as_ref()).unwrap();
+            fh.write_all(b"SUPER_SECRET_TOKEN\n").unwrap();
+        }
+        fs::write(outside.join("app.conf"), "EXTERNAL_SECRET_CONFIG\n").unwrap();
+        fs::write(outside.join("extra.env"), "API_KEY=SECRET\n").unwrap();
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(run_git(&repo_s, &["init"], 5.0).0, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        fs::write(repo.join("README.md"), "base\n").unwrap();
+        assert_eq!(run_git(&repo_s, &["add", "README.md"], 5.0).0, 0);
+
+        let (rc_ho, out_ho, _) = run_git_raw(
+            &repo_s,
+            &["hash-object", "-w", "--stdin"],
+            5.0,
+            Some(b"safe-initial-content\n"),
+            &[],
+        );
+        assert_eq!(rc_ho, 0);
+        let init_oid = String::from_utf8_lossy(&out_ho).trim().to_string();
+        assert_eq!(
+            run_git(
+                &repo_s,
+                &[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},cfg/app.conf", init_oid),
+                ],
+                5.0
+            )
+            .0,
+            0
+        );
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "track cfg/app.conf"], 5.0).0, 0);
+
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &cfg_dir.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "mklink /J must succeed unprivileged");
+
+        // Case 1: Primary path (no NUL anywhere) must still detect junction `cfg` and avoid reading external files.
+        let tree_no_nul = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_no_nul.is_empty(), "capture_worktree_tree_oid (no NUL) must succeed");
+        let (rc_ls1, ls_out1, _) = run_git(&repo_s, &["ls-tree", "-r", &tree_no_nul], 5.0);
+        assert_eq!(rc_ls1, 0);
+        assert!(
+            ls_out1.contains("120000 ") && ls_out1.contains("\tcfg"),
+            "junction cfg must be recorded as symlink (120000) even without NUL, got:\n{}",
+            ls_out1
+        );
+        assert!(!ls_out1.contains("cfg/app.conf"), "{}", ls_out1);
+        assert!(!ls_out1.contains("cfg/extra.env"), "{}", ls_out1);
+        assert_ne!(
+            run_git(&repo_s, &["show", &format!("{}:cfg/app.conf", tree_no_nul)], 5.0).0,
+            0
+        );
+        assert_ne!(
+            run_git(&repo_s, &["show", &format!("{}:cfg/extra.env", tree_no_nul)], 5.0).0,
+            0
+        );
+
+        // Case 2: NUL placed separately at repo root alongside junction `cfg` containing ordinary files.
+        {
+            let mut fh = File::create(win32_fs_path(&root_nul).as_ref()).unwrap();
+            fh.write_all(b"root-nul\n").unwrap();
+        }
+        let tree_with_nul = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_with_nul.is_empty(), "capture_worktree_tree_oid (separate root NUL) must succeed");
+        let (rc_ls2, ls_out2, _) = run_git(&repo_s, &["ls-tree", "-r", &tree_with_nul], 5.0);
+        assert_eq!(rc_ls2, 0);
+        assert!(ls_out2.contains("120000 ") && ls_out2.contains("\tcfg"), "{}", ls_out2);
+        assert!(!ls_out2.contains("cfg/app.conf"), "{}", ls_out2);
+        assert!(!ls_out2.contains("cfg/extra.env"), "{}", ls_out2);
+        assert!(!ls_out2.contains("cfg/sub/NUL"), "{}", ls_out2);
+        assert_eq!(
+            run_git(&repo_s, &["show", &format!("{}:NUL", tree_with_nul)], 5.0).1,
+            "root-nul\n"
+        );
+        let (_, diff_out, _) = run_git(&repo_s, &["diff", "HEAD", &tree_with_nul], 5.0);
+        assert!(!diff_out.contains("EXTERNAL_SECRET_CONFIG"), "{}", diff_out);
+        assert!(!diff_out.contains("API_KEY=SECRET"), "{}", diff_out);
+
+        let raw_digest = capture_worktree_raw_digest(&repo_s, 10.0);
+        assert_eq!(raw_digest.len(), 64, "capture_worktree_raw_digest must succeed safely");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_anom_7555f123_long_path_untracked_junction_never_bypasses_scan() {
+        struct LongJunctionCleanup {
+            base: PathBuf,
+            junction: PathBuf,
+            nuls: Vec<PathBuf>,
+        }
+        impl Drop for LongJunctionCleanup {
+            fn drop(&mut self) {
+                let _ = crate::win32_sqlite::remove_junction_dir(&self.junction);
+                for n in &self.nuls {
+                    let _ = fs::remove_file(win32_fs_path(n).as_ref());
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!(
+            "rio-anom-7555f123-longjunc-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside_secrets");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "LONG_PATH_EXTERNAL_SECRET\n").unwrap();
+
+        let deep = repo
+            .join("d".repeat(80))
+            .join("e".repeat(80))
+            .join("f".repeat(80));
+        assert!(deep.as_os_str().len() >= 250);
+        fs::create_dir_all(win32_fs_path(&deep).as_ref()).unwrap();
+        let junc_dir = deep.join("junc_cfg");
+        let root_nul = repo.join("NUL");
+        let _cleanup = LongJunctionCleanup {
+            base: base.clone(),
+            junction: junc_dir.clone(),
+            nuls: vec![root_nul.clone()],
+        };
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(run_git(&repo_s, &["init"], 5.0).0, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        let _ = run_git(&repo_s, &["config", "core.longpaths", "false"], 5.0);
+        fs::write(repo.join("README.md"), "base\n").unwrap();
+        assert_eq!(run_git(&repo_s, &["add", "README.md"], 5.0).0, 0);
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "init"], 5.0).0, 0);
+
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &win32_fs_path(&junc_dir).to_string_lossy(),
+                &win32_fs_path(&outside).to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "mklink /J on long path must succeed unprivileged");
+
+        let tree_no_nul = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_no_nul.is_empty(), "capture_worktree_tree_oid (long untracked junction) must succeed");
+        let (rc_ls1, ls_out1, _) = run_git(&repo_s, &["-c", "core.longpaths=true", "ls-tree", "-r", &tree_no_nul], 5.0);
+        assert_eq!(rc_ls1, 0);
+        assert!(
+            ls_out1.contains("120000 ") && ls_out1.contains("junc_cfg"),
+            "long untracked junction must be staged as 120000, got:\n{}",
+            ls_out1
+        );
+        assert!(!ls_out1.contains("secret.txt"), "{}", ls_out1);
+
+        {
+            let mut fh = File::create(win32_fs_path(&root_nul).as_ref()).unwrap();
+            fh.write_all(b"root-nul\n").unwrap();
+        }
+        let tree_with_nul = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_with_nul.is_empty(), "capture_worktree_tree_oid (long junction + root NUL) must succeed");
+        let (rc_ls2, ls_out2, _) = run_git(&repo_s, &["-c", "core.longpaths=true", "ls-tree", "-r", &tree_with_nul], 5.0);
+        assert_eq!(rc_ls2, 0);
+        assert!(ls_out2.contains("120000 ") && ls_out2.contains("junc_cfg"), "{}", ls_out2);
+        assert!(!ls_out2.contains("secret.txt"), "{}", ls_out2);
+        let (_, diff_out, _) = run_git(&repo_s, &["-c", "core.longpaths=true", "diff", "HEAD", &tree_with_nul], 5.0);
+        assert!(!diff_out.contains("LONG_PATH_EXTERNAL_SECRET"), "{}", diff_out);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_anom_7555f123_sparse_checkout_preserves_skip_worktree_entries_with_nul() {
+        struct Cleanup {
+            base: PathBuf,
+            nuls: Vec<PathBuf>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for n in &self.nuls {
+                    let _ = fs::remove_file(win32_fs_path(n).as_ref());
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!("rio-anom-7555f123-sparse-{}-{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("included")).unwrap();
+        let inc_nul = repo.join("included").join("NUL");
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            nuls: vec![inc_nul.clone()],
+        };
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(run_git(&repo_s, &["init"], 5.0).0, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        let _ = run_git(&repo_s, &["config", "core.longpaths", "true"], 5.0);
+        fs::write(repo.join("included").join("a.txt"), "included-v1\n").unwrap();
+        assert_eq!(run_git(&repo_s, &["add", "included/a.txt"], 5.0).0, 0);
+
+        let long_rel = format!(
+            "excluded/{}/{}/{}/keep.txt",
+            "a".repeat(80),
+            "b".repeat(80),
+            "c".repeat(80)
+        );
+        assert!(repo.join(&long_rel).as_os_str().len() >= 260);
+        let (_, oid_long, _) = run_git_raw(
+            &repo_s,
+            &["hash-object", "-w", "--stdin"],
+            5.0,
+            Some(b"sparse-long-keep\n"),
+            &[],
+        );
+        let (_, oid_nul, _) = run_git_raw(
+            &repo_s,
+            &["hash-object", "-w", "--stdin"],
+            5.0,
+            Some(b"sparse-nul-keep\n"),
+            &[],
+        );
+        let oid_long_s = String::from_utf8_lossy(&oid_long).trim().to_string();
+        let oid_nul_s = String::from_utf8_lossy(&oid_nul).trim().to_string();
+        assert_eq!(
+            run_git(
+                &repo_s,
+                &[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},{}", oid_long_s, long_rel),
+                ],
+                5.0
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            run_git(
+                &repo_s,
+                &[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{},excluded/sub/NUL", oid_nul_s),
+                ],
+                5.0
+            )
+            .0,
+            0
+        );
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "sparse tree"], 5.0).0, 0);
+
+        assert_eq!(run_git(&repo_s, &["sparse-checkout", "init", "--no-cone"], 5.0).0, 0);
+        assert_eq!(run_git(&repo_s, &["sparse-checkout", "set", "included/"], 5.0).0, 0);
+        assert!(!repo.join("excluded").exists(), "excluded tree should be absent under sparse checkout");
+
+        {
+            let mut fh = File::create(win32_fs_path(&inc_nul).as_ref()).unwrap();
+            fh.write_all(b"untracked-included-nul\n").unwrap();
+        }
+
+        let tree_oid = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_oid.is_empty(), "capture_worktree_tree_oid failed under sparse checkout");
+        let (rc_ls, ls_out, _) = run_git(&repo_s, &["ls-tree", "-r", &tree_oid], 5.0);
+        assert_eq!(rc_ls, 0);
+        assert!(ls_out.contains("included/a.txt"), "{}", ls_out);
+        assert!(ls_out.contains("included/NUL"), "{}", ls_out);
+        assert!(ls_out.contains(&long_rel), "sparse long path dropped:\n{}", ls_out);
+        assert!(ls_out.contains("excluded/sub/NUL"), "sparse NUL dropped:\n{}", ls_out);
+        assert_eq!(
+            run_git(&repo_s, &["show", &format!("{}:included/NUL", tree_oid)], 5.0).1,
+            "untracked-included-nul\n"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_anom_7555f123_preserves_crlf_and_clean_filters_for_long_and_nul_paths() {
+        struct Cleanup {
+            base: PathBuf,
+            nul_file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(win32_fs_path(&self.nul_file).as_ref());
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!("rio-anom-7555f123-crlf-{}-{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let nul_file = repo.join("NUL");
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            nul_file: nul_file.clone(),
+        };
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(run_git(&repo_s, &["init"], 5.0).0, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        let _ = run_git(&repo_s, &["config", "core.autocrlf", "false"], 5.0);
+        let _ = run_git(&repo_s, &["config", "core.longpaths", "true"], 5.0);
+        fs::write(repo.join(".gitattributes"), "*.txt text eol=lf\nNUL text eol=lf\n").unwrap();
+
+        let long_dir = repo.join("d".repeat(80)).join("e".repeat(80)).join("f".repeat(80));
+        fs::create_dir_all(win32_fs_path(&long_dir).as_ref()).unwrap();
+        let long_file = long_dir.join("doc.txt");
+        assert!(long_file.as_os_str().len() >= 260);
+        fs::write(win32_fs_path(&long_file).as_ref(), b"alpha\nbeta\n").unwrap();
+
+        assert_eq!(
+            run_git(&repo_s, &["-c", "core.longpaths=true", "add", ".gitattributes"], 5.0).0,
+            0
+        );
+        assert_eq!(
+            run_git(&repo_s, &["-c", "core.longpaths=true", "add", "-A"], 5.0).0,
+            0
+        );
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "init lf attrs"], 5.0).0, 0);
+
+        // Rewrite tracked long file with CRLF on disk (unchanged semantically under `text eol=lf`)
+        // and write untracked `NUL` with CRLF so `--path=NUL` clean filter normalizes to LF.
+        fs::write(win32_fs_path(&long_file).as_ref(), b"alpha\r\nbeta\r\n").unwrap();
+        {
+            let mut fh = File::create(win32_fs_path(&nul_file).as_ref()).unwrap();
+            fh.write_all(b"line1\r\nline2\r\n").unwrap();
+        }
+
+        let tree_oid = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_oid.is_empty(), "capture_worktree_tree_oid must succeed");
+
+        let (rc_df, changed_out, _) = run_git(
+            &repo_s,
+            &["-c", "core.longpaths=true", "diff", "--name-only", "HEAD", &tree_oid],
+            5.0,
+        );
+        assert_eq!(rc_df, 0);
+        assert_eq!(
+            changed_out.trim(),
+            "NUL",
+            "unchanged CRLF long file must not appear in diff, got:\n{}",
+            changed_out
+        );
+
+        let (rc_cat, raw_nul_blob, _) = run_git_raw(
+            &repo_s,
+            &["cat-file", "-p", &format!("{}:NUL", tree_oid)],
+            5.0,
+            None,
+            &[],
+        );
+        assert_eq!(rc_cat, 0);
+        assert_eq!(
+            raw_nul_blob,
+            b"line1\nline2\n",
+            "expected LF-filtered blob via --path=NUL"
+        );
+    }
+
+    #[test]
+    fn test_anom_7555f123_capture_tree_includes_materialized_files_outside_sparse_cone() {
+        struct Cleanup {
+            base: PathBuf,
+            #[cfg(windows)]
+            nul_file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                #[cfg(windows)]
+                {
+                    let _ = fs::remove_file(win32_fs_path(&self.nul_file).as_ref());
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!("rio-anom-7555f123-sparse-{}-{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("incone")).unwrap();
+        fs::create_dir_all(repo.join("outcone")).unwrap();
+        #[cfg(windows)]
+        let nul_file = repo.join("incone").join("NUL");
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            #[cfg(windows)]
+            nul_file: nul_file.clone(),
+        };
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        assert_eq!(run_git(&repo_s, &["init", "-b", "main"], 5.0).0, 0);
+        let _ = run_git(&repo_s, &["config", "user.email", "t@example.com"], 5.0);
+        let _ = run_git(&repo_s, &["config", "user.name", "Test"], 5.0);
+        fs::write(repo.join("incone").join("a.txt"), "in-cone\n").unwrap();
+        fs::write(repo.join("outcone").join("absent.txt"), "absent-original\n").unwrap();
+        fs::write(repo.join("outcone").join("mat.txt"), "mat-original\n").unwrap();
+        assert_eq!(run_git(&repo_s, &["add", "-A"], 5.0).0, 0);
+        assert_eq!(run_git(&repo_s, &["commit", "-m", "init sparse"], 5.0).0, 0);
+
+        assert_eq!(run_git(&repo_s, &["sparse-checkout", "set", "--cone", "incone"], 10.0).0, 0);
+        assert!(!repo.join("outcone").join("absent.txt").exists());
+
+        // Materialize an edited tracked file and a brand-new untracked file outside the sparse cone.
+        fs::create_dir_all(repo.join("outcone")).unwrap();
+        fs::write(repo.join("outcone").join("mat.txt"), "mat-edited\n").unwrap();
+        fs::write(repo.join("outcone").join("new_out.txt"), "brand-new\n").unwrap();
+
+        let tree_plain = capture_worktree_tree_oid(&repo_s, 10.0);
+        assert!(!tree_plain.is_empty(), "capture_worktree_tree_oid must succeed");
+        assert_eq!(
+            run_git(&repo_s, &["show", &format!("{}:outcone/absent.txt", tree_plain)], 5.0).1,
+            "absent-original\n"
+        );
+        assert_eq!(
+            run_git(&repo_s, &["show", &format!("{}:outcone/mat.txt", tree_plain)], 5.0).1,
+            "mat-edited\n"
+        );
+        assert_eq!(
+            run_git(&repo_s, &["show", &format!("{}:outcone/new_out.txt", tree_plain)], 5.0).1,
+            "brand-new\n"
+        );
+
+        #[cfg(windows)]
+        {
+            {
+                let mut fh = File::create(win32_fs_path(&nul_file).as_ref()).unwrap();
+                fh.write_all(b"reserved-nul\n").unwrap();
+            }
+            let tree_reserved = capture_worktree_tree_oid(&repo_s, 10.0);
+            assert!(!tree_reserved.is_empty(), "capture_worktree_tree_oid with NUL must succeed");
+            assert_eq!(
+                run_git(&repo_s, &["show", &format!("{}:outcone/absent.txt", tree_reserved)], 5.0).1,
+                "absent-original\n"
+            );
+            assert_eq!(
+                run_git(&repo_s, &["show", &format!("{}:outcone/mat.txt", tree_reserved)], 5.0).1,
+                "mat-edited\n"
+            );
+            assert_eq!(
+                run_git(&repo_s, &["show", &format!("{}:outcone/new_out.txt", tree_reserved)], 5.0).1,
+                "brand-new\n"
+            );
+            assert_eq!(
+                run_git(&repo_s, &["show", &format!("{}:incone/NUL", tree_reserved)], 5.0).1,
+                "reserved-nul\n"
+            );
+        }
     }
 }
