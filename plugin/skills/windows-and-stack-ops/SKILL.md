@@ -1,18 +1,18 @@
 ---
 name: windows-and-stack-ops
-description: "Windows PowerShell 5.1 rules, file-holders.ps1, carbon-stack worktree-guard, and swarm-cache CLI."
+description: "Windows PowerShell 7 (pwsh) rules, file-holders.ps1, carbon-stack worktree-guard, and swarm-cache CLI."
 ---
 
 # Windows Runtime & Stack Operations
 
-Rules for **Windows NT + PowerShell 5.1 + Python 3.12 + Git for Windows**.
+Rules for **Windows NT + PowerShell 7 (`pwsh`) + Python 3.12 + Git for Windows**.
 
-## 1. Windows PowerShell 5.1 & Local Environment
+## 1. Windows PowerShell 7 (`pwsh`) & Local Environment
 
-| Avoid (Linux/bash habits) | Use in Windows PowerShell 5.1 |
+`&&` and `||` work natively in `pwsh` (`run_command`). Avoid Linux/bash syntax that is still unsupported on Windows:
+
+| Avoid (Linux/bash habits) | Use in Windows PowerShell 7 (`pwsh`) |
 |---|---|
-| `cmd1 && cmd2` | `cmd1; if (-not $?) { exit 1 }; cmd2` (native runner exit code: `<runner>; if (-not $? -or $LASTEXITCODE -ne 0) { exit $(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }) }`) |
-| `cmd1 \|\| cmd2` | `cmd1; if (-not $?) { cmd2 }` |
 | `python - <<'EOF' ... EOF` or `< file` | `@' ... '@ \| C:\Users\in\AppData\Local\Programs\Python\Python312\python.exe -` |
 | Colon range syntax inside `[...]` | PowerShell range `(Get-Content f)[10..20]` or `read_file(Path=..., StartLine=11, EndLine=21)` |
 | GNU `sed`, `awk`, `head`, `tail` | `read_file`, `rg`, `carbon-stack code-search`, `git grep -n`, `Select-String`, `Select-Object -First/-Last` |

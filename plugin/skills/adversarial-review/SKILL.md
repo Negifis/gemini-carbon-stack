@@ -15,7 +15,7 @@ description: "Pragmatic independent adversarial code review (codex-lane primary,
 
 ## 2. Primary Review: OpenAI Codex (`carbon-stack codex-lane`)
 
-Verify Codex availability first (`BypassSandbox=true` required for OpenAI HTTPS API calls & `CARBON_STACK_HOME` state):
+Verify Codex availability first (requires network access for OpenAI HTTPS API calls & `CARBON_STACK_HOME` state):
 
 ```powershell
 $null | carbon-stack codex-lane check
@@ -37,7 +37,7 @@ $null | carbon-stack codex-lane review `
 ## 3. Fallback Engine (Only on Verified Codex Outage / Unavailability)
 
 Only when `codex-lane check` reports unavailable/open breaker or live Codex outage:
-1. Run read-only `claude-opus-5-5-high` via `swarm` (`internal-reviewer`), passing full `BUSINESS_INTENT` and diff (note PowerShell 5.1 syntax rules in the brief and prohibit model self-switching).
+1. Run read-only `claude-opus-5-5-high` via `swarm` (`internal-reviewer`), passing full `BUSINESS_INTENT` and diff (note Windows `pwsh` syntax rules in the brief and prohibit model self-switching).
 2. If `claude-opus-5-5-high` fails or has 0% quota, escalate to `gemini-4-neon-xhigh` (`HIGH`) or `gemini-4-carbon-high` (`XHIGH`) (`adversarial-reviewer` / `adversarial-reviewer-xhigh`), then `swarm kill` reviewers cleanly on completion.
 
 ## 4. Handling Verdicts & `REVISE` Protocol

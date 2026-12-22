@@ -9,7 +9,7 @@ description: "Self-hosted gitlab.lemnos.ru workflows via gitlab MCP (issues, MRs
 
 ## 1. Разделение ролей: `gitlab` MCP vs `glab` CLI
 
-- **`gitlab` MCP (`call_mcp_tool(ServerName="gitlab", ...)`):**
+- **`gitlab` MCP через `code-mode` (`search_tools({ server: "gitlab", query: "..." })` → `execute_code` с `await mcp.gitlab.<tool>(args)`):**
   - Стартует в компактном профиле `core` + `discover_tools` (экономит контекст).
   - Работает через `mcp_env_exec.py --gitlab` (`GITLAB_API_URL=https://gitlab.lemnos.ru/api/v4`, `GITLAB_IS_OLD=true`, безопасный дефолт **`GITLAB_PERMISSION_MODE=readonly`**, `GITLAB_MCP_COMPACT_RESULTS=true`). Для write-операций оператор явно задаёт `GITLAB_PERMISSION_MODE=modify` в `mcp-gate.env`.
   - Используйте для чтения: issues, **GraphQL Work Items** (`discover_tools` → `workitems`), MR метаданных/diff/approvals/threads, статуса pipelines/jobs, CI/CD variables, releases, wikis (для `execute_graphql` нужен `GITLAB_TOOLS=execute_graphql` в `mcp-gate.env`, т.к. он не входит в группы `discover_tools`).

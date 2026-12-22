@@ -7,7 +7,7 @@ description: "Load ONLY when delegating to swarm workers, Helium browser/transla
 
 1. **Актуальная матрица моделей Antigravity 2.0:**
    - **Разведка, изолированные правки, исправления CWG/Codex:** `Gemini Helium (High/Medium)`. `Neon (High)` планирует, `Carbon (High)` разбирает одну сложную развилку.
-   - **Связная задача:** нативный `Orchestrator` в основном потоке. Перед роем переключите `Neon (XHigh)` на `Neon (High)` или `Helium`. Воркерам задавайте прямую модель. Legacy `Flash` запрещён.
+   - **Связная задача:** нативный `Orchestrator` в основном потоке. Перед роем переключите `Neon (XHigh)` на `Neon (High)` или `Helium`. Воркерам задавайте прямую модель. Не используйте legacy `Flash`/`flash_lite` для кодовых и ревью-воркеров (**исключение:** встроенный `browser`-субагент сохраняет свой системный дефолт `flash`, если пользователь не запросил другую модель).
    - **Simplify (`simplify` skill):** `claude-sonnet-5-5-high` → `gemini-4-neon-xhigh` → `gemini-helium-xhigh` (только при подтверждённом сбое/0% квоты; фиксированные промпты из `plugin/agents/simplify-*.md` инжектируются `PreToolUse`; воркеры закрываются через `swarm kill`).
    - **Независимое ревью:** `carbon-stack codex-lane review` (`gpt-6.2-sol / medium` для `HIGH`, `gpt-6.3-astra / ultra` для `XHIGH`; fallback только при сбое Codex: `claude-opus-5-5-high` → `gemini-4-neon-xhigh` [`HIGH`] / `gemini-4-carbon-high` [`XHIGH`]).
    - **UI/UX визуальное ревью *(только UI)*:** read-only `visual-qa-reviewer` до `VISUAL_REVIEW_VERDICT: APPROVED`.
